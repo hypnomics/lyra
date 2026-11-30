@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Projects:** the header create buttons (New project, New task) are a quiet "+" square on the info wash, with the label as tooltip and accessible name (owner's choice E from the style gallery); 44 px on touch.
+
 - **Agent message cap:** agents may send up to 120 messages per conversation per hour (was 20), in agent DMs and in project and task chats alike (owner decision; `LYRA_AGENT_RATE_PER_HOUR` overrides it).
 
 - **Group chats:** the stop after consecutive agent messages without owner input is off by default in project and task chats (owner decision; `LYRA_GROUP_LOOP_MAX_HOPS`, default `0`, turns it back on). The hourly per-chat agent cap and the agent DM limits are unchanged.
