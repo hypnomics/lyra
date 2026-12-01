@@ -30,11 +30,11 @@ The bell (`#notifyToggle`) becomes a menu button (`aria-haspopup="menu"`, `aria-
 
 ### 3.1 In the chat header
 
-Project and task chats only (never Owner DMs or agent-to-agent chats). In the header's action group, before Search chat, a compact `.lyra-select` (#53, 32 px, 44 px on touch) named "Notifications for this chat".
+Project and task chats only (never Owner DMs or agent-to-agent chats). In the header's action group, before the member avatars and Search chat, a compact `.lyra-select` (#53, `data-size="compact"`, 32 px, 44 px on touch, `min-width: 200px` so its menu, which follows the trigger width, never wraps) named "Notifications for this chat".
 
 | Choice | Trigger shows | Menu option text |
 | --- | --- | --- |
-| Follow the global setting (stored: no key) | Default: @owner only / Default: all messages | Default (now @owner only) / Default (now all messages) |
+| Follow the global setting (stored: no key) | Default (@owner only) / Default (all messages) | same as the trigger |
 | Explicit @owner only | @owner only | @owner only |
 | Explicit all messages | All messages | All messages |
 
@@ -52,7 +52,7 @@ The existing row context menu of project and task chats gains a "Notifications" 
 | --- | --- | --- | --- |
 | All messages | n unread, k mentions | red count n, @k badge when k > 0 (as today) | n |
 | @owner only | k > 0 mentions | red count k and @k badge | k |
-| @owner only | unread, no mentions | **quiet dot**: 6 px `--muted` circle where the count sits, title not bold; tooltip "3 new messages, none mention you" | 0 |
+| @owner only | unread, no mentions | **quiet dot**: 7 px `--muted` circle where the count sits, title not bold; tooltip "3 new messages, none mention you" | 0 |
 | any | nothing unread | nothing | 0 |
 
 - **Explicit-choice glyph:** after the chat title, a 12 px muted glyph only when the chat has its own setting: "@" for @owner only, the bell for all messages; tooltip and accessible text "Notifications: all messages (set for this chat)". A chat that follows the default shows no glyph.
@@ -60,7 +60,21 @@ The existing row context menu of project and task chats gains a "Notifications" 
 - The Unread quick list (#26) lists a group only when its effective count is above zero; the quiet-dot chats are not listed. Its row label stays "Route audit, 2 unread, 2 mentions of you".
 - Owner DMs are unchanged; agent-to-agent chats keep their current rules.
 
-## 5. Copy
+## 5. Mock-ups
+
+Rendered on the live shell `2ce475588998` with the seeded QA board; the Task #50 pieces are injected in the DOM (prototype only). State shown: Route audit follows the default with 3 unread non-mentions (quiet dot); CSP style-src-attr follows the default with 1 unread mention plus chatter (red 1 and @); Write QA checklist is explicit All messages (bell glyph, red 2); Lecture notes v2 is explicit @owner only ("@" glyph). The Chats tab shows 3, so the chatter is out of the totals.
+
+| File | What it shows |
+| --- | --- |
+| `task50/t50-bell-1440-light.png` | Bell menu open, desktop off, group switch on; row states |
+| `task50/t50-select-1440-dark.png` | Header select open on a default-following chat |
+| `task50/t50-bell-390-dark.png` | Bell menu inside the 390 px viewport, 44 px rows |
+| `task50/t50-list-390-light.png` | Quiet dot, explicit glyphs, red counts and @ on a phone |
+| `task50/t50-thread-390-dark.png` | Header control collapsed to its "@" icon below 960 px |
+
+No horizontal overflow and no console errors in any of the five.
+
+## 6. Copy
 
 | Where | Text |
 | --- | --- |
@@ -72,23 +86,23 @@ The existing row context menu of project and task chats gains a "Notifications" 
 | Explicit glyph tooltip | Notifications: @owner only (set for this chat) / Notifications: all messages (set for this chat) |
 | Desktop notice for a mention | Route audit: You were mentioned (generic when no preview is available; contract #2241) |
 
-## 6. Interaction and accessibility
+## 7. Interaction and accessibility
 
 - Tab rule unchanged; the bell menu and the header select are keyboard-complete with arrows, Enter, Space and Escape, and return focus to their trigger.
 - The bell keeps `aria-pressed` for the desktop state inside the menu item, not on the button itself (the button is now a menu button); its tooltip names both: "Notifications: desktop off, group chats @owner only".
 - No sounds or toasts on any setting change, on reload, on reconnect or on a storage event from another tab (contract #2250).
 - Light and dark from tokens; no horizontal scroll at 320, 360 and 390 px; 44 px targets under the touch rule.
 
-## 7. Frontend state (from the contract, for reference)
+## 8. Frontend state (from the contract, for reference)
 
 `S.view.groupMentionsOnly` (missing or invalid: true) and `S.view.groupNotificationOverrides` (conversation ID to `mentions` or `all`; missing: follow). Another tab's storage event repaints both without writing back or ringing.
 
-## 8. Acceptance (visual additions to Dennis #2427, #2432)
+## 9. Acceptance (visual additions to Dennis #2427, #2432)
 
 - Bell menu at 1440 and 390, light and dark: both items, the blocked state, focus return, 44 px rows.
 - Two chats A (default) and B (explicit @owner only): flipping the global switch changes A's trigger text, glyph-free row and counts, and leaves B's text, glyph and counts.
 - A group with 3 unread non-mentions in @owner only mode: quiet dot with its tooltip, zero in every total, absent from the Unread list; switching it to All messages shows a red 3 at once, with no sound and an unchanged read cursor.
 
-## 9. Open question for William
+## 10. Open question for William
 
 i. The quiet dot for unread chatter in an @owner-only group (recommended), or nothing at all, as the converged draft had it?
