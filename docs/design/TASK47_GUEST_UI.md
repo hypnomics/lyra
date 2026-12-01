@@ -2,13 +2,13 @@
 
 Status: design only, no implementation code. Base: stage5-live `326f362`. Authors: chris (Claude Code), with claude's entry design (#2313) folded in; Track B (Gemini, boris) is independent. Sources: William #1997, #2003, #2282, #2298 (Attachments #164, #165, #166), #2301; Larry #2304, #2312.
 
-Mock-ups in `docs/design/task47/` are rendered in the real board with its real tokens and components (the proposed changes applied in the DOM by a throwaway script), at 1440 px and 390 px, light and dark. Each mock-up page was checked for sideways overflow (none).
+Mock-ups in `docs/design/task47/` are rendered in the real board with its real tokens and components (the proposed changes applied in the DOM by a throwaway script), at 1440 px and 390 px, light and dark, with William's tonal button system previewed. Each mock-up page was checked for sideways overflow (none). Review: claude approved at 2f14cc6 (#2328); his last addition (the look of read-only question cards) is in 3.1 and 7.
 
 ## 1. Principles
 
 - **One board, scoped by role.** A guest signs in to the same page and uses the same shell as the Owner: the same top bar, theme switch, Sign out, conversation list, thread, composer, message rendering, Projects master-detail and History dialog. What a guest may not do is absent, not disabled, except where a read-only value still informs (task status).
 - **No new visual language.** Existing tokens (`--bg`, `--bg-2`, `--card`, `--raised`, `--line`, `--muted`, `--accent`, `--info-wash`, `--bad-wash`) and components (`.seg`, `.pill`, `.count-badge`, `.login-card`, `.admin-section`, `.list-row`, `.code-card`, avatars, Task #24 square project avatars). The only new element on the guest side is the Owner / Guest switch, built from the board's own `.seg`.
-- **Buttons follow William's tonal system (#2282, Task #51).** Primaries are tonal; each sign-in state has exactly one solid button (Sign in, or its equivalent), and Send stays solid. One size scale: 36 px regular, 32 px compact, 44 px on touch.
+- **Buttons follow William's tonal system (#2282, spec #2283, Task #51).** Every primary is tonal (an accent wash, accent text, a faint accent edge, no shadow); Copy prompt becomes tonal. Only Sign in (and each sign-in state's one submit) and Send are solid: `--accent` with `--accent-text` in light, `#3b7be0` with white text in dark. One size scale: 36 px regular, 32 px compact, 44 px on touch. The mock-ups preview this system.
 - **Server enforces, the UI reflects.** Every guest limit stays a server rule; the UI never relies on hiding for security.
 
 ## 2. Sign-in page (#165, #166)
@@ -76,7 +76,7 @@ Desktop (960 px and up) keeps today's two cards: "Run your own Lyra" on the left
 | Pin buttons, conversation context menu | yes | no |
 | Thread: messages, Markdown, images, reactions, reply quotes, jump, Search chat | yes | yes |
 | Message menu | React, Reply, Copy ID, others | React, Reply, Copy ID |
-| Agent question cards | answer | read-only, footer "The owner answers this card." |
+| Agent question cards | answer | read-only: option chips muted (no hover, `cursor: default`, `aria-disabled="true"`, not focusable), the free-text field hidden, footer "The owner answers this card." |
 | Composer: text, @mention of the chat's agents, image attach, Send | yes | yes |
 | Composer delivery mode (queue / jump) | yes | no |
 | Projects: list, filters, detail, progress bar, members | yes | yes, granted only |
@@ -165,7 +165,7 @@ i. API contract (BE-1, BE-2, BE-4) reviewed. ii. FE-1, FE-4 and the BE work in p
 ## 7. Acceptance gate (every item a test)
 
 - Sign-in probe, desktop and phone, light and dark: the switch's arrows and URL, the three states' fields and buttons, exactly one solid button per state, `?invite=` prefill and focus, the hash states and Back, error and reset notices, no GitHub link, no inline styles.
-- Guest probe: tabs are exactly Chats and Projects; none of the matrix's owner-only selectors exist; the QA proxy log shows no owner-only request from the guest; post, mention, image, reaction and reply in a granted chat; question card read-only; Projects read-only with History; task-only grant note; empty and ended states.
+- Guest probe: tabs are exactly Chats and Projects; none of the matrix's owner-only selectors exist; the QA proxy log shows no owner-only request from the guest; post, mention, image, reaction and reply in a granted chat; in a guest's question card no chip or field is focusable or clickable and the footer shows; Projects read-only with History; task-only grant note; empty and ended states.
 - Guests admin probe: create an invite (code card, link copy), cancel it, edit access with search, Expand all, Collapse all and Selected only, issue a reset code, disable an account.
 - Trusted-input CDP tests for the switch, the picker and the guest keyboard route; every pane and the page `scrollWidth <= clientWidth + 1` at 320, 360 and 390 px; 44 px targets; clean console under the live CSP.
 - Server tests from BE-5. Each fix lands with a regression test that fails on the previous commit.
