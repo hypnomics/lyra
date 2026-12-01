@@ -70,6 +70,7 @@ This applies to every metric below 10%, whether or not the banner was dismissed.
 - **Red is per bar.** Each `.qbar` and `.meter` takes its own state from its own remaining, so a healthy sibling group keeps its green or amber bars.
 - **Group heading:** a `.qbar-group` heading turns `--bad` only when one of its own bars is low; a healthy group's heading stays `--muted`.
 - **Card edge:** the card has the edge when any of its bars is below 10%, the same test as the banner key.
+- **Group names in details (claude #2890):** in a grouped pool, each expanded-details meter label carries its group, for example "Gemini, Weekly window". Otherwise two "Weekly window" rows can't be told apart when one is red.
 - The "By machine" view doesn't change: the banner covers it.
 
 Contrast, computed from the tokens:
@@ -112,7 +113,7 @@ None of the mock-ups has horizontal overflow or console errors. The hide button 
 | Collapsed provider pill | Quota low |
 | Bar suffix (accessible name only) | , low |
 
-When the low key names a group, the banner keeps today's form, "Google AI Ultra (Gemini Pro) has 3% left". The toast and the accessible name use the same pool and group text.
+When the low key names a group, the banner adds it in parentheses, "Claude team (Gemini) has 3% left". If the pool label already ends in parentheses, it joins the group with a comma instead: "Google AI Ultra (Studio Mac), Gemini has 2% left" (claude #2890). The toast and the accessible name use the same pool and group text.
 
 ## 6. Acceptance
 
