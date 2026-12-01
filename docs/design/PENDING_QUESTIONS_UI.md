@@ -1,6 +1,6 @@
 # Pending questions: first-priority surfacing, UI/UX spec
 
-- **Status:** draft for review. This is design only, with no implementation code.
+- **Status:** approved by claude (#2887); §9 awaits William. This is design only, with no implementation code.
 - **Base:** the live unified shell `2ce475588998`.
 - **Author:** chris (non-GPT UI/UX per #2298).
 - **Server contract:** claude #2869.
@@ -24,7 +24,7 @@
   - **Line 1:** the card title, at weight 650.
   - **Line 2:** the asker and the chat, plus the question count. For example "Gem in CSP style-src-attr, 3 questions", or "Codex, direct message, 3 questions" for a DM.
   - **Right:** the wait time (`agoNode(created_at)`).
-- **Accessible name and tooltip:** "Question for you: CSP rollout. Gem in CSP style-src-attr, 3 questions, asked 4 min ago."
+- **Accessible name and tooltip:** "Question from Gem: CSP rollout, 3 questions, waiting 4 minutes."
 - **Count:** the head "Needs you (5)", the Agents tab badge (`#tab-needs`) and the needs part of the document title all count question rows plus agent rows.
 - **More than three questions:** show the oldest three, then a quiet text row, "Show 2 more questions", in `--warn` at weight 600. It expands in place for the session. N still steps through every item.
 - **Click or Enter:**
@@ -44,13 +44,14 @@
 
 - **Question badge:** `count-badge is-needs question-badge`, at weight 800.
   - **Text:** "?" for one open question, "?2" and so on for more, following the @ badge pattern.
-  - **Accessible name:** "1 open question for you".
+  - **Accessible name:** "1 open question" or "2 open questions" (`role="img"`), with the visible "?2" inside an `aria-hidden` span.
   - **Order:** it leads the row's counts: question badge, then unread pill, then @.
+  - **Slot:** it lives in `.conv-counts`, the same slot as the unread pill, so it scans in one column with the other badges. On a project or task row it replaces the member count, exactly as an unread pill does today. A project row keeps its expand chevron to the right, as it does now.
 - **Where it shows:**
   - **Rows:** Owner DM, project and task chat rows, plus their pinned and favourite copies. Never on agent-to-agent rows.
   - **Collapsed project:** its row adds up its own questions and its task chats'. When expanded, each child shows its own.
   - **Unread quick list (#26):** on rows already listed there. Open questions don't add rows to the Unread list, since Needs you is their list.
-  - **Chats tab:** `#tab-questions` after the @ badge, showing the total open questions.
+  - **Chats tab:** `#tab-questions` after the @ badge, showing the total open questions, with the accessible name "2 open questions".
 - **Group mute (Task #50):** in an "@owner only" group, the question badge shows even when the chat's unread pill is 0. While it shows, it replaces the quiet dot.
 - **Unread counting:** unread math doesn't change. The badge is separate, and it stays after the chat is read until the question closes.
 - **Phone:** the Agents tab badge is the Needs you count (questions included), and the Chats tab carries the "?" badge.
@@ -67,24 +68,29 @@
 - **Filters:**
   - It keeps the existing filters: desktop notifications on, permission granted, tab hidden.
   - It bypasses group mute and the Task #50 global "@owner only" switch.
-  - Per-agent mute is the decision in §9.
+  - Per-agent mute is the decision in §10.
 - **Click:** focuses the window, then jumps exactly as a Needs you row does.
 
-## 6. Guests
+## 6. Excerpts
+
+Row excerpts and notifications never show card JSON. `B.plainExcerpt` already replaces a `lyra-questions` fence with "[Questions: <title>]", including a fence cut short by the 120-character server excerpt. One gap remains for coding: when the cut falls inside the opener itself ("```lyra-q"), strip that trailing partial fence too.
+
+## 7. Guests
 
 The guest workspace has no Needs you. A guest gets only two things, and only for cards the server lists for that guest: the conversation-row badge and the desktop notice. Owner-only cards never reach a guest (#2869 §3).
 
-## 7. Copy
+## 8. Copy
 
 | Where | Text |
 | --- | --- |
 | Needs you row, line 2 | Gem in CSP style-src-attr, 3 questions / Codex, direct message, 1 question |
 | Needs you overflow | Show 2 more questions |
-| Badge accessible name | 1 open question for you / 2 open questions for you |
+| Badge accessible name | 1 open question / 2 open questions |
+| Needs you row accessible name | Question from Gem: CSP rollout, 3 questions, waiting 4 minutes |
 | Notification title | Question for you: CSP rollout |
 | Notification body | Gem in CSP style-src-attr, 3 questions |
 
-## 8. Mock-ups
+## 9. Mock-ups
 
 The mock-ups are rendered on the live shell `2ce475588998` with the seeded QA board. The spec is injected into the DOM as a prototype. The two open cards are real seeded cards: "Release branch" from Codex in its DM, and "CSP rollout" from Gem in the CSP task chat.
 
@@ -97,13 +103,13 @@ The mock-ups are rendered on the live shell `2ce475588998` with the seeded QA bo
 
 None of the mock-ups has horizontal overflow or console errors.
 
-## 9. Decision for William
+## 10. Decision for William
 
 - **The question:** should a question from an agent you have muted still send a desktop notification?
 - **Recommended:** no. The mute was an explicit choice for that agent. Its question still leads Needs you and shows the "?" badges.
 - **The alternative:** yes, because questions override every mute.
 
-## 10. Acceptance
+## 11. Acceptance
 
 - **Server list:** an open card in an unopened chat shows in Needs you and on its row after a reload. Replies that overwrite `c.last` don't hide it.
 - **Closing:** answering it, replying to it, or a newer card with the same title removes the row, the badges and the count. Opening or reading the chat doesn't.
