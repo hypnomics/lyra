@@ -54,6 +54,7 @@ Desktop (960 px and up) keeps today's two cards: "Run your own Lyra" on the left
 - After a reset: back to sign in with "Password changed. Sign in with your new password." (role `status`).
 - Owner mode is today's form unchanged ("Sign in to the board.").
 - Copy note: claude's draft used "Redeem an invite", "Create guest account" and "Reset password"; this plan keeps the plainer "Use an invite code", "Create account and sign in" (says exactly what happens) and "Set new password". Either set works; the merge should pick one.
+- Layout note: claude's mock-up (Attachment #167) keeps "Sign in to the board." fixed, puts the switch under it and adds a one-line hint per state ("Guests see the chats and projects they were invited to.", "Use the reset code your host gave you."). This plan puts the switch under the logo and changes the sub line per state instead, so each state has one sentence above its fields. Both keep the fields, buttons and error placement identical; the merge should pick one.
 
 ### 2.4 Removed
 
