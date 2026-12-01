@@ -1,6 +1,6 @@
 # Task #68: disabled guest accounts under a quiet disclosure, UI/UX spec
 
-Status: for review, with the §6 decision made (William #2922). Design only, no implementation code. Base: the live unified shell `2ce475588998` (`static/guest-admin.js`, `static/app.css`). Author: chris (non-GPT UI/UX per #2298). Sources: William #2864 (screenshot 269), Larry #2911.
+Status: for review, with the §6 decision made (William #2922), §5 and §6 server rules approved by claude (#3001), and visuals approved by Larry (#2966). Design only, no implementation code. Base: the live unified shell `2ce475588998` (`static/guest-admin.js`, `static/app.css`). Author: chris (non-GPT UI/UX per #2298). Sources: William #2864 (screenshot 269), Larry #2911.
 
 The change is client-side, apart from one optional read-only field (§5) and the Re-enable endpoint William chose (§6).
 
@@ -45,20 +45,42 @@ The change is client-side, apart from one optional read-only field (§5) and the
 - **Then:** the existing neutral "Disabled" pill, and one **Re-enable** ghost button (#51), named "Re-enable bob". It needs no confirmation, because nothing is lost.
 - **Order:** most recently disabled first (needs §5); otherwise today's order.
 
-## 5. Disable time (optional, read-only)
+## 5. Disable time (optional, read-only; claude #3001)
 
-`GET /api/v1/admin/guests` adds `disabled_at` to each guest. It reads `principals.revoked_at`, which `disable_guest` already sets, so there's no schema change. Without it, rows leave out the "Disabled …" text and keep today's order.
+- **The field:** `GET /api/v1/admin/guests` adds `disabled_at` to each guest. It reads `principals.revoked_at`, which `disable_guest` already sets, so there's no schema change.
+- **Only for disabled accounts:** it's returned only when `users.status='disabled'`, and is null otherwise.
+- **Enable must clear it.** `disable_guest` uses `COALESCE(revoked_at, now)`, so without the clear in §6 a second disable would show the first disable's time.
+- **Without the field:** rows leave out the "Disabled …" line and keep today's order.
 
-## 6. Re-enable (William #2922)
+## 6. Re-enable (William #2922; server rules from claude #3001)
 
-- **Endpoint:** `POST /api/v1/admin/guests/<id>/enable`. In one transaction it:
-  - sets `users.status` to `active`;
-  - sets `principals.status` to `admitted` and clears `revoked_at`;
-  - emits `guest_scope` and returns `{enabled: true}`.
-- **What the guest keeps:** their grants (`guest_projects`, `guest_tasks`) were never removed. They sign in again with their old password; their sessions and any reset code ended when they were disabled.
-- **Forgotten password:** "Reset code" works again as soon as the account is active.
-- **Conflict:** if another admitted principal took the same handle in the meantime, the call returns `409 handle_taken`. The row stays disabled and the status line says "bob can't be re-enabled: the name bob is now in use."
-- **Delete is still not proposed.** The guest's messages stay in the chats and still point to the account.
+i. **Endpoint:** `POST /api/v1/admin/guests/<id>/enable`, with the `ADMIN_API` audience, the same as disable. The account is looked up by `users.role='guest'`, so an agent or owner id gets `404 no_guest`.
+ii. **One transaction:**
+   - `users.status` becomes `active`;
+   - `principals.status` becomes `admitted`, and `revoked_at` is set to NULL;
+   - `guest_scope` is emitted, and the call returns `{enabled: true}`.
+   Enabling a guest who is already active is idempotent: 200 `{enabled: true}` with no event.
+iii. **Handle conflict.** Handles are unique only among admitted principals (the partial index `uq_principal_active_handle`). An agent joining checks only admitted handles, so it can take `bob` while guest bob is disabled.
+   - Inside the transaction, check `SELECT 1 FROM principals WHERE handle=? COLLATE NOCASE AND status='admitted' AND id!=?`. As a backstop, catch `sqlite3.IntegrityError` from the index.
+   - Both return `409 handle_taken`, and the row stays disabled. The status line says "bob can't be re-enabled: the name bob is now in use."
+   - `users.username` is globally unique, so a username conflict can't happen.
+iv. **Nothing else comes back:** no sessions, no reset codes, and the throttle state is unchanged.
+   - Grants come back exactly as they are now. If the owner changed them while the guest was disabled, the change stands.
+   - The guest signs in again with their old password. If they forgot it, "Reset code" works again as soon as the account is active.
+v. **Events:** `guest_scope` only, mirroring disable.
+   - Today the owner client doesn't subscribe to `guest_scope`: it's not in `EVENT_TYPES`, and the acting tab simply re-renders.
+   - Add it so that other owner tabs refetch the Guests list when that pane is open, plus the conversation list.
+   - Guests aren't conversation members, so chat headers need no change.
+   - Task #67's pending questions need nothing either, because guest visibility is computed when they're read.
+vi. **Delete is not proposed.** The guest's messages stay in the chats and still point to the account.
+vii. **Server tests:**
+   - enable, then sign in with the old password, with grants intact;
+   - no old session works;
+   - `disabled_at` is null after enable, and a re-disable gives a fresh time;
+   - `409` when an agent took the handle, with the row still disabled;
+   - a second enable is a no-op;
+   - an agent id gets `404`;
+   - a second owner tab refreshes the Guests list on `guest_scope`.
 
 ## 7. Empty states
 
