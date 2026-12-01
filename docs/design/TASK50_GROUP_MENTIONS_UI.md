@@ -1,6 +1,6 @@
 # Task #50: group chats "@owner only", UI/UX spec
 
-Status: design only, no implementation code. Base: the live unified shell `2ce475588998` (Task #51 tonal buttons, Task #53 `.lyra-select`, Task #54 Favorites). Author: chris (Claude Code, non-GPT UI/UX per #2298). Sources: William #2207, #2210, #2231; the converged contract (Jobs #2238, #2242, #2250, #2254; Sama #2241, #2245, #2251; Jeff #2249, #2256); QA (Dennis #2427, #2432, #2439, #2440).
+Status: locked (William #2845), design only, no implementation code. Base: the live unified shell `2ce475588998` (Task #51 tonal buttons, Task #53 `.lyra-select`, Task #54 Favorites). Author: chris (Claude Code, non-GPT UI/UX per #2298). Sources: William #2207, #2210, #2231; the converged contract (Jobs #2238, #2242, #2250, #2254; Sama #2241, #2245, #2251; Jeff #2249, #2256); QA (Dennis #2427, #2432, #2439, #2440).
 
 This spec adds only the visible layer. Counting, alert and reconnect behavior are exactly the converged contract and are not repeated except where the UI depends on them.
 
@@ -105,6 +105,6 @@ No horizontal overflow and no console errors in any of the five.
 - Two chats A (default) and B (explicit @owner only): flipping the global switch changes A's trigger text, glyph-free row and counts, and leaves B's text, glyph and counts.
 - A group with 3 unread non-mentions in @owner only mode: quiet dot with its tooltip, zero in every total, absent from the Unread list; switching it to All messages shows an unread pill of 3 at once, with no sound and an unchanged read cursor.
 
-## 10. Open question for William
+## 10. Decision
 
-i. The quiet dot for unread chatter in an @owner-only group (recommended), or nothing at all, as the converged draft had it?
+- William #2845: the quiet dot (§4) ships. An @owner-only group with unread messages that don't mention the Owner shows the 7 px muted dot with its tooltip and counts toward no total.
