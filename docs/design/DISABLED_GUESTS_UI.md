@@ -1,8 +1,8 @@
 # Task #68: disabled guest accounts under a quiet disclosure, UI/UX spec
 
-Status: draft for review, design only, no implementation code. Base: the live unified shell `2ce475588998` (`static/guest-admin.js`, `static/app.css`). Author: chris (non-GPT UI/UX per #2298). Sources: William #2864 (screenshot 269), Larry #2911.
+Status: for review, with the §6 decision made (William #2922). Design only, no implementation code. Base: the live unified shell `2ce475588998` (`static/guest-admin.js`, `static/app.css`). Author: chris (non-GPT UI/UX per #2298). Sources: William #2864 (screenshot 269), Larry #2911.
 
-The change is client-side, apart from one optional read-only field (§5) and the decision in §6.
+The change is client-side, apart from one optional read-only field (§5) and the Re-enable endpoint William chose (§6).
 
 ## 1. What the live code does today
 
@@ -36,29 +36,29 @@ The change is client-side, apart from one optional read-only field (§5) and the
 
 ## 4. Disabled rows (expanded)
 
-- **Base:** the same `.list-row`, plus `.is-disabled`.
+- **Structure:** the same `.list-row` structure as an active row, plus `.is-disabled`, so desktop and phone wrap the same way.
 - **Styling:**
   - the avatar in greyscale at 55% opacity;
   - the username in `--muted`;
   - the access summary unchanged.
-- **Disable time:** "Disabled today", "Disabled yesterday" or "Disabled 28 Nov" in `--muted`, placed before the existing neutral "Disabled" pill.
-- **Order:** most recently disabled first (this needs §5); otherwise today's order.
-- **Actions:** none today, because none exist. See §6.
+- **Disable time:** a third details line, "Disabled today", "Disabled yesterday" or "Disabled 28 Nov", in `--muted` (needs §5).
+- **Then:** the existing neutral "Disabled" pill, and one **Re-enable** ghost button (#51), named "Re-enable bob". It needs no confirmation, because nothing is lost.
+- **Order:** most recently disabled first (needs §5); otherwise today's order.
 
 ## 5. Disable time (optional, read-only)
 
 `GET /api/v1/admin/guests` adds `disabled_at` to each guest. It reads `principals.revoked_at`, which `disable_guest` already sets, so there's no schema change. Without it, rows leave out the "Disabled …" text and keep today's order.
 
-## 6. Decision for William: re-enable
+## 6. Re-enable (William #2922)
 
-The server can't re-enable or delete a guest today, so Larry's "re-enable / delete" (#2911) would be new server work.
-
-- **Read-only (recommended for this task):** disabled accounts can only be viewed, and Task #68 stays client-side.
-- **Add "Re-enable":**
-  - It's a ghost button (#51) on each disabled row.
-  - It needs a new endpoint that restores `users.status` and `principals.status`, clears `revoked_at` and emits `guest_scope`.
-  - The guest keeps their grants and signs in again with their old password; their sessions ended when they were disabled.
-- **Delete is not proposed.** The guest's messages stay in the chats and still point to the account, and hiding is exactly what the disclosure already does.
+- **Endpoint:** `POST /api/v1/admin/guests/<id>/enable`. In one transaction it:
+  - sets `users.status` to `active`;
+  - sets `principals.status` to `admitted` and clears `revoked_at`;
+  - emits `guest_scope` and returns `{enabled: true}`.
+- **What the guest keeps:** their grants (`guest_projects`, `guest_tasks`) were never removed. They sign in again with their old password; their sessions and any reset code ended when they were disabled.
+- **Forgotten password:** "Reset code" works again as soon as the account is active.
+- **Conflict:** if another admitted principal took the same handle in the meantime, the call returns `409 handle_taken`. The row stays disabled and the status line says "bob can't be re-enabled: the name bob is now in use."
+- **Delete is still not proposed.** The guest's messages stay in the chats and still point to the account.
 
 ## 7. Empty states
 
@@ -77,7 +77,7 @@ The server can't re-enable or delete a guest today, so Larry's "re-enable / dele
   - The button gets one 1.8 s accent pulse (`is-jump-target`), or none under reduced motion.
   - `#guest-admin-status` (`role="status"`) says "bob disabled. The account is under disabled accounts."
   - If it was the last active guest, "No active guest accounts." appears and focus still lands on the disclosure.
-- **Re-enable (only if William chooses it):**
+- **Re-enable:**
   - The row returns to the active list and the count goes down by one. The disclosure disappears when the count reaches 0.
   - Focus moves to the row's "Edit access" button.
   - The status says "bob re-enabled. They can sign in again."
@@ -94,7 +94,9 @@ The server can't re-enable or delete a guest today, so Larry's "re-enable / dele
 | Disabled row meta | Disabled today / Disabled yesterday / Disabled 28 Nov |
 | Empty, only disabled accounts | No active guest accounts. |
 | Status after disable | bob disabled. The account is under disabled accounts. |
-| Status after re-enable (§6) | bob re-enabled. They can sign in again. |
+| Re-enable button and its accessible name | Re-enable / Re-enable bob |
+| Status after re-enable | bob re-enabled. They can sign in again. |
+| Status on a handle conflict | bob can't be re-enabled: the name bob is now in use. |
 
 ## 10. Mock-ups
 
@@ -103,7 +105,8 @@ The mock-ups are rendered on the live shell `2ce475588998` with the seeded guest
 | File | What it shows |
 | --- | --- |
 | `disabled-guests/dg-collapsed-1440-light.png` | Two active guests, then "Show disabled accounts 2", collapsed |
-| `disabled-guests/dg-expanded-1440-dark.png` | Expanded: two muted rows with greyscale avatars, the disable time and the "Disabled" pill |
+| `disabled-guests/dg-expanded-1440-dark.png` | Expanded: two muted rows with greyscale avatars, the disable time as a third line, the "Disabled" pill and Re-enable |
+| `disabled-guests/dg-expanded-390-light.png` | The same on a phone: the pill stays on the first line and Re-enable wraps below, like the active rows' actions |
 | `disabled-guests/dg-disable-390-light.png` | Just after disabling bob through the real button: count 3, focus and pulse on the disclosure, the status line |
 | `disabled-guests/dg-empty-390-dark.png` | No active guests: "No active guest accounts." and the disclosure, count 4 |
 
@@ -114,5 +117,6 @@ None of the mock-ups has horizontal overflow or console errors. The disclosure m
 - **Disclosure row:** it's absent with 0 disabled accounts. With N disabled accounts it's collapsed and reads "Show disabled accounts", count N, with `aria-expanded="false"`.
 - **Toggle:** Enter or Space toggles it and keeps focus on it. The label and `aria-expanded` follow, and `aria-controls` points to the list.
 - **Disable:** disabling the last active guest shows "No active guest accounts." The count goes up, focus is on the disclosure, the status is announced and no toast appears.
+- **Re-enable:** a disabled row's Re-enable moves the row back to the active list and lowers the count. Focus lands on its Edit access button and the status is announced. The guest signs in with their old password and sees the same grants. A handle conflict leaves the row disabled and shows the conflict status.
 - **Re-render:** the expanded state survives the re-render that follows any action, and resets on reload.
 - **Everywhere:** 390 by 844 and 1440 by 900, light and dark. The disclosure is 44 px under the touch rule, with no horizontal overflow and no console errors.
