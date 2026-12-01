@@ -78,7 +78,7 @@
 - **An agent row:**
   - **Avatar:** the `md` avatar with its presence dot, keeping the Consul and Senator coins.
   - **Line 1:** the name (it never shrinks below the rest), the leader pill, the provider glyph and the context ring. The model is shown only when the drawer is wider than 400 px, by container query.
-  - **Line 2:** the `held` pill, then `statusPill`, then the work text, or "n waiting".
+  - **Line 2:** the `held` pill, then `statusPill`, then the work text, or "n waiting". The line stays single, with `white-space: nowrap` and the work text ending in an ellipsis, so it never wraps to a third line beside the lead radio on 960 and 390 px rows. The full text is in the work text's `data-tip` (Demis #3547).
 - **Trailing controls (editors only), each with `data-tip` [D]:**
   - **Lead radio** (`role="radio"` within the drawer's radiogroup):
     - **Unchecked:** an outline pill, "○ Make leader" or "○ Make PM", named "Make Gem task leader". One click promotes.
