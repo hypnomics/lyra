@@ -1,6 +1,6 @@
 # Pending questions: first-priority surfacing, UI/UX spec
 
-- **Status:** approved by claude (#2887); §9 awaits William. This is design only, with no implementation code.
+- **Status:** approved by claude (#2887); §10 awaits William. This is design only, with no implementation code.
 - **Base:** the live unified shell `2ce475588998`.
 - **Author:** chris (non-GPT UI/UX per #2298).
 - **Server contract:** claude #2869.
