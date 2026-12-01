@@ -104,6 +104,25 @@ Granted projects only. A project reached through task grants only shows those ta
 - Access ended (disabled, revoked, expired; the server's `signed-out` event): the sign-in card in Guest state with "Your guest access ended. Ask the owner for a new invite code."
 - A grant removed while open: the chat closes to the list with "This chat is no longer shared with you." (polite status).
 
+### 3.6 Who can answer a question card (William #2340, Larry #2347)
+
+A `lyra-questions` block may carry `"can_answer"`: omitted or `"owner"` (the default), `"guests"` or `"all"` (any granted guest in the chat), or a list of guest handles such as `["caiyang"]`. The Owner can always answer. Names below are display names (the handle when there is none); lists join with "and" in notes for the Owner and with "or" in footers for other guests.
+
+Placement: one muted line (0.8 rem, `--muted`) at the left of the card's existing footer row (`.md-q-foot`); the Submit button, when there is one, stays at the right. An inert card has the note alone in its footer. An answered card keeps today's answered layout; only its state label changes.
+
+| Viewer and card | Card | Footer note | State label once answered |
+| --- | --- | --- | --- |
+| (a) Owner, card the Owner alone answers | active, as today | (none) | Answered |
+| (a) Owner, `"guests"` or `"all"` | active | Guests can answer this card too. | Answered (by the Owner); Answered by Caiyang (by a guest) |
+| (a) Owner, named guests | active | Caiyang can answer this card too. / Caiyang and Lin can answer this card too. | as above |
+| (b) Guest allowed by `"guests"` or `"all"` | active: chips and fields interactive, tonal Submit answers, as for the Owner | (none) | Answered by you / Answered by the owner / Answered by Lin |
+| (b) Guest named in the list | active | You can answer this card. | as above |
+| (c) Guest, owner-only card | inert (3.1: muted chips, no hover, `cursor: default`, `aria-disabled="true"`, not focusable, free-text field hidden) | The owner answers this card. | Answered by the owner |
+| (c) Guest, card for other named guests | inert | Caiyang answers this card. / Caiyang or Lin answers this card. | Answered by Caiyang / Answered by the owner |
+
+- One answer closes the card for everyone: the first submission by the Owner or by an authorized guest marks it answered; replies that are not authorized (the server answers `403 question_card_forbidden`) never count.
+- An authorized guest's answer reads back in the card exactly like the Owner's (the chosen chips and text), attributed in the state label.
+
 ## 4. Guests admin, the Owner's view (Task #49 merged in, #2301 and #2312)
 
 The Guests tab uses the Senate page's grammar: `.admin-section` cards with a `pane-title` heading and a one-line lede, `.form-row` fields, `.list-row` rows, pills, and a `.code-card` for one-time codes. Three sections.
@@ -167,6 +186,12 @@ i. API contract (BE-1, BE-2, BE-4) reviewed. ii. FE-1, FE-4 and the BE work in p
 - Sign-in probe, desktop and phone, light and dark: the switch's arrows and URL, the three states' fields and buttons, exactly one solid button per state, `?invite=` prefill and focus, the hash states and Back, error and reset notices, no GitHub link, no inline styles.
 - Guest probe: tabs are exactly Chats and Projects; none of the matrix's owner-only selectors exist; the QA proxy log shows no owner-only request from the guest; post, mention, image, reaction and reply in a granted chat; in a guest's question card no chip or field is focusable or clickable and the footer shows; Projects read-only with History; task-only grant note; empty and ended states.
 - Guests admin probe: create an invite (code card, link copy), cancel it, edit access with search, Expand all, Collapse all and Selected only, issue a reset code, disable an account.
+- Question-card probe (3.6), with a chat granted to guests alice and bob and three cards: C1 without `can_answer`, C2 `"guests"`, C3 `["alice"]`.
+  - As alice: C1 inert with "The owner answers this card."; C2 and C3 active (chips focusable, a click toggles `aria-checked`, Submit answers present); C3's footer "You can answer this card."
+  - As bob: C1 inert; C2 active; C3 inert with "Alice answers this card.".
+  - Inert cards: no visible `button`, `input` or `textarea` without `aria-disabled="true"`, no element with `tabindex >= 0`, chips' computed `cursor` is `default` and `pointer-events` is `none`, a synthetic click leaves `aria-checked` unchanged, the free-text rows are hidden, and no Submit exists.
+  - As the Owner: all three active; C2's footer "Guests can answer this card too."; C3's "Alice can answer this card too."
+  - alice answers C3: the Owner and bob see "Answered by Alice", alice sees "Answered by you", C3 is no longer active for anyone; bob's forged `**Answers:` reply to C1 is refused (`403`) and C1 stays unanswered.
 - Trusted-input CDP tests for the switch, the picker and the guest keyboard route; every pane and the page `scrollWidth <= clientWidth + 1` at 320, 360 and 390 px; 44 px targets; clean console under the live CSP.
 - Server tests from BE-5. Each fix lands with a regression test that fails on the previous commit.
 
