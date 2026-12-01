@@ -1,4 +1,4 @@
-# Own avatars and the role badge: plan and UI/UX spec
+# Own avatars and the avatar role badge: plan and UI/UX spec
 
 Status: plan for review, design only, no implementation code.
 
@@ -7,8 +7,9 @@ Status: plan for review, design only, no implementation code.
 - **Request:** William, DM #2920 (screenshot 287):
   - the owner and guests can change their own avatar;
   - the owner's avatar is shown in the guest UI;
-  - an upper-left Guest or Owner badge replaces the top-right "avatar, name, Guest" chip.
-- **Method:** designed with the frontend-design skill. The one bold element is the role badge, so everything else reuses the board's tokens and parts.
+  - a small Guest or Owner badge on the avatar's upper-left corner replaces the "Guest" pill.
+- **Revision:** William clarified in #2935 that the badge belongs on the avatar's upper-left corner and the chip stays at the top right. This revision replaces the first draft, `4544b1b`, which had put a badge after the wordmark.
+- **Method:** designed with the frontend-design skill. It reuses the board's existing corner coin (the Consul crown) instead of inventing a new element.
 
 ## 1. What the live code does today
 
@@ -19,19 +20,25 @@ Status: plan for review, design only, no implementation code.
 - **What a guest sees of the owner:** the owner's messages show an avatar. The chat header's avatar stack lists only agents.
 - **Identity chip:** a guest's identity sits at the top right as a chip: avatar, name and a "Guest" pill (`#guest-identity`). The owner has no identity on screen.
 
-## 2. The role badge (upper left)
+## 2. The role coin on the avatar's upper-left corner
 
-- **Placement:** inside `.brand`, right after the "Lyra" wordmark. It's one button: a 24 px avatar plus the role word, "Owner" or "Guest". `#guest-identity` is removed.
-- **Owner badge:** the brand gold, matching the wordmark.
-  - Text in `--brand-ink`; border `color-mix(--brand-gold 60%, --line)`; background `color-mix(--brand-gold 14%, --card)`.
-  - Contrast is 5.1:1 in light and 7.5:1 in dark.
-- **Guest badge:** the existing info pill colours. Text in `--accent` on `--info-wash`, with an accent-tinted border.
-- **Size:** a 30 px pill with a 44 px hit area (`::after`), weight 650, 0.8 rem.
-- **Hover:** a 3 px ring in its own colour. Focus uses the board's focus ring.
-- **Accessible name and tooltip:** "Signed in as Alice, guest. Change your avatar."
+- **The coin is an existing part.** Avatars already carry a role coin on their upper-left corner: the Consul crown and the Senator portico (`avatar.js` `ROLES`, `.avatar-role`, Senate role badges). This adds two roles to it:
+
+| Role | Glyph | Face | Rim | Ink |
+| --- | --- | --- | --- | --- |
+| `owner` | key | `#8c6200` (brand ink) | `#5c4200` | `#fff4c2` |
+| `guest` | ticket | `#dbeafe` | `#155ec4` | `#155ec4` |
+
+  - Both stay clearly apart from the Consul's bright gold crown.
+  - Like the existing roles, they can later be recoloured in the Senate role-badge settings.
+- **Identity chip:** it stays exactly where it is now, at the top right before Sign out.
+  - It's now a button: the avatar at 28 px (32 px on touch, 44 px hit area) with its role coin, then the name. The "Guest" pill is gone.
+  - In the chip the coin is 14 px; elsewhere it keeps the component's own size.
+  - The owner gets the same chip in the same place (today the owner has none).
+- **Phones:** below 960 px the name hides, as it does today, and the avatar with its coin stays. The coin is what still shows the role.
+- **Accessible name and tooltip:** "Alice, guest. Change your avatar." The avatar's own name already includes the role label.
 - **Click, Enter or Space** opens "Your avatar" (§3).
-- **Phones (600 px and narrower):** when the badge is shown, the wordmark text hides and the logo mark stays. The badge takes the wordmark's width, so the topbar doesn't grow.
-- **Sign out** stays where it is, at the top right.
+- **Coin size rule:** the coin follows the component's rule of hiding on avatars 20 px or smaller, like the Consul crown. So on phone message avatars only the name shows.
 
 ## 3. "Your avatar": the existing dialog in self mode
 
@@ -44,12 +51,13 @@ Status: plan for review, design only, no implementation code.
   - the owner can edit it (William);
   - a guest's Name field is hidden, because their username is their identity on the board.
 - **Upload:** "Upload image…" applies at once, as today: PNG, JPEG or WebP, up to 512 KB. Icon and color apply on Save.
-- **Live update:** a change shows everywhere at once (badge, messages, header stacks, rows) through the existing principal update path.
+- **Live update:** a change shows everywhere at once (chip, messages, header stacks, rows) through the existing principal update path.
 
 ## 4. The owner's avatar in the guest UI
 
 - **Messages:** the owner's messages already show the owner's avatar. With §5 they show the chosen picture and name ("William" rather than "Owner").
-- **Chat header:** in group chats, guests see the owner first in the chat header's avatar stack. It has a thin gold ring, the badge's colour, so it reads as the owner. The tooltip says "William (owner), Claude, Dario". The owner's own board is unchanged here.
+- **Chat header:** in group chats, guests see the owner first in the chat header's avatar stack, with the owner coin. The tooltip says "William (owner), Claude, Dario". The owner's own board is unchanged here.
+- **Owner coin on messages:** the owner's message avatars carry the owner coin, so a guest can tell the owner from the agents.
 
 ## 5. Server work (small, zero schema change)
 
@@ -58,13 +66,15 @@ Status: plan for review, design only, no implementation code.
 - **Guest read scope:** `guest_avatar` also serves the guest's own picture and those of the guests who post in that guest's granted chats.
 - **Guest event scope:** guest streams get `principal` updates for the people they can see: the owner, chat members, guest senders and themselves.
 - **Nothing else changes:** no admin route, and no new tables or columns.
+- **Client:** `avatar.js` adds `owner` and `guest` to `ROLES` and two glyph paths to `BADGE_PATHS`.
 
 ## 6. Copy
 
 | Where | Text |
 | --- | --- |
-| Badge | Owner / Guest |
-| Badge accessible name and tooltip | Signed in as Alice, guest. Change your avatar. |
+| Identity chip | the avatar with its coin, then the name (the name hides on phones) |
+| Chip accessible name and tooltip | Alice, guest. Change your avatar. / William, owner. Change your avatar. |
+| Coin tooltip | Owner / Guest |
 | Dialog title | Your avatar |
 | Guest preview line | Guest, seen by the owner and people in your shared chats |
 | Owner face tooltip in a guest's header | William (owner), Claude, Dario |
@@ -75,24 +85,25 @@ The mock-ups are rendered on the live shell `2ce475588998` with the seeded board
 
 | File | What it shows |
 | --- | --- |
-| `avatars/av-owner-topbar-1440-light.png`, `av-owner-topbar-1440-dark.png` | The owner badge in brand gold next to the wordmark |
-| `avatars/av-owner-dialog-1440-dark.png` | "Your avatar" for the owner: name, icon, color and picture |
-| `avatars/av-guest-chat-1440-light.png` | The guest badge at the top left with no chip at the top right. The owner leads the header stack with a gold ring, and William's message shows his picture. |
-| `avatars/av-guest-chat-390-light.png` | Phone: the logo plus the guest badge, the wordmark hidden, and William's message with his picture |
-| `avatars/av-guest-dialog-390-dark.png` | "Your avatar" for a guest: no Name field, and the preview line says who sees it |
+| `avatars/av2-owner-topbar-1440-light.png`, `av2-owner-topbar-1440-dark.png` | The owner chip at the top right: the picture with the key coin, then "William" (3x crop) |
+| `avatars/av2-guest-topbar-1440-light.png`, `av2-guest-topbar-1440-dark.png` | The guest chip in the same place: "A" with the ticket coin, then "Alice", and no pill (3x crop) |
+| `avatars/av2-guest-chat-1440-light.png` | A guest in a task chat. The owner leads the header stack with the key coin, and William's message avatar carries the coin too. |
+| `avatars/av2-guest-chat-390-light.png` | Phone: the chip shows only the avatar and its coin; the message avatars are too small for coins, so the name shows |
+| `avatars/av2-owner-dialog-1440-dark.png` | "Your avatar" for the owner: name, icon, color and picture |
+| `avatars/av2-guest-dialog-390-dark.png` | "Your avatar" for a guest: no Name field, and the preview line says who sees it |
 
-None of the mock-ups has horizontal overflow and the topbar never scrolls. The only console message is the expected 401 from `/auth/me` before sign-in. The badge is 30 px tall with a 44 px hit area on phones.
+None of the mock-ups has horizontal overflow and the topbar never scrolls. The only console message is the expected 401 from `/auth/me` before sign-in. The chip measured 36 px tall on desktop and 44 px on phones, with a 14 px coin.
 
 ## 8. Acceptance
 
 - **Owner:**
-  - changes the picture, icon, color and name from the badge;
+  - changes the picture, icon, color and name from the chip;
   - every surface updates without a reload;
   - guests see the new picture in messages and header stacks within one event.
 - **Guest:**
   - changes their icon, color and picture, but not their name;
   - the owner and the other guests in a shared chat see the change, and guests outside it can't load the picture (403 or 404);
-  - the chip at the top right is gone, and the badge reads "Guest".
-- **Keyboard:** the badge opens the dialog, Escape returns focus to the badge, and the Tab rule is unchanged.
-- **Layout:** at 390, 360 and 320 px the topbar never overflows, the wordmark is hidden when the badge shows, and the badge's hit area is 44 px.
+  - the chip stays at the top right; its "Guest" pill is replaced by the ticket coin on the avatar's upper-left corner.
+- **Keyboard:** the chip opens the dialog, Escape returns focus to the chip, and the Tab rule is unchanged.
+- **Layout:** at 390, 360 and 320 px the topbar never overflows, the chip shows the avatar with its coin, and its hit area is 44 px.
 - **Everywhere:** light and dark, with no console errors after sign-in.
