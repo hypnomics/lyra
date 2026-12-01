@@ -92,7 +92,7 @@
 
 - **The sole task assignee:** × is disabled, with the reason "A task must keep at least one assignee".
 - **Removing the current task leader** when there are 2 or more assignees opens an inline handoff in that row: "Pick a new leader before removing Dario:", the other assignees as pills, and "Cancel". It's one atomic `PATCH` with `expected_version` and the explicit new `leader_principal_id`.
-- **Removing the current project PM** opens an inline prompt in the row: "Pick a new PM" or "Remove with no PM".
+- **Removing the current project PM** opens an inline prompt in the row: "Pick a new PM" or "Remove with no PM". Whichever is chosen goes into **the same `PATCH`** as the reduced `member_ids`: the new `pm_principal_id`, or `null`. `_set_members` always adds the current PM back into the members, so two separate saves would quietly keep them (claude #3516).
 - **Removing a project member who has unfinished tasks:** an inline preview in the row, for example "Also removes Claude from 2 open tasks: #76, #81 (leads #81, which gets the next assignee as leader)." with "Remove" and "Cancel".
 - **`409 member_has_sole_task`:** an inline warning with links to the tasks that block it. Its `task_ids` are part of the server follow-up in §6.
 - **`409 version_conflict`:** a quiet banner, "Assignees changed elsewhere. Reload". Nothing is overwritten without a new click.
@@ -151,6 +151,7 @@ It replaces the checkbox list, `#tf-leader` and `#pf-pm`. Its total height is ab
   - **Removing the lead in a new task:** the next chip in selection order becomes leader (never the lowest id), with an announcement.
   - **Removing the lead in an edited task:** ★ clears and an amber cue reads "Choose a new ★ leader". Submit is blocked until one is chosen, so leadership never shifts silently.
   - **Project:** the PM may be unset. Clicking ☆ sets "★ PM", and clicking ★ PM again clears it, while that person stays a member.
+  - **Removing the PM in the picker:** un-starring and removing the PM is one save, with `pm_principal_id` (the new PM or `null`) and the reduced `member_ids` sent together (claude #3516).
   - **Submit** always sends an explicit `leader_principal_id` (tasks) and `expected_version`. On a 409, the existing `#tf-conflict` panel ("Use their version") rehydrates the picker.
 - **Accessibility:**
   - Zone A is a `radiogroup` (Left and Right move; Space or Enter sets the lead; Backspace or Delete removes).
