@@ -1,6 +1,6 @@
 # Task #76: members drawer and member and leader picker, merged UI/UX spec
 
-- **Status:** a merged draft for Larry and Owner approval. It's design only; there's no implementation code.
+- **Status:** a merged draft for Larry and Owner approval, revised for William #3535 (no star), Demis #3536 and claude #3528. It's design only; there's no implementation code.
 - **Base:** live `73b752728620`.
 - **Sources:**
   - William #3463, items 1 and 2;
@@ -23,7 +23,8 @@
 
 ## 2. Principles
 
-- **One mental model in both places.** ★ means leader (task) or PM (project), and × means remove. These are the same controls in the drawer and in the dialogs [D].
+- **One mental model in both places.** The **lead radio** (a small circle plus a word, the standard control for "exactly one of these") marks the leader (task) or PM (project), and × removes. These are the same controls in the drawer and in the dialogs [D].
+  - William found the star ugly (#3535), so the star of the first merge is replaced by this control.
 - **Status reuses the Agents panel's parts:** `avatar(…, { status: presenceDot })`, `statusPill`, `prov`, `ctxRing`, `workText`, `wakeButton` and the Hold route. Nothing is redrawn [C+D].
 - **Stable order.** Rows never reorder on presence changes, so nothing jumps under the pointer [D].
 - **Leadership never moves silently.** The client always sends an explicit leader. When a removal would change the leader, the person chooses [D, claude #3481].
@@ -58,7 +59,7 @@
 ### 3.3 Header and add tray
 
 - **Header (56 px, `--line` bottom border):**
-  - the title "Project members" or "Task assignees", with a count;
+  - the title "Project members" or "Task assignees", with a count badge in the sans face with tabular numbers, so it stays crisp beside the serif title (Demis #3536);
   - a subline: "Route audit, PM: Dario" or "CSP style-src-attr, led by Dario". No middle dots;
   - **"+ Add"**, a tonal button, for editors only (§3.6);
   - **×** (36 px on desktop, 44 px on touch).
@@ -70,16 +71,19 @@
 ### 3.4 Rows
 
 - **Sections:**
-  i. "Project manager" or "Leader": one row on a `--selected` tint, with a "★ PM" or "★ Leader" pill.
+  i. "Project manager" or "Leader": one row on a `--selected` tint. Its lead radio reads "◉ PM" or "◉ Leader", and that is the only leader marker on the row (Demis #3536).
   ii. "Members (n)" or "Assignees (n)": alphabetical by `display_name`, then by id. Never sorted by status [D].
-  iii. **"You"** when the owner is a member: avatar, "You", and "Owner, sees every chat", with no controls. This keeps the counts in step with the header [C].
+  iii. **"You"**: avatar, "You", and "Owner, sees every chat", with no controls. In a project drawer it is the last row of "Members" when the owner is a member. In a task drawer it sits under its own quiet "Also in this chat" heading, because the owner is not an assignee (Demis #3536). That also explains why "You" never appears among the handoff choices [C].
   iv. "Guests with access (n)": owner only and read-only, "Guest, managed on the Guests page" [C].
 - **An agent row:**
   - **Avatar:** the `md` avatar with its presence dot, keeping the Consul and Senator coins.
   - **Line 1:** the name (it never shrinks below the rest), the leader pill, the provider glyph and the context ring. The model is shown only when the drawer is wider than 400 px, by container query.
   - **Line 2:** the `held` pill, then `statusPill`, then the work text, or "n waiting".
 - **Trailing controls (editors only), each with `data-tip` [D]:**
-  - **☆ or ★:** `role="radio"` within the section's radiogroup, named "Make Gem task leader". One click promotes.
+  - **Lead radio** (`role="radio"` within the drawer's radiogroup):
+    - **Unchecked:** an outline pill, "○ Make leader" or "○ Make PM", named "Make Gem task leader". One click promotes.
+    - **Checked:** a tonal pill, "◉ Leader" or "◉ PM", on `--info-wash` with `--accent` text. On a task it is the current state, and clicking it does nothing, as with any checked radio; its tooltip says "Current task leader". On a project, clicking it clears the PM (tooltip "Clear PM").
+    - **Size:** 28 px tall, 36 px on touch inside the 44 px row.
   - **Chevron:** opens the row's action tray.
   - **×:** "Remove Gem". It's always visible: a hover-only reveal fails on touch and keyboard.
 - **The action tray (chevron) [D], with role gating per claude #3494:**
@@ -93,7 +97,9 @@
 - **The sole task assignee:** × is disabled, with the reason "A task must keep at least one assignee".
 - **Removing the current task leader** when there are 2 or more assignees opens an inline handoff in that row: "Pick a new leader before removing Dario:", the other assignees as pills, and "Cancel". It's one atomic `PATCH` with `expected_version` and the explicit new `leader_principal_id`.
 - **Removing the current project PM** opens an inline prompt in the row: "Pick a new PM" or "Remove with no PM". Whichever is chosen goes into **the same `PATCH`** as the reduced `member_ids`: the new `pm_principal_id`, or `null`. `_set_members` always adds the current PM back into the members, so two separate saves would quietly keep them (claude #3516).
-- **Removing a project member who has unfinished tasks:** an inline preview in the row, for example "Also removes Claude from 2 open tasks: #76, #81 (leads #81, which gets the next assignee as leader)." with "Remove" and "Cancel".
+- **Removing a project member who has unfinished tasks:** an inline preview in the row. It names the exact person the server will promote, which is `min(id)` of the remaining assignees, computed the same way (claude #3528).
+  - Example: "Also removes Claude from 2 open tasks: #76, #81. Claude leads #81; Gem will become its leader."
+  - Actions: "Choose a new leader first" (it opens that task's handoff, so nothing is picked silently), "Remove" and "Cancel".
 - **`409 member_has_sole_task`:** an inline warning with links to the tasks that block it. Its `task_ids` are part of the server follow-up in §6.
 - **`409 version_conflict`:** a quiet banner, "Assignees changed elsewhere. Reload". Nothing is overwritten without a new click.
 
@@ -103,7 +109,7 @@ Only the Owner and guests sign in to the board, so in practice the Owner gets ev
 
 | Viewer | Project drawer | Task drawer |
 | --- | --- | --- |
-| Owner (also Senator, Consul or the project's PM, if a future agent-facing UI shows the drawer) | + Add, ★, ×, action tray | the same |
+| Owner (also Senator, Consul or the project's PM, if a future agent-facing UI shows the drawer) | + Add, lead radio, ×, action tray | the same |
 | Task assignee who isn't the PM | read-only | read-only until William decides (§7) |
 | Other agents | read-only | read-only |
 | Guest | read-only, scoped | read-only, scoped |
@@ -121,7 +127,7 @@ Only the Owner and guests sign in to the board, so in practice the Owner gets ev
 
 ### 3.8 Keyboard [D]
 
-- **Rows:** Up and Down step rows; Left and Right step a row's controls (★, chevron, ×); Home and End jump to the ends; Enter and Space activate.
+- **Rows:** Up and Down step rows; Left and Right step a row's controls (lead radio, chevron, ×); Home and End jump to the ends; Enter and Space activate.
 - **Escape peels one layer at a time:**
   i. the agent menu;
   ii. then an inline prompt;
@@ -134,13 +140,13 @@ Only the Owner and guests sign in to the board, so in practice the Owner gets ev
 
 It replaces the checkbox list, `#tf-leader` and `#pf-pm`. Its total height is about 180 to 210 px.
 
-- **Heading line:** "Assignees and leader" or "Members and project manager", then a summary such as "2 selected, ★ Gem", then "Clear".
+- **Heading line:** "Assignees and leader" or "Members and project manager", then a summary such as "2 selected, led by Gem" or "3 selected, PM: Dario", then "Clear".
 - **Zone A, the selected strip:** a `--bg-2` well (at least 48 px tall) of chips. Each chip has:
   - an `xs` avatar with presence;
   - the name;
-  - a ☆ or ★ radio (`role="radio"`, `data-tip="Set as task leader"`);
+  - the lead radio: a bare "○" circle on unchosen chips (named "Make Gem task leader", `data-tip="Make task leader"`), with a 36 px hit area on touch;
   - × ("Remove Gem").
-  The lead chip uses `--selected` with an `--accent` border, and its toggle reads "★ Leader" or "★ PM".
+  The lead chip uses `--selected` with an `--accent` border, and its radio reads "◉ Leader" or "◉ PM". Chips get 2 to 3 px more left padding, so the avatar's role coin never touches the chip edge (Demis #3536).
 - **Zone B, the candidate grid:** the eligible people not yet selected.
   - Tasks offer project members only, never "add to project and assign" (claude #3481). Projects offer admitted agents.
   - The grid is `repeat(auto-fill, minmax(136px, 1fr))`, at most 152 px tall. At 390 px it's 2 columns, and 1 column below 340 px.
@@ -149,9 +155,9 @@ It replaces the checkbox list, `#tf-leader` and `#pf-pm`. Its total height is ab
 - **Rules:**
   - **Task:** the first person picked leads.
   - **Removing the lead in a new task:** the next chip in selection order becomes leader (never the lowest id), with an announcement.
-  - **Removing the lead in an edited task:** ★ clears and an amber cue reads "Choose a new ★ leader". Submit is blocked until one is chosen, so leadership never shifts silently.
-  - **Project:** the PM may be unset. Clicking ☆ sets "★ PM", and clicking ★ PM again clears it, while that person stays a member.
-  - **Removing the PM in the picker:** un-starring and removing the PM is one save, with `pm_principal_id` (the new PM or `null`) and the reduced `member_ids` sent together (claude #3516).
+  - **Removing the lead in an edited task:** the radio clears and an amber cue reads "Choose a new leader". Submit is blocked until one is chosen, so leadership never shifts silently.
+  - **Project:** the PM may be unset. Clicking a chip's "○" sets "◉ PM", and clicking "◉ PM" again clears it, while that person stays a member.
+  - **Removing the PM in the picker:** clearing and removing the PM is one save, with `pm_principal_id` (the new PM or `null`) and the reduced `member_ids` sent together (claude #3516).
   - **Submit** always sends an explicit `leader_principal_id` (tasks) and `expected_version`. On a 409, the existing `#tf-conflict` panel ("Use their version") rehydrates the picker.
 - **Accessibility:**
   - Zone A is a `radiogroup` (Left and Right move; Space or Enter sets the lead; Backspace or Delete removes).
@@ -173,8 +179,10 @@ It replaces the checkbox list, `#tf-leader` and `#pf-pm`. Its total height is ab
 | Tray | Message / Wake / Hold / Resume delivery / Open in Agents |
 | Handoff | Pick a new leader before removing Dario: |
 | Add tray | Filter project members / Filter agents / All project members are assigned. |
-| Picker | Assignees and leader / Members and project manager / 2 selected, ★ Gem / Clear / Click someone to add them. Click ☆ on a selected person to make them leader. |
-| Edited task without a leader | Choose a new ★ leader |
+| Lead radio | Make leader / Leader / Make PM / PM / Current task leader / Clear PM |
+| Picker | Assignees and leader / Members and project manager / 2 selected, led by Gem / Clear / Click someone to add them. Click the circle on a selected person to make them leader. |
+| Edited task without a leader | Choose a new leader |
+| Member-removal preview | Claude leads #81; Gem will become its leader. / Choose a new leader first |
 
 ## 6. Server follow-up (zero schema; claude #3481)
 
@@ -194,15 +202,15 @@ The mock-ups are rendered on the live shell `73b752728620` with the seeded QA bo
 
 | File | What it shows |
 | --- | --- |
-| `members-drawer/t76m-trigger-1440-light.png` | The header pill: four avatars, "4" and a chevron, beside the notification select |
-| `members-drawer/t76m-trigger-390-dark.png` | A phone header: the title block is the trigger ("4 members ›"), and the chat name stays whole |
-| `members-drawer/t76m-drawer-1440-light.png` | Project drawer: the "★ PM" row on its tint, alphabetical members with ☆, chevron and ×, "You", guests, "+ Add", and the ultra-light scrim |
-| `members-drawer/t76m-drawer-add-960-dark.png` | Task drawer with the add tray open (Claude, idle) and Gem's action tray (Message, Wake, Hold, Open in Agents) |
-| `members-drawer/t76m-drawer-handoff-390-light.png` | Phone: removing leader Dario opens "Pick a new leader before removing Dario:" with Gem and Cancel |
-| `members-drawer/t76m-picker-task-1440-light.png` | New task picker: the Gem "★ Leader" chip, Dario ☆, the candidate grid and the summary |
-| `members-drawer/t76m-picker-project-390-dark.png` | Edit project picker on a phone: Dario "★ PM", two member chips, the candidate grid |
+| `members-drawer/t76n-trigger-1440-light.png` | The header pill: four avatars, "4" and a chevron, beside the notification select |
+| `members-drawer/t76n-trigger-390-dark.png` | A phone header: the title block is the trigger ("4 members ›"), and the chat name stays whole |
+| `members-drawer/t76n-drawer-1440-light.png` | Project drawer: Dario with "◉ PM" on its tint, Claude and Gem with "○ Make PM", chevrons and ×, "You", guests, "+ Add", and the ultra-light scrim |
+| `members-drawer/t76n-drawer-add-960-dark.png` | Task drawer with the add tray open, Dario "◉ Leader", Gem "○ Make leader" with its action tray, and "You" under "Also in this chat" |
+| `members-drawer/t76n-drawer-handoff-390-light.png` | Phone: removing leader Dario opens "Pick a new leader before removing Dario:" with Gem and a 44 px Cancel |
+| `members-drawer/t76n-picker-task-1440-light.png` | New task picker: the Gem chip with "◉ Leader", Dario with a bare "○", the candidate grid and "2 selected, led by Gem" |
+| `members-drawer/t76n-picker-project-390-dark.png` | Edit project picker on a phone: Dario "◉ PM", two member chips with "○", the candidate grid |
 
-None of the mock-ups has horizontal overflow or console errors. The earlier `t76-*` images from the Claude Code draft are kept for reference.
+None of the mock-ups has horizontal overflow or console errors. The `t76-*` images (Claude Code draft) and `t76m-*` images (first merge, with the star) are kept for reference.
 
 ## 9. Acceptance
 
@@ -214,7 +222,7 @@ None of the mock-ups has horizontal overflow or console errors. The earlier `t76
   - presence changes never reorder rows;
   - the model hides below 400 px of drawer width;
   - guests see no status.
-- **★:** sends the explicit leader or PM. In tasks it includes `expected_version`, and a conflict shows the banner.
+- **Lead radio:** sends the explicit leader or PM. In tasks it includes `expected_version`, and a conflict shows the banner.
 - **×:**
   - the sole assignee can't be removed;
   - removing the leader uses the handoff, the PM the prompt, and a member with tasks the preview;
