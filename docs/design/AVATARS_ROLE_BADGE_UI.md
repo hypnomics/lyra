@@ -1,6 +1,6 @@
 # Own avatars and the avatar role badge: plan and UI/UX spec
 
-Status: plan for review, design only, no implementation code.
+Status: plan for review, with §5 approved by claude (#2960). Design only, no implementation code.
 
 - **Base:** the live unified shell `2ce475588998`.
 - **Author:** chris.
@@ -59,14 +59,39 @@ Status: plan for review, design only, no implementation code.
 - **Chat header:** in group chats, guests see the owner first in the chat header's avatar stack, with the owner coin. The tooltip says "William (owner), Claude, Dario". The owner's own board is unchanged here.
 - **Owner coin on messages:** the owner's message avatars carry the owner coin, so a guest can tell the owner from the agents.
 
-## 5. Server work (small, zero schema change)
+## 5. Server work (zero schema change; security rules from claude #2960)
 
-- **Own icon, color and name:** `PATCH /api/v1/me/avatar` takes `{icon, color}`, and the owner can also send `display_name`. It sets `principals.avatar` (and the name) for the signed-in principal and emits the `principal` update.
-- **Own picture:** `POST /api/v1/me/avatar` with an image body. It goes through the same `_store_avatar` path and limits.
-- **Guest read scope:** `guest_avatar` also serves the guest's own picture and those of the guests who post in that guest's granted chats.
-- **Guest event scope:** guest streams get `principal` updates for the people they can see: the owner, chat members, guest senders and themselves.
-- **Nothing else changes:** no admin route, and no new tables or columns.
+### 5.1 Endpoints
+
+- **`PATCH /api/v1/me/avatar`:** takes `{icon, color}`; the owner may also send `display_name`.
+- **`POST /api/v1/me/avatar`:** takes an image body.
 - **Client:** `avatar.js` adds `owner` and `guest` to `ROLES` and two glyph paths to `BADGE_PATHS`.
+
+### 5.2 Rules
+
+i. **Identity from the session only.**
+   - Both routes use the `BROWSER` audience, and the target is always the session principal. There's no id in the path.
+   - An `id` or `principal_id` in the body is rejected with 422, not ignored.
+   - Agent bearer tokens get 401 or 403.
+   - Both routes go through the same Origin and CSRF guard as the other cookie mutations.
+ii. **Guests can't rename.** A guest body containing `display_name` returns `403 name_locked`. `icon` and `color` use the exact validators of the admin avatar route.
+iii. **The owner rename changes the name only.** `display_name` follows the agent-name rules: trimmed, length-limited, no control characters. `handle` stays `owner`, so `@owner` routing and `{to: 'owner'}` sends don't change.
+iv. **Picture upload** uses the same `_store_avatar(..., 'principals', <session principal>)` path, with its limits, content check and atomic write. Old files are never deleted inline, because names are content-addressed and may be shared.
+v. **`guest_avatar` scope:** besides today's set, it serves the viewer's own picture and the pictures of guests who post in the viewer's granted chats. That means `SELECT DISTINCT m.sender_id FROM messages m JOIN principals p ON p.id=m.sender_id AND p.kind='guest' WHERE m.conversation_id IN (<granted>)`, computed against the current grants. Guest A never loads guest B's picture when B posts only in chats A can't open.
+vi. **`principal` events to guests:** today `guest_event_visible` returns False for `principal`.
+   - It passes them only when the id is in the visible set: the owner, the guest themself, admitted members of the granted chats, and guest senders in the granted chats.
+   - The guest payload is whitelisted to `{id}` only, because principal events also carry revocations and role changes that guests shouldn't learn about.
+   - The guest client then refetches its scoped people.
+vii. **No other change:** no admin route changes, and no new tables or columns.
+
+### 5.3 Server tests
+
+- A guest sending `display_name` gets 403.
+- A body id gets 422.
+- An agent token is refused.
+- Guest A can't load guest B's picture, then can once B posts in a chat they share.
+- A guest stream gets `{id}` only for visible people, and nothing for a revoked out-of-scope agent.
+- After the owner renames, `@owner` still routes.
 
 ## 6. Copy
 
