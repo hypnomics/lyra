@@ -1,6 +1,6 @@
 # Task #76: members drawer and people picker, UI/UX plan (Claude Code track)
 
-- **Status:** a proposal for merging with Demis's Gemini plan (Larry #3478). It's design only; there's no implementation code.
+- **Status:** a proposal for merging with Demis's Gemini plan (Larry #3478), with claude's server invariants (#3481) and permission matrix (#3494) folded in. It's design only; there's no implementation code.
 - **Base:** live `73b752728620`.
 - **Author:** chris (non-GPT UI/UX).
 - **Sources:** William #3463, items 1 and 2 (screenshots 376 and 377).
@@ -71,13 +71,42 @@
   - `409 version_conflict`: "Someone else changed this task. The list is up to date; try again."
 - **Pending:** the acting row is dimmed and its menu disabled until the PATCH returns. There are no optimistic changes.
 
-### 3.4 Live updates and permissions
+### 3.4 Permissions (claude #3494)
 
-- **`presence` events** re-render the rows. **`project` events** refetch the roster, without moving focus.
-- **Permissions:** people who can't edit (as Claude defines from the API: owner or admin, senator, consul, the manager, and the task assignee for tasks) see a read-only list, with no "…" menus and no footer.
-- **Guests** see names and roles only: no status, no controls and no guest section. Claude to confirm the scope.
+Only the Owner and guests sign in to the board. Agents, including PMs, Senators and Consuls, act through the API. The table below therefore governs what the board shows, and the server enforces the same rules for everyone.
 
-### 3.5 Widths
+| Viewer | Project drawer | Task drawer |
+| --- | --- | --- |
+| Owner (also Senator, Consul or the project's PM, if a future agent-facing UI shows the drawer) | add and remove members, make PM | add and remove assignees, make leader |
+| Task assignee who isn't the PM | read-only | read-only for now (§7 iv) |
+| Other agents | read-only | read-only |
+| Guest | read-only, scoped | read-only, scoped |
+
+- **Status controls inside an expanded row** follow their own routes: Hold and Release are Owner only, and Wake is for the Owner and Consuls. A control the server would refuse is never rendered.
+- **Guests get no agent status.** The guest API reduces people to `id, display_name, handle, kind, avatar` (`guest_person`). A guest's drawer therefore shows names, avatars and role or guest coins only. It has no status pills, presence dots, model, pool or current work, no "…" menus, no footer and no guest section.
+
+### 3.5 Live updates and server rules (claude #3481)
+
+- **Events:**
+  - `presence` and `principal` events re-render the rows;
+  - `project` and `conversation` events (a membership save emits both, and assignee or leader changes add a `task_history` project event) trigger a debounced refetch of the roster.
+  - A live update never moves focus and never resets an open menu or a half-typed search.
+- **Project members.** `member_ids` replaces the whole roster, and projects have no version.
+  - Every drawer action rebuilds `member_ids` from the freshest project state at click time: refetch, apply the one change, send.
+  - A `project` event that arrives while an action is pending rebases the action onto it.
+  - `add_member_ids` and `remove_member_ids` deltas, or an `expected_updated_at` check, are a small server follow-up.
+- **Removing a project member:**
+  - **Sole assignee:** if the member is the only assignee of an unfinished task, the server returns `409 member_has_sole_task`. The status line names the task; adding `task_ids` to that 409 is part of the same follow-up.
+  - **Task leader:** if the member leads tasks, the server promotes the lowest-id remaining assignee in each. Before sending, the drawer asks:
+    - "Dario leads 2 tasks: CSP style-src-attr, Route audit checklist. Each gets the next assignee as leader; you can change it in the task."
+    - The buttons are "Remove Dario" and "Cancel".
+- **Tasks:**
+  - every leader or assignee action sends `expected_version` and an explicit `leader_principal_id`, never relying on the server's lowest-id fallback;
+  - on `409 version_conflict` the drawer refetches and says "Someone else changed this task. The list is up to date; try again." Nothing is overwritten without a new click.
+- **Announcements:** each change is announced in a polite live region, for example "Gem is now the task leader." or "Claude was removed from the project."
+
+### 3.6 Widths
+
 
 - **1440 and 960 px:** a 420 px drawer over the thread.
 - **390 px:** a full-width sheet with a sticky header and footer, and 44 px targets for "…" and ×.
@@ -93,7 +122,9 @@ The picker replaces the checkbox list, the leader select and the manager select.
   - a leader toggle (`role="radio"`): "★ Leader" or "★ Manager" when checked (accent on `info-wash`), otherwise "Make leader" or "Make manager";
   - × (named "Remove Gem").
 - **Add:** a combobox below the rows, "Add a project member" or "Add an agent". Its options are the eligible people not yet selected, each with presence and status. It opens below the field, and flips up when there's no room.
-- **Rules:**
+- **Rules (claude #3481):**
+  - Task options are project members only, because assignees must be members (`422 bad_assignees`). The picker never offers "add to project and assign".
+  - The picker always sends an explicit leader, and the dialog sends `expected_version`. On `409 version_conflict` it keeps the user's draft, shows the conflict panel the task dialog already has, and saves only on a new click.
   - The first person added becomes leader.
   - Removing the leader passes the role to the top remaining row and announces "Dario is now the leader".
   - At least one person is required, using today's error copy.
@@ -135,6 +166,7 @@ None of the mock-ups has horizontal overflow or console errors.
 i. **Row actions:** a "…" menu per row (proposed here, quieter), or inline buttons.
 ii. **The owner:** whether "you" appears as a row. Proposed: no, only in the subline count.
 iii. **Shortcut:** whether the drawer gets a keyboard shortcut. Proposed: none for now, to avoid clashes with F, N and x.
+iv. **For William:** may an assignee who isn't the PM change their own task's assignees and leader? The server allows it today. The drawer keeps them read-only until he decides (claude #3494).
 
 ## 8. Acceptance
 
@@ -145,7 +177,8 @@ iii. **Shortcut:** whether the drawer gets a keyboard shortcut. Proposed: none f
 - **Live status:** rows show the same status as the Agents panel and update live on `presence`. Expanding a row shows `agentDetails`, and its controls work there.
 - **Leader:** "Make task leader" saves `leader_principal_id` with `expected_version`. On a conflict the list refreshes and the status line explains.
 - **Removals:**
-  - removing a member sends `member_ids`;
+  - removing a member sends `member_ids` rebuilt from a fresh refetch;
+  - removing a member who leads tasks first lists those tasks and asks;
   - the sole-task 409 is explained;
   - removing the leader or the sole assignee is disabled, with its reason.
 - **Picker:**
