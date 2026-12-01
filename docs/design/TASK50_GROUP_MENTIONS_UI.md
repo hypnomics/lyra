@@ -6,8 +6,10 @@ This spec adds only the visible layer. Counting, alert and reconnect behavior ar
 
 ## 1. Principles
 
+- **Badge tokens unchanged.** "Unread pill" in this spec means the existing `.count-badge` with its current accent token (the same pill as the Chats tab); Task #50 adds no new badge color.
+
 - **One rule, every surface.** A group chat's effective mode (its own setting, else the global one) decides its count; every surface reads that one number (contract #2238 item 3).
-- **Quiet, not hidden.** In "@owner only" mode a group with new chatter but no mention for the Owner shows a quiet dot, never a red count, so activity stays visible without asking for attention.
+- **Quiet, not hidden.** In "@owner only" mode a group with new chatter but no mention for the Owner shows a quiet dot, never an unread count pill, so activity stays visible without asking for attention.
 - **The words say where a setting comes from.** "Default" always names the current global value; an explicit choice never says "Default". Icons appear only for explicit choices, so the default case adds no noise.
 - **Existing parts only.** The bell, `.ctx-menu`, `.lyra-select` (#53), `.count-badge` and `.mention-badge`, tonal buttons (#51), tokens. New pieces are one small switch inside the bell menu and the quiet dot.
 
@@ -50,8 +52,8 @@ The existing row context menu of project and task chats gains a "Notifications" 
 
 | Effective mode | Unread state | Row | Totals (Chats tab, title, rollups, Unread menu, x, Chat buttons) |
 | --- | --- | --- | --- |
-| All messages | n unread, k mentions | red count n, @k badge when k > 0 (as today) | n |
-| @owner only | k > 0 mentions | red count k and @k badge | k |
+| All messages | n unread, k mentions | unread pill n (existing `.count-badge`, accent token, unchanged), @k `.mention-badge` when k > 0 (as today) | n |
+| @owner only | k > 0 mentions | unread pill k and @k `.mention-badge` | k |
 | @owner only | unread, no mentions | **quiet dot**: 7 px `--muted` circle where the count sits, title not bold; tooltip "3 new messages, none mention you" | 0 |
 | any | nothing unread | nothing | 0 |
 
@@ -62,14 +64,14 @@ The existing row context menu of project and task chats gains a "Notifications" 
 
 ## 5. Mock-ups
 
-Rendered on the live shell `2ce475588998` with the seeded QA board; the Task #50 pieces are injected in the DOM (prototype only). State shown: Route audit follows the default with 3 unread non-mentions (quiet dot); CSP style-src-attr follows the default with 1 unread mention plus chatter (red 1 and @); Write QA checklist is explicit All messages (bell glyph, red 2); Lecture notes v2 is explicit @owner only ("@" glyph). The Chats tab shows 3, so the chatter is out of the totals.
+Rendered on the live shell `2ce475588998` with the seeded QA board; the Task #50 pieces are injected in the DOM (prototype only). State shown: Route audit follows the default with 3 unread non-mentions (quiet dot); CSP style-src-attr follows the default with 1 unread mention plus chatter (unread pill 1 and @); Write QA checklist is explicit All messages (bell glyph, unread pill 2); Lecture notes v2 is explicit @owner only ("@" glyph). The Chats tab shows 3, so the chatter is out of the totals.
 
 | File | What it shows |
 | --- | --- |
 | `task50/t50-bell-1440-light.png` | Bell menu open, desktop off, group switch on; row states |
 | `task50/t50-select-1440-dark.png` | Header select open on a default-following chat |
 | `task50/t50-bell-390-dark.png` | Bell menu inside the 390 px viewport, 44 px rows |
-| `task50/t50-list-390-light.png` | Quiet dot, explicit glyphs, red counts and @ on a phone |
+| `task50/t50-list-390-light.png` | Quiet dot, explicit glyphs, unread pills and @ on a phone |
 | `task50/t50-thread-390-dark.png` | Header control collapsed to its "@" icon below 960 px |
 
 No horizontal overflow and no console errors in any of the five.
@@ -101,7 +103,7 @@ No horizontal overflow and no console errors in any of the five.
 
 - Bell menu at 1440 and 390, light and dark: both items, the blocked state, focus return, 44 px rows.
 - Two chats A (default) and B (explicit @owner only): flipping the global switch changes A's trigger text, glyph-free row and counts, and leaves B's text, glyph and counts.
-- A group with 3 unread non-mentions in @owner only mode: quiet dot with its tooltip, zero in every total, absent from the Unread list; switching it to All messages shows a red 3 at once, with no sound and an unchanged read cursor.
+- A group with 3 unread non-mentions in @owner only mode: quiet dot with its tooltip, zero in every total, absent from the Unread list; switching it to All messages shows an unread pill of 3 at once, with no sound and an unchanged read cursor.
 
 ## 10. Open question for William
 
