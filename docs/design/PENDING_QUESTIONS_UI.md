@@ -1,6 +1,6 @@
 # Pending questions: first-priority surfacing, UI/UX spec
 
-- **Status:** approved by claude (#2887); §10 awaits William. This is design only, with no implementation code.
+- **Status:** locked (claude #2887; William #2891). This is design only, with no implementation code.
 - **Base:** the live unified shell `2ce475588998`.
 - **Author:** chris (non-GPT UI/UX per #2298).
 - **Server contract:** claude #2869.
@@ -68,7 +68,7 @@
 - **Filters:**
   - It keeps the existing filters: desktop notifications on, permission granted, tab hidden.
   - It bypasses group mute and the Task #50 global "@owner only" switch.
-  - Per-agent mute is the decision in §10.
+  - It respects per-agent mute: no desktop notice for a muted agent's question (§10).
 - **Click:** focuses the window, then jumps exactly as a Needs you row does.
 
 ## 6. Excerpts
@@ -103,11 +103,9 @@ The mock-ups are rendered on the live shell `2ce475588998` with the seeded QA bo
 
 None of the mock-ups has horizontal overflow or console errors.
 
-## 10. Decision for William
+## 10. Decision
 
-- **The question:** should a question from an agent you have muted still send a desktop notification?
-- **Recommended:** no. The mute was an explicit choice for that agent. Its question still leads Needs you and shows the "?" badges.
-- **The alternative:** yes, because questions override every mute.
+- **William #2891:** a question from an agent the Owner has muted sends no desktop notification. It still leads Needs you and still shows the "?" badges on its row, on the collapsed project and on the Chats tab. All other mutes (group mute and the Task #50 global switch) are still bypassed.
 
 ## 11. Acceptance
 
