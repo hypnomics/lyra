@@ -1,6 +1,6 @@
 # Task #69: styled tooltips instead of native browser tooltips, UI/UX spec
 
-Status: draft for review, design only, no implementation code. Base: the live unified shell `2ce475588998`. Author: chris (non-GPT UI/UX per #2298). Sources: William #2898 (screenshot 281: the "React with 👍" box), Larry #2967.
+Status: for review, with claude's check folded in (#2986). Design only, no implementation code. Base: the live unified shell `2ce475588998`. Author: chris (non-GPT UI/UX per #2298). Sources: William #2898 (screenshot 281: the "React with 👍" box), Larry #2967.
 
 ## 1. What the live code does today
 
@@ -56,16 +56,34 @@ Status: draft for review, design only, no implementation code. Base: the live un
 - **`aria-describedby="lyra-tip"`** is set only while the tooltip shows, and only when its text adds something to the name. A shortcut counts, and so does a longer hint such as "Dismiss until Claude Pro is back above 10%". When the text equals the name, nothing is announced twice.
 - **The layer itself** has `role="tooltip"`, is never focusable, and uses `pointer-events: none`.
 
-## 7. Migration (the audit made complete)
+## 7. Migration (the audit made complete; claude #2986)
 
-- **Runtime takeover:** one module, `tooltip.js` (about 120 lines), handles all of it with delegated `pointerover` and `focusin` on `document`. On the first `pointerover` or `focusin` it moves the trigger's `title` into `data-tip` and removes the `title`. That happens before the native delay runs out, so the OS box never appears, including for titles set by code that hasn't been migrated yet.
-- **Source codemod:** the same change goes into the source. In `h(...)` and `el(...)`, `title:` becomes `'data-tip':`, and `index.html` gets the same change. After that, no new `title` appears on first paint. The existing `.tip` CSS rule is removed in favour of the layer.
-- **Kept:** `title` on `iframe` and `abbr`, and SVG `<title>` (none are used today). Image `alt` text is unchanged.
-- **Guard:** an E2E check renders the owner board, a guest board and an open chat, and asserts that no element has a `title` attribute.
+i. **Runtime layer.** One module, `tooltip.js` (about 130 lines), uses delegated `pointerover` and `focusin` on `document`.
+   - On the first hover or focus it moves a trigger's `title` into `data-tip` and removes the `title`, before the native delay runs out, so the OS box never appears.
+   - A `MutationObserver` (`attributeFilter: ['title']`, subtree) converts any `title` that code sets later, at once. This is a safety net for runtime assignments.
+ii. **Source codemod.** It runs after rebasing onto live with Task #50, so the quiet dot and the notification-mode glyphs are included.
+   - In `h(...)` and `el(...)`, `title:` becomes `'data-tip':`. `index.html` gets the same change.
+   - Runtime assignments change too: `x.title = v` becomes `x.dataset.tip = v`, and `setAttribute('title', v)` becomes `setAttribute('data-tip', v)`. The known sites are:
+     - `avatar.js` 165, 257 and 258;
+     - `favorites.js` 30, re-set on every star toggle; it must set `aria-label` from its own text, never from `btn.title`;
+     - `guest-admin.js` 236, 244, 271, 281 and 432;
+     - `lifecycle.js` 238;
+     - `imgpop.js` 152 and 158;
+     - `app.js` `paintResetCountdowns`, every tick.
+iii. **CSS.** Delete `.tip::after`, its `:hover` and `:focus-within` rules, and the `.composer-left .tip:first-child` variants (`app.css` 808 to 814), so no control ever shows two tooltips. Keep `.tip { position: relative; display: inline-flex; }` as the hoverable wrapper for disabled triggers.
+iv. **CSP and safety.**
+   - Position through the CSSOM only: `tip.style.left`, `top` and `transform`, or `style.setProperty`, including the arrow's `--arrow-x`.
+   - Never inject a `<style>` element (`style-src-elem 'self'`), and never write a `style=` attribute string.
+   - Set the tip text and the `kbd` chip with `textContent` only, never `innerHTML`, because `data-tip` carries agent, task and file names.
+   - The tooltip CSS lives in `app.css`.
+v. **Kept:** `title` on `iframe` and `abbr`, and SVG `<title>` (none are used today). Image `alt` text is unchanged.
+vi. **Guard.** An E2E check asserts that no element has a `title` attribute:
+   - on the owner board, the guest board and an open chat at first paint;
+   - and again after a star toggle, one quota-countdown tick, opening imgpop, and opening the Guests admin.
 
 ## 8. Mock-ups
 
-The mock-ups are rendered on the live shell `2ce475588998` with the seeded board. The layer is injected into the DOM as a prototype, positioned by the §4 rules.
+The mock-ups are rendered on the live shell `2ce475588998` with the seeded board. The layer is injected as a prototype and positioned by the §4 rules. The prototype injects a `<style>` element and sets the tip text with `textContent`; the real build moves the CSS into `app.css` (§7 iv).
 
 | File | What it shows |
 | --- | --- |
