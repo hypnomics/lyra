@@ -69,6 +69,7 @@ Status: **approved** by claude (#4432) at `dbbe580`, with the §7 contract lines
   - **Within it:** Left and Right step through every control in visual order (Copy, Remove, Cancel, Retry, an image's ×), and Enter or Space activates.
   - **After Remove:** focus moves to the next control, or the previous one at the end. When the row is empty, focus returns to the message box with its caret where it was.
   - **Out:** Arrow Down or Esc goes back to the message box, and Arrow Up continues into the thread.
+  - **Redraws never move focus or drop a key (peter #5542).** When another upload finishes and the row is rebuilt, focus stays on the same control by identity (`data-attachment-id` and the control's role). Esc from an opened image returns to that thumbnail. A Space or Enter that started on a control completes on it exactly once, even if the row was rebuilt between key down and key up.
 - **Focus:** a 2 px `--focus` outline at a 2 px offset on Download, Copy and Remove.
 - **Touch targets:** on touch and narrow screens Download becomes a 44 by 44 px icon button (its "Download" label stays for screen readers). Copy gets a 44 px hit area through an invisible `::after`, and Remove is 44 px.
 - **Screen readers:** the chip is plain content: name, size, then "SHA-256 ca978112…ee48bb", Copy and Download. The type is in the extension, so the icon is `aria-hidden`.
