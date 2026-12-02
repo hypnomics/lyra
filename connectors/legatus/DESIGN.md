@@ -185,7 +185,12 @@ Status: contract for Task #101 (Wave 2, owner decision #5358), by dario, on `5bd
 - **`profile_dir`:** required for `codex`, and passed to the child as `CODEX_HOME`, so Legatus never uses the member's own `~/.codex`. It must exist and satisfy the §11 mode rule (no group or other bits).
 - **Sign-in:** the member signs in once with `CODEX_HOME=<profile_dir> codex login`. Legatus never starts a login flow.
 - **Child environment:** the parent's environment, minus `OPENAI_API_KEY` and `CODEX_API_KEY`, plus `CODEX_HOME`. A stray key in the member's shell therefore can't move the session to API billing outside its account pool.
-- **`permission_policy`:** mapped in §12.6.
+- **`permission_policy`:** `read_only` (the default), `deny_all`, `allow_all` or `full_access`, mapped in §12.6.
+  - It is set at the top level or per session (`sessions[].permission_policy` overrides the top level).
+  - It is read only from the local `host.json`.
+- **Windows:** `command[0]` must resolve, through `shutil.which` with `PATHEXT`, to a `.exe` file.
+  - Startup refuses `.cmd`, `.bat` and `.ps1` shims and names the fix: point `command[0]` at `codex.exe` itself.
+  - This avoids starting `cmd.exe` and its argument quoting.
 
 ### 12.3 Wire protocol
 
@@ -278,37 +283,59 @@ Status: contract for Task #101 (Wave 2, owner decision #5358), by dario, on `5bd
 
 ### 12.6 Permission policy
 
-Codex enforces its sandbox itself and asks only about actions outside it. Legatus sets the sandbox and approval policy at thread start (and resume), and answers each request.
+Codex enforces its sandbox itself and asks only about actions outside it.
+- Legatus sets the sandbox and approval policy at thread start and resume.
+- It sends both again on every `turn/start`. They are stable per-turn overrides, documented "for this turn and subsequent turns", so the sender rule below can change them per turn.
+- The two fields have different shapes on the wire:
+  - `thread/start` and `thread/resume` take `sandbox` as a kebab-case string, such as `"read-only"`.
+  - `turn/start` takes `sandboxPolicy` as a tagged object, such as `{"type": "readOnly"}` or `{"type": "dangerFullAccess"}`.
 
 | `permission_policy` | `sandbox` | `approvalPolicy` | approval requests |
 | --- | --- | --- | --- |
 | `deny_all` | `read-only` | `untrusted` | decline every request |
 | `read_only` (default) | `read-only` | `on-request` | decline every request |
-| `allow_all` (unsafe) | `workspace-write` | `on-request` | accept once |
+| `allow_all` | `workspace-write` | `on-request` | accept once |
+| `full_access` (owner opt-in, owner #5547) | `danger-full-access` | `never` | none arrive; any that do are accepted once |
 
-- **Never chosen:**
-  - `danger-full-access` and `never`;
-  - `acceptForSession`;
-  - an execpolicy or network amendment.
+- **`full_access`:** for hosts whose owner wants agents to control the computer.
+  - Codex runs every command with the OS user's full rights, with no sandbox and no prompts.
+  - The agent can read, change and send anything that user can, including over the network.
+  - The summaries-only filter still governs what Legatus itself uploads, but it can't limit what the agent does on the machine.
+- **Who sets it (claude #5554).** These rules are tested:
+  - Only the local `host.json` sets `full_access`, and only that host's owner edits that file.
+  - No board action, Lyra message, model switch, check-in answer or other agent can turn it on or change it.
+  - Legatus reads no policy from the server.
+  - A session without an explicit setting runs `read_only`.
+  - `status.json` and `legatus status` show each session's mode (a `MODE` column).
+  - Startup logs the mode locally.
+- **Sender rule.** Under `full_access` and `allow_all`, a turn whose sender has `kind == "guest"` runs as `read_only`:
+  - `sandboxPolicy {type: "readOnly"}` and approvals declined on that turn;
+  - the next owner or agent turn restores the session's mode.
+
+  The F4 preamble asks the model to respect guest scope. This rule enforces it on the machine as well.
+- **ACP sessions (Wave 1).** ACP has no sandbox switch that Legatus controls.
+  - For an ACP session, `full_access` answers every permission request with `allow_once`, like `allow_all`.
+  - During a guest turn it answers by the `read_only` table.
+  - The same `host.json` rules and the `MODE` column apply, so both waves behave alike on owner-controlled machines.
+- **Never chosen:** `acceptForSession`, an execpolicy or network amendment, or `allow_always`.
+  - `danger-full-access` and `never` are chosen only under `full_access`.
 - **Requests from Codex:**
 
   | request | answer |
   | --- | --- |
-  | `item/commandExecution/requestApproval`, `item/fileChange/requestApproval` | `{decision: "accept"}` or `{decision: "decline"}` |
-  | `item/permissions/requestApproval` | `{permissions: {}, scope: "turn"}`, an empty grant, under every policy |
+  | `item/commandExecution/requestApproval`, `item/fileChange/requestApproval` | `{decision: "accept"}` or `{decision: "decline"}`, by the turn's effective policy |
+  | `item/permissions/requestApproval` | `{permissions: {}, scope: "turn"}`, an empty grant; Legatus never widens the sandbox mid-turn |
   | `mcpServer/elicitation/request` | `{action: "decline"}` |
   | `item/tool/requestUserInput` (experimental, so not expected) | `{answers: {}}` |
   | `item/tool/call`, `account/chatgptAuthTokens/refresh`, `attestation/generate`, anything unknown | `-32601` |
 
-  - Legatus never widens the sandbox at run time.
   - `requestUserInput` gets no answers because there is no human on the host. The agent asks in its Lyra reply instead.
   - Legatus registers no dynamic tools, supplies no external tokens and requests no attestation, so those requests get `-32601`.
   - Every decision emits `approval.decided{tool, decision}`.
-- **Reads are not confined. This differs from ACP.** Codex's sandbox limits writes and network, not reads.
-  - In `protocol.rs`, `has_full_disk_read_access()` returns true for every sandbox policy Legatus can choose, and the macOS profile allows `file-read*`.
-  - Under `read_only` and `deny_all`, a session can read any file its OS user can, and what it reads can end up in its reply text. The summary filter never uploads tool output, but it can't filter what the model writes.
-  - Phase 1's `read` tools have the same exposure. It is spelled out here because Codex also runs shell commands.
-  - A host that needs tighter limits runs Legatus as a dedicated OS user whose home holds only the workspace and the profile.
+- **Restricted modes don't confine reads.** Codex's sandbox limits writes and network, not reads.
+  - In `protocol.rs`, `has_full_disk_read_access()` returns true for every sandbox policy, and the macOS profile allows `file-read*`.
+  - Under `read_only` and `deny_all`, a session can read any file its OS user can, and that can reach its reply text.
+  - A host that needs tighter limits runs Legatus as a dedicated OS user.
   - `deny_all` still lets Codex run its built-in known-safe read commands without asking.
 
 ### 12.7 Models and effort
@@ -323,6 +350,7 @@ Codex enforces its sandbox itself and asks only about actions outside it. Legatu
   - The status model is the desired one, and the next turn confirms it.
   - Effort switching is supported. Phase 1's `apply_model` returns `unsupported` for effort; the Codex path accepts it.
 - **Startup:** the model and effort come from the `thread/start` or `thread/resume` reply, unless a `desired` pair is stored.
+- **Unset overrides:** when there is no `desired` pair (for example, `model/list` answered `-32601`), `turn/start` omits `model` and `effort` rather than sending `null` (larry #5434).
 - **Core change:** `session.py` reads the ACP fields (`adapter.models["availableModels"]`, `currentModelId`) directly. Both adapters therefore expose `catalog_entries()`, `current_model()`, `current_effort()` and `set_model(model, effort)`, and `session.py` stops using ACP field names.
 
 ### 12.8 Quota, context and check-in
@@ -362,6 +390,18 @@ Codex enforces its sandbox itself and asks only about actions outside it. Legatu
   - each failed-turn kind giving a short reply that contains no `error.message` text;
   - the child environment: `CODEX_HOME` is the profile, and `OPENAI_API_KEY` and `CODEX_API_KEY` are absent;
   - config refusals: an extra argv item, a missing `profile_dir`, and a profile with group or other bits.
+  - modes:
+    - `full_access` comes only from `host.json`, and the board, messages, model switches and check-in answers can't change it;
+    - the default is `read_only`;
+    - status shows the mode;
+    - every `turn/start` carries an explicit `sandboxPolicy` and `approvalPolicy`;
+    - a guest turn under `full_access` runs read-only, and the next owner turn restores full access;
+    - an ACP session under `full_access` behaves the same way.
+  - Windows-only cases run on a Windows runner and are skipped elsewhere, as in the connector's suite:
+    - a `.cmd` shim is refused;
+    - the job object kills the whole process tree;
+    - closing stdin shuts the child down;
+    - the `profile_dir` ACL check.
 - **Privacy assertion:** the fake server puts a token, an email, an account id, a user id, absolute paths and a host name in its replies and outputs. None of them may appear in any uploaded payload, in `status.json` or in the progress bullets.
 - **Fixtures:** where practical, they are checked against `codex app-server generate-json-schema` from the pinned Codex build.
 - **Acceptance:** all suites stay green, and CI needs no Codex binary or account.
@@ -377,17 +417,30 @@ Codex enforces its sandbox itself and asks only about actions outside it. Legatu
 - Which commands `untrusted` treats as known-safe.
 - Whether `thread/resume` restores a thread after a Codex upgrade.
 - The `context_pct` formula. Codex's own UI subtracts a baseline.
+- Where `codex.exe` sits in each Windows install (the npm package's bundled binary or a standalone release). The host owner sets the path in `host.json`.
+- How mature Codex's Windows sandbox is for the restricted modes. `full_access` doesn't use it.
+- Whether app-server ends its own child processes on stdin EOF. Legatus's job object and process group cover that case regardless.
 
 ### 12.11 Hosts, trial and rollout
 
 - **Where the Wave 2 agents run:** 8 of the 9 share one Windows host, and 1 runs on a macOS host.
-- **Windows gap:** the phase 1 core is POSIX-only. `asyncio.start_unix_server`, `loop.add_signal_handler` and the §11 mode checks don't work on native Windows. The Windows agents need one of two routes:
-  - **WSL2 (recommended):** Legatus, Codex and the workspaces run inside WSL2, with the profile signed in there. It needs no code change and uses Codex's Linux sandbox.
-  - **Native port:** the control channel moves to a named pipe or loopback TCP with a token file, and ACL checks replace the mode checks. It means more code and a second sandbox to verify. It stays a later task.
+- **Native Windows (owner #5547; WSL2 dropped).** The phase 1 core already runs natively on Windows:
+  - `host.py` uses a loopback control endpoint with a token in `control.json`, `msvcrt` locks and `signal.signal`;
+  - `config.check_private` checks the owner SID through PowerShell instead of mode bits;
+  - `jsonrpc.py` spawns with `CREATE_NO_WINDOW`.
+
+  The Codex adapter adds only:
+  - **Spawn:** `codex.exe` from `host.json` (§12.2), with no shell.
+  - **Process tree:** each child runs in a Windows job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (reuse `lyralib.switch_runner`'s job helper). Under `full_access` the agent starts its own processes, and closing the job ends them all. On POSIX the child gets `start_new_session=True`, and the final kill is `killpg`.
+  - **Stop:** close stdin first (app-server shuts down on EOF) and wait 5 s. Then terminate the job (Windows) or send SIGTERM and then SIGKILL to the group (POSIX).
+  - **Profile:** `profile_dir` goes through `check_private(directory=True)`.
+  - **Paths:** workspaces on NTFS use the existing drive-letter and UNC rules of the outbound filter.
 - **Trial (M4 style):**
   - one GPT agent, on a host whose owner agrees;
   - one task-chat round trip, an interrupt, and a model and effort switch;
-  - quota shown on the board.
+  - quota shown on the board;
+  - the session's mode shown in `legatus status`;
+  - one guest-turn check.
 - **Choice of agent and host:** William decides through a card in the Task #101 chat.
 - **Moving an existing handle onto Legatus:** follows Task #91's Wave 1 procedure. This section adds nothing to it.
-- **Rollout:** after the trial, the Windows agents move one by one, the longest queue first, since relieving the backlog is the point.
+- **Rollout:** after the trial, the Windows agents move natively, one at a time, the longest queue first.
