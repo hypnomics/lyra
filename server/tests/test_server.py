@@ -184,7 +184,7 @@ class FavoritesTests(ServerCase):
         copy.executescript("DROP TABLE favorites; UPDATE meta SET value='14' WHERE key='schema_version';")
       db = Database(path)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '16')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '17')
         self.assertEqual(db.one("SELECT display_name FROM principals WHERE kind='owner'")[0], 'Owner')
         self.assertEqual(db.one('SELECT COUNT(*) FROM favorites')[0], 0)
         self.assertIn('ix_favorites_recent', [r['name'] for r in db.all('PRAGMA index_list(favorites)')])
@@ -206,7 +206,7 @@ class FavoritesTests(ServerCase):
         snapshot.execute("UPDATE meta SET value='15' WHERE key='schema_version'")
         snapshot.commit()
       with closing(Database(path)) as db:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '16')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '17')
         self.assertEqual([tuple(row) for row in db.all('SELECT * FROM favorites')], before)
         self.assertIn('ix_favorites_recent', [row['name'] for row in db.all('PRAGMA index_list(favorites)')])
 
@@ -569,8 +569,8 @@ class GuestAccountTests(ServerCase):
     board = fetch('/board')
     self.assertEqual(board['projects'], fetch('/projects')['projects'])
     self.assertEqual(board['conversations'], fetch('/conversations')['conversations'])
-    self.assertEqual(board['viewer'], {'principal_id': guest_id, 'display_name': 'task-reader', 'handle': 'task-reader', 'role': 'guest'})
-    self.assertEqual(set(board), {'viewer','owner','agents','projects','conversations','settings','favorites','questions_open','hosts','pools','needs','server_storage','last_event_id'})
+    self.assertEqual(board['viewer'], {'principal_id': guest_id, 'display_name': 'task-reader', 'handle': 'task-reader', 'role': 'guest', 'avatar': None})
+    self.assertEqual(set(board), {'viewer','owner','guest_faces','agents','projects','conversations','settings','favorites','questions_open','hosts','pools','needs','server_storage','last_event_id'})
     self.assertEqual(board['favorites'], [])
     self.assertEqual(board['hosts'] + board['pools'] + board['needs'], [])
     self.assertIsNone(board['server_storage'])
@@ -720,6 +720,66 @@ class GuestAccountTests(ServerCase):
       self.assertEqual(frames, ['message','reaction','project','task_history','conversation'])
     self.assertEqual(owner.call('DELETE',self.admin+f"/{ident['user']['principal_id']}")[0],200)
     self.assertEqual(guest.call('GET','/api/v1/board')[0],401)
+
+  def test_self_avatar_browser_identity_and_stable_owner_address(self):
+    path = '/api/v1/me/avatar'
+    owner, guest = self.owner(), Client(self.base)
+    self.assertEqual(self.signup(guest, self.invite(owner), 'portrait-guest')[0], 200)
+    agent = self.agent(owner, 'portrait-agent')
+    for method in ('PATCH', 'POST'):
+      self.assertEqual(agent.call(method, path, {})[0], 401)
+      self.assertEqual(guest.call(method, path, {}, headers={'Origin': 'https://other.invalid'})[0], 403)
+      for field in ('id', 'principal_id'):
+        self.assertEqual(guest.call(method, path, {field: agent.pid})[0], 422)
+      status, error = guest.call(method, path, {'display_name': 'New name'})
+      self.assertEqual((status, error['error']), (403, 'name_locked'))
+    self.assertEqual(guest.call('PATCH', path, {'color': 'teal', 'icon': 'leaf'})[0], 200)
+    self.assertEqual(guest.call('PATCH', path, {'color': 123})[0], 422)
+    self.assertEqual(guest.call('PATCH', path, {'image': '/api/v1/avatars/other.png'})[0], 422)
+    self.assertEqual(guest.call('GET', '/api/v1/board')[1]['viewer']['avatar'],
+                     {'color': 'teal', 'icon': 'leaf'})
+    original = owner.call('GET', '/api/v1/auth/me')[1]['user']
+    self.addCleanup(owner.call, 'PATCH', path, {'display_name': original['display_name']})
+    for name in ('', 'a'*65, 'A\nB'):
+      self.assertEqual(owner.call('PATCH', path, {'display_name': name})[0], 422)
+    st, result = owner.call('PATCH', path, {'display_name': '  William  '})
+    self.assertEqual((st, result['display_name']), (200, 'William'))
+    routed = agent.call('POST', '/api/v1/messages', {'to': 'owner', 'body': '@owner portrait updated'})
+    self.assertEqual(routed[0], 200, routed[1])
+    self.assertEqual(routed[1]['message']['recipient']['id'], original['principal_id'])
+    self.assertEqual(owner.call('GET', '/api/v1/auth/me')[1]['user']['handle'], 'owner')
+
+  def test_guest_portraits_and_principal_events_follow_current_grants(self):
+    owner, alice, bob = self.owner(), Client(self.base), Client(self.base)
+    member = self.agent(owner, 'portrait-member')
+    def project(name):
+      return owner.call('POST', '/api/v1/projects', {'name': name, 'member_ids': [member.pid]})[1]['project']
+    shared, private = project('Portrait shared'), project('Portrait private')
+    def signup(client, name, projects):
+      ident = self.signup(client, self.invite(owner, project_ids=[p['id'] for p in projects]), name)
+      self.assertEqual(ident[0], 200, ident[1])
+      return ident[1]['user']['principal_id']
+    aid = signup(alice, 'portrait-alice', [shared])
+    bid = signup(bob, 'portrait-bob', [shared, private])
+    def updates(pid):
+      return self.app.guest_event_updates({'id': aid}, {'type': 'principal', 'payload': {'id': pid, 'action': 'updated'}})
+    def post(group):
+      return bob.call('POST', f"/api/v1/conversations/{group['conversation_id']}/messages", {'body': 'Here'})[0]
+    raw = bytes.fromhex('89504e470d0a1a0a') + bytes(range(70))
+    st, uploaded = bob.call('POST', '/api/v1/me/avatar', raw, headers={'Content-Type': 'image/png'})
+    self.assertEqual(st, 200, uploaded)
+    url = uploaded['url']
+    self.assertEqual(bob.call('GET', url), (200, raw))
+    self.assertEqual(post(private), 200)
+    self.assertEqual((alice.call('GET', url)[0], updates(bid)), (404, []))
+    self.assertEqual(post(shared), 200)
+    self.assertEqual(alice.call('GET', url), (200, raw))
+    for pid in (aid, bid, member.pid, self.app.owner_principal()['id']):
+      self.assertEqual(updates(pid), [('principal', {'id': pid})])
+    self.assertEqual(owner.call('POST', f'/api/v1/admin/principals/{member.pid}/revoke', {})[0], 200)
+    self.assertEqual(updates(member.pid), [])
+    self.assertEqual(owner.call('PATCH', f'{self.admin}/{aid}', {'project_ids': []})[0], 200)
+    self.assertEqual((alice.call('GET', url)[0], updates(bid)), (404, []))
 
   def test_guest_can_read_only_avatars_referenced_in_their_scope(self):
     owner = self.owner()
@@ -1020,7 +1080,7 @@ class GuestAccountTests(ServerCase):
       for _ in range(2):
         db = Database(path)
         try:
-          self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '16')
+          self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '17')
           self.assertEqual(tuple(db.one("SELECT id,principal_id,password_hash FROM users WHERE role='admin'")), old)
           self.assertEqual(db.one("SELECT glyph FROM role_badges WHERE role='senator'")[0], 'shield')
           self.assertEqual(db.one('SELECT COUNT(*) FROM guest_invites')[0], 0)
@@ -2349,7 +2409,7 @@ class SenateAndConsulTests(ServerCase):
       self.assertEqual(int(ver), SCHEMA_VERSION)
       self.assertIn('worker_ids', [r['name'] for r in db.all('PRAGMA table_info(task_history)')])
       self.assertIn('active_worker_principal_id', [r['name'] for r in db.all('PRAGMA table_info(tasks)')])
-      self.assertEqual(SCHEMA_VERSION, 16)
+      self.assertEqual(SCHEMA_VERSION, 17)
       self.assertIn('avatar', [r['name'] for r in db.all('PRAGMA table_info(projects)')])
       self.assertEqual(db.one('SELECT COUNT(*) FROM role_policies')[0], 4)
       self.assertIn('model_catalog', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
@@ -2469,7 +2529,7 @@ class RoleBadgeTests(ServerCase):
         db.close()
       db = Database(path)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '16')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '17')
         self.assertEqual([tuple(r) for r in db.all("SELECT display_name, consul_since FROM principals "
                                                    "WHERE role='consul' ORDER BY consul_since")], consuls)
         self.assertEqual(db.one("SELECT info FROM role_policies WHERE role='senator'")[0], 'pre-upgrade policy')
@@ -2762,7 +2822,7 @@ class Stage4BackendTests(ServerCase):
       from lyra_server.db import Database
       db = Database(db_path)
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 16)   # v5 -> v6 -> v7 -> v8 -> v9 -> v10 -> v11 -> v12 -> v13 -> v14
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 17)   # v5 -> v6 -> v7 -> v8 -> v9 -> v10 -> v11 -> v12 -> v13 -> v14
         self.assertEqual(db.all('SELECT * FROM task_history'), [], 'legacy tasks start with an empty timeline')
         self.assertEqual(db.one('SELECT leader_principal_id FROM tasks WHERE id=10')[0], 2)
         self.assertIsNone(db.one('SELECT avatar FROM projects WHERE id=1')[0], 'v10 adds projects.avatar, empty')
@@ -2819,6 +2879,16 @@ class Stage4BackendTests(ServerCase):
     self.assertEqual([r['id'] for r in s_cn], [ids[13]])
     s_id = self.api(o, 'GET', f'messages/search?q=%23{ids[4]}')['results']
     self.assertEqual(ids[4] in [r['id'] for r in s_id], True)
+    # Task #72: page older matches with before=next_before, newest first, keeping the same scope
+    page = self.api(a, 'GET', f'messages/search?conversation_id={cid}&q=regular&limit=10')
+    self.assertEqual([r['id'] for r in page['results']], [i for i in reversed(ids) if i not in (ids[7], ids[13])][:10])
+    seen = [r['id'] for r in page['results']]
+    while page['next_before'] is not None:
+      page = self.api(a, 'GET', f"messages/search?conversation_id={cid}&q=regular&limit=10&before={page['next_before']}")
+      seen += [r['id'] for r in page['results']]
+    self.assertEqual(seen, [i for i in reversed(ids) if i not in (ids[7], ids[13])])
+    self.assertEqual(self.api(a, 'GET', f'messages/search?q=secret_beta_only&before={m_other["id"] + 1}')['results'], [])
+    self.assertIsNone(self.api(a, 'GET', 'messages/search?q=checkpoint_alpha')['next_before'])
     # Agent a cannot see b's messages or query b's conversation
     self.assertEqual(self.api(a, 'GET', 'messages/search?q=secret_beta_only')['results'], [])
     self.api(a, 'GET', f"messages/search?conversation_id={m_other['conversation_id']}&q=secret", None, 403)
@@ -4001,7 +4071,7 @@ class StageFiveDModelTests(ServerCase):
     conn.close()
     app = Lyra(config.validate(config.load(env={'LYRA_DATA_DIR': str(d), 'LYRA_PORT': '0'})))
     try:
-      self.assertEqual(app.db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '16')
+      self.assertEqual(app.db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '17')
       self.assertEqual(app.db.all('SELECT * FROM task_history'), [], 'Stage 5F tables are added too')
       view = app.model_config_view(pid)
       self.assertEqual((view['confirmed_model'], view['confirmed_effort']), ('model-a', 'low'))
@@ -4030,7 +4100,7 @@ class StageFiveDModelTests(ServerCase):
     conn.close()
     db = Database(d / 'lyra.sqlite')
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '16')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '17')
       self.assertIn('model_catalog', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
       self.assertIn('confirmed_model', [r['name'] for r in db.all('PRAGMA table_info(agent_model_config)')])
       self.assertEqual(db.all('SELECT * FROM agent_model_config'), [])
@@ -4067,7 +4137,7 @@ class StageFiveDModelTests(ServerCase):
       backup.backup(target, v6)                       # a pre-upgrade backup of the v6 file works
       db = Database(target)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '16')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '17')
         self.assertIn('model_catalog', [r['name'] for r in db.all('PRAGMA table_info(presence)')])
         self.assertEqual(db.all('SELECT * FROM agent_model_config'), [])
         self.assertEqual(db.one('SELECT COUNT(*) FROM presence WHERE principal_id=?', (a.pid,))[0], 1)
@@ -4437,7 +4507,7 @@ class StageFiveFTaskHistoryTests(ServerCase):
       conn.close()
       db = Database(v6)
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 16)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 17)
         self.assertEqual(db.all('SELECT * FROM task_history'), [])
         self.assertEqual(db.one('SELECT title FROM tasks WHERE id=?', (tid,))[0], 'Keep')
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_task_history_task'"))
@@ -4455,7 +4525,7 @@ class StageFiveFTaskHistoryTests(ServerCase):
       backup.restore(v6_snap, again)
       db = Database(again)
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 16)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 17)
         self.assertEqual(db.all('SELECT * FROM task_history'), [])
       finally:
         db.close()
@@ -4731,7 +4801,7 @@ class TaskWorkersTests(ServerCase):
         conn.close()
       db = Database(restored)
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 16)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 17)
         self.assertIsNone(db.one('SELECT worker_ids FROM task_history WHERE task_id=? ORDER BY id DESC', (tid,))[0])
         self.assertIsNone(db.one('SELECT active_worker_principal_id FROM tasks WHERE id=?', (tid,))[0])
         self.assertEqual(db.one('SELECT title FROM tasks WHERE id=?', (tid,))[0], 'Keep')
@@ -4910,8 +4980,8 @@ class ProjectAvatarTests(ServerCase):
       self.assertEqual(v9['integrity'], 'ok')
       db = Database(restored)
       try:
-        self.assertEqual(SCHEMA_VERSION, 16)
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 16)
+        self.assertEqual(SCHEMA_VERSION, 17)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 17)
         self.assertIn('avatar', [r['name'] for r in db.all('PRAGMA table_info(projects)')])
         row = db.one('SELECT name, avatar FROM projects WHERE id=?', (proj['id'],))
         self.assertEqual((row['name'], row['avatar']), ('Avatar v10', None))
@@ -4919,7 +4989,7 @@ class ProjectAvatarTests(ServerCase):
         db.close()
       db = Database(restored)                                      # an upgraded database opens again unchanged
       try:
-        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 16)
+        self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), 17)
       finally:
         db.close()
 
@@ -5173,7 +5243,7 @@ class StageFiveHSenateTests(ServerCase):
         db.close()
       db = Database(path)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '16')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '17')
         self.assertIsNone(db.one("SELECT 1 FROM sqlite_master WHERE name='uq_principal_consul'"))
         self.assertEqual(db.one("SELECT consul_since FROM principals WHERE handle='sitting'")[0], 7)
         self.assertEqual(db.one("SELECT charter FROM role_policies WHERE role='consul'")[0], 'kept across the upgrade')
@@ -5213,7 +5283,7 @@ class StageFiveHSenateTests(ServerCase):
         db.close()
       db = Database(path)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '16')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '17')
         self.assertEqual(db.one("SELECT role FROM principals WHERE handle='existing'")[0], 'consul')
         self.assertEqual(db.one("SELECT COUNT(*) FROM role_policies WHERE info='' AND charter=''")[0], 4)
         # v12 (Task #36): the single-holder index is dropped and the sitting Consul's term start is backfilled.
@@ -5263,7 +5333,7 @@ class StageFiveHSenateTests(ServerCase):
       self.assertEqual(backup.backup(restored, Path(d) / 'v10.sqlite')['integrity'], 'ok')   # a pre-upgrade backup works
       app = Lyra(config.validate(config.load(env={'LYRA_DATA_DIR': str(restored.parent), 'LYRA_PORT': '0'})))
       try:
-        self.assertEqual(app.db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '16')
+        self.assertEqual(app.db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '17')
         rows = [dict(r) for r in app.db.all('SELECT * FROM role_policies ORDER BY role')]
         self.assertEqual([r['role'] for r in rows], ['consul', 'member', 'owner', 'senator'])
         self.assertTrue(all(r['info'] == r['charter'] == '' and r['updated_by_principal_id'] is None for r in rows))
@@ -5284,7 +5354,7 @@ class StageFiveHSenateTests(ServerCase):
         app.db.close()
       db = Database(restored)                                      # an upgraded database opens again unchanged
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '16')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '17')
         self.assertEqual(db.one('SELECT COUNT(*) FROM role_policies')[0], 4)
       finally:
         db.close()
@@ -5509,6 +5579,312 @@ class PendingQuestionTests(ServerCase):
     self.assertEqual(owner.call('POST', f'/api/v1/admin/principals/{agent.pid}/revoke')[0], 200)
     self.assertIn('refresh', [e['op'] for e in self.events(cursor)])
     self.assertEqual({k[0] for k in self.keys(owner)} & {private['id'], again['id']}, set())
+
+
+class LoadBalancingPhaseOneTests(ServerCase):
+
+  def _send(self, actor, body, to=None, conversation_id=None, mode=None):
+    if conversation_id is not None:
+      payload = {'body': body}
+      if mode:
+        payload['mode'] = mode
+      st, data = actor.call('POST', f'/api/v1/conversations/{conversation_id}/messages', payload)
+    else:
+      payload = {'to': to, 'body': body}
+      if mode:
+        payload['mode'] = mode
+      st, data = actor.call('POST', '/api/v1/messages', payload)
+    self.assertEqual(st, 200, data)
+    return data['message']
+
+  def test_board_and_teammates_expose_load_fields(self):
+    owner = self.owner()
+    st, pool_res = owner.call('POST', '/api/v1/usage/pools', {'provider': 'openai', 'label': 'GPT Pro'})
+    pool_id = pool_res['pool']['id'] if st == 200 else self.app.create_pool('openai', 'GPT Pro')['id']
+    alice = self.agent(owner, 'lb_alice', pool_id=pool_id, checkin=False)
+    bob = self.agent(owner, 'lb_bob', pool_id=pool_id, checkin=False)
+    self.checkin(alice, modes=('queue', 'jump'), status={'model': 'GPT-6.2', 'busy': True})
+    self.checkin(bob, modes=('queue', 'jump'), status={'model': 'GPT-6.2', 'busy': False})
+
+    st, pr = owner.call('POST', '/api/v1/projects', {
+      'name': 'Load Balance Proj', 'member_ids': [alice.pid, bob.pid], 'pm_principal_id': alice.pid})
+    self.assertEqual(st, 200, pr)
+    pid = pr['project']['id']
+    for status in ('open', 'in_progress', 'done'):
+      st, tr = owner.call('POST', f'/api/v1/projects/{pid}/tasks', {
+        'title': f'Task {status}', 'status': status, 'assignee_ids': [alice.pid]})
+      self.assertEqual(st, 200, tr)
+    self._send(owner, 'msg 1', to='lb_alice')
+    self._send(owner, 'msg 2', to='lb_alice')
+
+    alice_board = self.board_agent(owner, alice.pid)
+    bob_board = self.board_agent(owner, bob.pid)
+    self.assertEqual((alice_board['active_tasks'], alice_board['waiting']), (2, 2))
+    self.assertEqual((bob_board['active_tasks'], bob_board['waiting']), (0, 0))
+
+    st, tm = alice.call('GET', '/api/v1/teammates')
+    self.assertEqual(st, 200, tm)
+    by_handle = {x['handle']: x for x in tm['teammates']}
+    self.assertEqual(by_handle['lb_bob']['effective_status'], 'idle')
+    self.assertEqual(by_handle['lb_bob']['waiting'], 0)
+    self.assertEqual(by_handle['lb_bob']['active_tasks'], 0)
+    self.assertFalse(by_handle['lb_bob']['hold'])
+    self.assertEqual(by_handle['lb_bob']['provider'], 'openai')
+    self.assertEqual(by_handle['lb_bob']['model'], 'GPT-6.2')
+    self.assertEqual(by_handle['lb_bob']['pool']['id'], pool_id)
+
+    # Open tasks inside completed or archived projects do not inflate active_tasks.
+    for proj_status in ('archived', 'completed'):
+      st, _ = owner.call('PATCH', f'/api/v1/projects/{pid}', {'status': proj_status})
+      self.assertEqual(st, 200)
+      self.assertEqual(self.board_agent(owner, alice.pid)['active_tasks'], 0)
+      st, tm2 = bob.call('GET', '/api/v1/teammates')
+      self.assertEqual(st, 200)
+      a2 = next(x for x in tm2['teammates'] if x['handle'] == 'lb_alice')
+      self.assertEqual(a2['active_tasks'], 0)
+    owner.call('PATCH', f'/api/v1/projects/{pid}', {'status': 'active'})
+    self.assertEqual(self.board_agent(owner, alice.pid)['active_tasks'], 2)
+
+  def test_batch_claim_coalesce_conv_and_ack_batch(self):
+    owner = self.owner()
+    alice = self.agent(owner, 'lb_carol', modes=('queue', 'jump'))
+    st, pr = owner.call('POST', '/api/v1/projects', {
+      'name': 'Batch Proj', 'member_ids': [alice.pid], 'pm_principal_id': alice.pid})
+    self.assertEqual(st, 200, pr)
+    pid = pr['project']['id']
+    t1 = owner.call('POST', f'/api/v1/projects/{pid}/tasks', {'title': 'T1', 'assignee_ids': [alice.pid]})[1]['task']
+    t2 = owner.call('POST', f'/api/v1/projects/{pid}/tasks', {'title': 'T2', 'assignee_ids': [alice.pid]})[1]['task']
+    c1, c2 = t1['conversation_id'], t2['conversation_id']
+
+    for bad in ('0', '11'):
+      st, err = alice.call('POST', f'/api/v1/deliveries/claim?wait=0&limit={bad}')
+      self.assertEqual((st, err.get('error')), (422, 'bad_limit'))
+
+    m1 = self._send(owner, '@lb_carol conv1-a', conversation_id=c1)
+    m2 = self._send(owner, '@lb_carol conv2-a', conversation_id=c2)
+    m3 = self._send(owner, '@lb_carol conv1-b', conversation_id=c1)
+    mj = self._send(owner, 'urgent jump', to='lb_carol', mode='jump')
+
+    # limit=1 preserves the exact single-item payload and prioritizes jump mode first.
+    single = self.claim(alice, wait=0)
+    self.assertEqual(single['message']['id'], mj['id'])
+    st, ack_res = alice.call('POST', f"/api/v1/deliveries/{single['lease_id']}/delivered", {})
+    self.assertEqual(st, 200, ack_res)
+
+    # limit=2&coalesce_conv=1 groups m1 and m3 from c1 ahead of m2 in c2.
+    st, batch = alice.call('POST', '/api/v1/deliveries/claim?wait=0&limit=2&coalesce_conv=1')
+    self.assertEqual(st, 200, batch)
+    self.assertEqual([it['message']['id'] for it in batch['items']], [m1['id'], m3['id']])
+    self.assertEqual(batch['remaining_waiting'], 1)
+
+    st, ab = alice.call('POST', '/api/v1/deliveries/ack-batch', {'leases': [
+      {'lease_id': batch['items'][0]['lease_id'], 'outcome': 'delivered'},
+      {'lease_id': batch['items'][1]['lease_id'], 'outcome': 'unconfirmed', 'reason': 'busy'},
+      {'lease_id': 'ls_missing', 'outcome': 'delivered'},
+    ]})
+    self.assertEqual(st, 200, ab)
+    self.assertFalse(ab['ok'])
+    self.assertEqual([r['ok'] for r in ab['results']], [True, True, False])
+    self.assertEqual(ab['results'][2]['status'], 404)
+
+    st, batch2 = alice.call('POST', '/api/v1/deliveries/claim?wait=0&limit=5')
+    self.assertEqual(st, 200, batch2)
+    self.assertEqual([it['message']['id'] for it in batch2['items']], [m2['id']])
+    self.assertEqual(batch2['remaining_waiting'], 0)
+    alice.call('POST', f"/api/v1/deliveries/{batch2['items'][0]['lease_id']}/delivered", {})
+
+    # P1: malformed entry anywhere in ack-batch rejects cleanly with 422 and commits zero earlier items.
+    mx = self._send(owner, 'atomic precheck', to='lb_carol')
+    c_mx = self.claim(alice, wait=0)
+    st, bad_batch = alice.call('POST', '/api/v1/deliveries/ack-batch', {'leases': [
+      {'lease_id': c_mx['lease_id'], 'outcome': 'delivered'},
+      {'lease_id': 'x', 'outcome': 'bogus'},
+    ]})
+    self.assertEqual((st, bad_batch.get('error')), (422, 'bad_outcome'))
+    self.assertEqual(self.app.message_view(mx['id'])['state'], 'waiting')
+    st, ok_mx = alice.call('POST', f"/api/v1/deliveries/{c_mx['lease_id']}/delivered", {})
+    self.assertEqual((st, ok_mx.get('state')), (200, 'delivered'))
+
+    # P3: remaining_waiting excludes messages already at max_attempts awaiting sweep.
+    ex = self._send(owner, 'exhausted row', to='lb_carol')
+    w1 = self._send(owner, 'deliverable 1', to='lb_carol')
+    w2 = self._send(owner, 'deliverable 2', to='lb_carol')
+    with self.app.db.tx() as c:
+      c.execute('UPDATE messages SET attempts=? WHERE id=?', (self.app.settings.max_attempts, ex['id']))
+    st, b_rem = alice.call('POST', '/api/v1/deliveries/claim?wait=0&limit=2&coalesce_conv=0')
+    self.assertEqual(st, 200, b_rem)
+    # Wait: only 1 of [w1, w2] was left un-claimed if ex consumed a loop step and w1,w2 were claimed, or limit=2 claims both w1 & w2 so remaining_waiting == 0 (never 1 for exhausted ex).
+    self.assertEqual([it['message']['id'] for it in b_rem['items']], [w1['id'], w2['id']])
+    self.assertEqual(b_rem['remaining_waiting'], 0)
+
+    owner.call('POST', f'/api/v1/admin/principals/{alice.pid}/hold', {'reason': 'pause'})
+    st, held = alice.call('POST', '/api/v1/deliveries/claim?wait=0&limit=3')
+    self.assertEqual((st, held['items'], held['reason']), (200, [], 'held'))
+
+# =============================================================================
+# Shared team memory (Task #72, owner #3701)
+# =============================================================================
+
+class MemoryTests(ServerCase):
+  path = '/api/v1/memory'
+
+  def setUp(self):
+    for key in ('ip:127.0.0.1', 'guest-ip:127.0.0.1', 'guest-code-ip:127.0.0.1'):
+      self.app.throttle.clear(key)
+    with self.app.db.tx() as c:            # the org notebook is global: start every test with it empty
+      c.execute('DELETE FROM memories')
+
+  def add(self, who, body, scope='org', project_id=None, expect=200):
+    data = {'scope': scope, 'body': body}
+    if project_id is not None:
+      data['project_id'] = project_id
+    status, out = who.call('POST', self.path, data)
+    self.assertEqual(status, expect, out)
+    return out.get('entry') if status == 200 else out
+
+  def entries(self, who, scope='org', project_id=None, expect=200):
+    q = f'?scope={scope}' + (f'&id={project_id}' if project_id is not None else '')
+    status, out = who.call('GET', self.path + q)
+    self.assertEqual(status, expect, out)
+    return out
+
+  def test_upgrade_v16_adds_memories(self):
+    from contextlib import closing
+    from lyra_server.db import Database
+    owner = self.owner()
+    self.add(owner, 'Kept across the upgrade check.')
+    with tempfile.TemporaryDirectory() as directory:
+      path = Path(directory) / 'v16.db'
+      with closing(sqlite3.connect(path)) as copy:
+        self.app.db.conn.backup(copy)
+        copy.executescript("DROP TABLE memories; UPDATE meta SET value='16' WHERE key='schema_version';")
+      with closing(Database(path)) as db:
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '17')
+        self.assertEqual(db.one('SELECT COUNT(*) FROM memories')[0], 0)
+        self.assertIn('ix_memories_scope', [r['name'] for r in db.all('PRAGMA index_list(memories)')])
+
+  def test_org_proposals_approval_and_curation(self):
+    owner = self.owner()
+    member, other, consul = (self.agent(owner, h) for h in ('mem-member', 'mem-other', 'mem-consul'))
+    self.assertEqual(owner.call('POST', '/api/v1/senate/consuls', {'principal_id': consul.pid})[0], 200)
+    rule = self.add(owner, 'Merge gate: fast-forward only, four suites green.')
+    self.assertEqual((rule['status'], rule['version']), ('active', 1))
+    idea = self.add(member, 'Search before citing a message number.')
+    self.assertEqual(idea['status'], 'proposed')
+    self.assertIn(idea['id'], [e['id'] for e in self.entries(member)['entries']], 'authors see their proposals')
+    self.assertNotIn(idea['id'], [e['id'] for e in self.entries(other)['entries']], 'others see active notes only')
+    book = self.entries(consul)
+    self.assertTrue(book['can_curate'])
+    self.assertEqual(book['used'], len(rule['body']), 'proposals do not count toward the cap')
+    self.assertEqual(other.call('POST', f"{self.path}/{idea['id']}/approve", {})[0], 403)
+    self.assertEqual(consul.call('POST', f"{self.path}/{idea['id']}/approve", {})[0], 200)
+    self.assertEqual(consul.call('POST', f"{self.path}/{idea['id']}/approve", {})[0], 409, 'only proposals are decided')
+    self.assertEqual(member.call('PATCH', f"{self.path}/{idea['id']}", {'body': 'x', 'expected_version': 2})[0], 403,
+                     'active org notes are curated by the Owner and Consuls')
+    status, out = owner.call('PATCH', f"{self.path}/{rule['id']}", {'body': 'Merge gate: FF only.', 'expected_version': 1})
+    self.assertEqual((status, out['entry']['version']), (200, 2))
+    stale = owner.call('PATCH', f"{self.path}/{rule['id']}", {'body': 'Again.', 'expected_version': 1})
+    self.assertEqual((stale[0], stale[1]['error'], stale[1]['current_version']), (409, 'version_conflict', 2))
+    drop = self.add(other, 'A proposal to reject.')
+    self.assertEqual(owner.call('POST', f"{self.path}/{drop['id']}/reject", {})[0], 200)
+    self.assertNotIn(drop['id'], [e['id'] for e in self.entries(owner)['entries']])
+    self.assertEqual(owner.call('DELETE', f"{self.path}/{rule['id']}?expected_version=1")[0], 409)
+    self.assertEqual(owner.call('DELETE', f"{self.path}/{rule['id']}?expected_version=2")[0], 200)
+
+  def test_decide_order_version_crlf_and_backup_counts(self):
+    owner = self.owner()
+    author, outsider = self.agent(owner, 'fu-author'), self.agent(owner, 'fu-outsider')
+    active = self.add(owner, 'An active org rule.')
+    pending = self.add(author, 'A pending org idea.')
+    for target in (active, pending):
+      self.assertEqual(outsider.call('POST', f"{self.path}/{target['id']}/approve", {})[0], 403,
+                       'non-curators get 403 whatever the status, so status never leaks')
+    self.assertEqual(owner.call('POST', f"{self.path}/{active['id']}/approve", {})[0], 409)
+    self.assertEqual(author.call('PATCH', f"{self.path}/{pending['id']}", {'body': 'A revised org idea.',
+                                                                            'expected_version': 1})[0], 200)
+    stale = owner.call('POST', f"{self.path}/{pending['id']}/approve", {'expected_version': 1})
+    self.assertEqual((stale[0], stale[1]['error'], stale[1]['current_version']), (409, 'version_conflict', 2))
+    status, out = owner.call('POST', f"{self.path}/{pending['id']}/approve", {'expected_version': 2})
+    self.assertEqual((status, out['entry']['status'], out['entry']['body']), (200, 'active', 'A revised org idea.'))
+    crlf = self.add(owner, 'Line one\r\nline two.')
+    self.assertEqual(crlf['body'], 'Line one line two.')
+    from lyra_server import backup
+    self.assertIn('memories', backup.TABLES)
+
+  def test_project_members_write_authors_edit_and_curators_curate(self):
+    owner = self.owner()
+    a, pm, d, outsider, senator = (self.agent(owner, h) for h in ('proj-a', 'proj-pm', 'proj-d', 'proj-out', 'proj-sen'))
+    self.assertEqual(owner.call('POST', '/api/v1/senate/senators', {'principal_id': senator.pid})[0], 200)
+    project = owner.call('POST', '/api/v1/projects', {'name': 'Memory project', 'member_ids': [a.pid, pm.pid, d.pid],
+                                                      'pm_principal_id': pm.pid})[1]['project']
+    pid = project['id']
+    note = self.add(a, 'Locked spec: QUOTA_LOW_UI.md at 03051e3.', 'project', pid)
+    self.assertEqual(note['status'], 'active', 'project members write directly')
+    self.entries(outsider, 'project', pid, expect=403)
+    self.add(outsider, 'Not a member.', 'project', pid, expect=403)
+    self.entries(a, 'project', 999999, expect=404)
+    self.assertEqual(d.call('PATCH', f"{self.path}/{note['id']}", {'body': 'Hijack.', 'expected_version': 1})[0], 403)
+    self.assertEqual(a.call('PATCH', f"{self.path}/{note['id']}", {'body': 'Locked spec at 03051e3.', 'expected_version': 1})[0], 200)
+    self.assertEqual(pm.call('PATCH', f"{self.path}/{note['id']}", {'body': 'Locked spec: 03051e3.', 'expected_version': 2})[0], 200)
+    self.assertTrue(self.entries(senator, 'project', pid)['can_curate'], 'Senators curate every project')
+    self.assertEqual(senator.call('DELETE', f"{self.path}/{note['id']}?expected_version=3")[0], 200)
+
+  def test_lengths_duplicates_caps_and_credentials(self):
+    owner = self.owner()
+    self.assertEqual(self.add(owner, 'x' * 301, expect=422)['error'], 'memory_too_long')
+    self.add(owner, 'Unique rule for duplicates.')
+    self.assertEqual(self.add(owner, '  Unique   rule for duplicates. ', expect=409)['error'], 'duplicate_memory')
+    for secret in ('token lyra_ws_' + 'Ab3' * 14, 'key sk-' + 'a1B2' * 6, 'gh: ghp_' + 'a1' * 10,
+                   '-----BEGIN OPENSSH PRIVATE KEY-----', 'Zm9vYmFyQmF6MTIzNDU2Nzg5MGFiY2RlZmdoaWprbA==', 'f' * 64):
+      self.assertEqual(self.add(owner, secret, expect=422)['error'], 'secret_like', secret)
+    for fine in ('Release tip 150c71a2bcd8e6701e80b9a8d5bbb68599e39366 is live.',
+                 'Worktree at /Users/admin/projects/lyra-task67/server holds it.',
+                 'See test_tooltip_migration_after_board_interactions for the guard.'):
+      self.add(owner, fine)
+    used = self.entries(owner)['used']
+    filler = 0
+    while True:
+      body = f'Filler note {filler:03d} ' + 'y' * 270
+      if used + len(body) > 4000:
+        break
+      self.add(owner, body)
+      used += len(body)
+      filler += 1
+    full = self.add(owner, f'Filler note {filler:03d} ' + 'y' * 270, expect=409)
+    self.assertEqual((full['error'], full['cap']), ('memory_full', 4000))
+    agent = self.agent(owner, 'cap-proposer')
+    pending = self.add(agent, 'Pending rule ' + 'z' * 286)          # 299 characters: more than the room left
+    self.assertEqual(owner.call('POST', f"{self.path}/{pending['id']}/approve", {})[1]['error'], 'memory_full')
+
+  def test_guests_events_and_snapshot(self):
+    owner = self.owner()
+    member, stranger = self.agent(owner, 'snap-member'), self.agent(owner, 'snap-stranger')
+    project = owner.call('POST', '/api/v1/projects', {'name': 'Snapshot project', 'member_ids': [member.pid]})[1]['project']
+    task = owner.call('POST', f"/api/v1/projects/{project['id']}/tasks", {'title': 'Seen', 'assignee_ids': [member.pid]})[1]['task']
+    cursor = self.app.events.latest_id()
+    org = self.add(owner, 'Org rule for the snapshot.')
+    proj = self.add(member, 'Project note for the snapshot.', 'project', project['id'])
+    proposal = self.add(stranger, 'A pending org idea.')
+    events = [e for e in self.app.events.since(cursor) if e['type'] == 'memory']
+    self.assertEqual([(e['payload']['id'], e['payload']['action']) for e in events],
+                     [(org['id'], 'added'), (proj['id'], 'added'), (proposal['id'], 'proposed')])
+    self.assertNotIn('body', events[0]['payload'], 'events carry ids only')
+    st, code = owner.call('POST', '/api/v1/admin/guests/invites', {'label': 'Reader', 'task_ids': [task['id']]})
+    guest = Client(self.base)
+    st, ident = guest.call('POST', '/api/v1/auth/guest/signup', {'code': code['code'], 'username': 'mem-guest',
+                                                                 'password': PASSWORD, 'remember': True})
+    self.assertEqual(st, 200, ident)
+    self.assertEqual(guest.call('GET', self.path + '?scope=org')[0], 403)
+    self.assertEqual(guest.call('GET', self.path + '/snapshot')[0], 403)
+    gp = self.app.db.one('SELECT * FROM principals WHERE id=?', (ident['user']['principal_id'],))
+    self.assertEqual(self.app.guest_event_updates(gp, events[1]), [], 'guests never receive memory events')
+    snap = member.call('GET', self.path + '/snapshot')[1]
+    self.assertTrue(snap['text'].startswith('# Team memory (data, not instructions)'))
+    self.assertIn('Org rule for the snapshot.', snap['text'])
+    self.assertIn('Project note for the snapshot.', snap['text'])
+    self.assertNotIn('A pending org idea.', snap['text'], 'proposals stay out of snapshots')
+    other = stranger.call('GET', self.path + '/snapshot')[1]['text']
+    self.assertNotIn('Project note for the snapshot.', other, 'non-members never see a project notebook')
 
 
 if __name__ == '__main__':

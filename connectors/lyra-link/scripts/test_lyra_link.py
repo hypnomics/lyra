@@ -1014,6 +1014,7 @@ class ClientTests(unittest.TestCase):
           (lambda: api.conversation_messages(8), '/conversations/8/messages'),
           (lambda: api.conversation_messages(8, around=3, limit=12), '/conversations/8/messages?around=3&limit=12'),
           (lambda: api.search_messages('a & b', conversation_id=8, limit=2), '/messages/search?q=a+%26+b&conversation_id=8&limit=2'),
+          (lambda: api.search_messages('gate', before=3053), '/messages/search?q=gate&before=3053'),
           (lambda: api.message_location(34), '/messages/34/location')]:
         with self.subTest(path=path):
           self.assertIs(call(), request.return_value)
@@ -1026,6 +1027,78 @@ class ClientTests(unittest.TestCase):
       client.check_url('http://lyra.example')
 
 
+class MemoryTests(Base):
+  def test_cli_routes_and_payloads(self):
+    api = client.Client('http://127.0.0.1')
+    cases = [
+      (['show'], ('GET', '/api/v1/memory?scope=org'), {}),
+      (['show', '--scope', 'project', '--project', '3'], ('GET', '/api/v1/memory?scope=project&id=3'), {}),
+      (['add', '--scope', 'org', '--stdin'], ('POST', '/api/v1/memory', {'scope': 'org', 'body': '笔记'}), {'retries': 0}),
+      (['add', '--scope', 'project', '--project', '3', '--stdin'],
+       ('POST', '/api/v1/memory', {'scope': 'project', 'project_id': 3, 'body': '笔记'}), {'retries': 0}),
+      (['patch', '--id', '8', '--expected-version', '2', '--stdin'],
+       ('PATCH', '/api/v1/memory/8', {'body': '笔记', 'expected_version': 2}), {'retries': 0}),
+      (['remove', '--id', '8', '--expected-version', '2'],
+       ('DELETE', '/api/v1/memory/8?expected_version=2'), {'retries': 0}),
+      (['approve', '--id', '8'], ('POST', '/api/v1/memory/8/approve'), {'retries': 0}),
+      (['reject', '--id', '8'], ('POST', '/api/v1/memory/8/reject'), {'retries': 0}),
+    ]
+    with patch.object(lyra_link, '_client', return_value=api), patch.object(lyra_link, 'out') as output:
+      for args, positional, keywords in cases:
+        with self.subTest(args=args), patch.object(api, 'request') as request, patch('sys.stdin', io.StringIO('笔记')):
+          self.assertEqual(lyra_link.main(['memory', args[0], 'sample', *args[1:]]), 0)
+          request.assert_called_once_with(*positional, **keywords)
+          output.assert_called_with(request.return_value)
+      with patch.object(api, 'request', side_effect=LyraError(409, 'version_conflict', body={'current_version': 4})) as request:
+        self.assertEqual(lyra_link.main(['memory', 'remove', 'sample', '--id', '8', '--expected-version', '2']), 1)
+        request.assert_called_once()
+        self.assertEqual(output.call_args.args[0]['current_version'], 4)
+      with patch.object(api, 'request') as request:
+        for args in (['--scope', 'project'], ['--scope', 'org', '--project', '3']):
+          self.assertEqual(lyra_link.main(['memory', 'show', 'sample', *args]), 1)
+        request.assert_not_called()
+
+  def test_snapshot_file_and_refresh(self):
+    api = client.Client('http://127.0.0.1')
+    path = Path(self.tmp).resolve() / 'sample' / 'memory.md'
+    with patch.object(daemon, 'client_for', return_value=(api, {}, {})), patch.object(api, 'request') as request:
+      request.return_value = {'text': '私有笔记\n'}
+      with patch.object(lyra_link, '_resolve', return_value='sample'), patch('sys.stdout', new_callable=io.StringIO) as stdout:
+        self.assertEqual(lyra_link.main(['memory', 'snapshot']), 0)
+        self.assertEqual(stdout.getvalue().strip(), str(path))
+      request.assert_called_once_with('GET', '/api/v1/memory/snapshot', timeout=3, retries=0)
+      self.assertEqual(path.read_bytes(), '私有笔记\n'.encode())
+      if os.name != 'nt':
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+      request.return_value = {'text': ''}
+      self.assertEqual(link.memory_snapshot('sample'), str(path))
+      self.assertEqual(path.read_bytes(), b'')
+      request.return_value = {}
+      with self.assertRaises(ValueError):
+        link.memory_snapshot('sample')
+      self.assertEqual(path.read_bytes(), b'')
+      with patch.dict(os.environ, {'LYRA_LINK_STATE_DIR': str(Path(self.tmp) / 'OneDrive')}):
+        with self.assertRaises(ValueError):
+          link.memory_snapshot('sample')
+      with self.assertRaises(ValueError):
+        link.memory_snapshot('../other')
+
+  def test_join_and_link_survive_snapshot_failure(self):
+    with patch.object(link, 'Client') as factory, patch.object(link, '_owner_or_raise', return_value=SELF), \
+         patch.object(daemon, 'spawn', return_value={'running': True}), \
+         patch.object(daemon, 'client_for', side_effect=LyraError(404, 'not_found')) as api:
+      remote = factory.return_value
+      remote.base = 'http://localhost'
+      remote.join.return_value = {'token': 'test', 'principal': {'handle': 'fixed'},
+                                  'server': {'checkin_interval_sec': 15}, 'rotated': False}
+      joined = link.join('requested', remote.base, 'invite', 'script')
+      self.assertTrue(joined['joined'] and joined['linked'])
+      self.assertIsNone(joined['memory_path'])
+      api.assert_called_once_with('fixed')
+      self.assertTrue(link.link('fixed', 'script', owner=SELF)['linked'])
+      self.assertEqual(api.call_count, 2)
+
+
 class ImageConnectorTests(Base):
   def test_join_and_checkin_capabilities(self):
     for handle, enabled in [('vision', True), ('plain', False)]:
@@ -1034,7 +1107,10 @@ class ImageConnectorTests(Base):
         remote.base = 'http://localhost'
         remote.join.return_value = {'token': 'test', 'principal': {'handle': handle},
                                     'server': {'checkin_interval_sec': 15}, 'rotated': False}
-        link.join(handle, remote.base, 'invite', 'script', link_session=False, supports_images=enabled)
+        remote.memory_snapshot.return_value = {'text': 'session notes'}
+        with patch.object(daemon, 'client_for', return_value=(remote, {}, {})):
+          joined = link.join(handle, remote.base, 'invite', 'script', link_session=False, supports_images=enabled)
+        self.assertEqual(Path(joined['memory_path']).read_text(), 'session notes')
         self.assertEqual(remote.join.call_args.args[0]['capabilities'], {'images': enabled})
         cfg = store.read_json(store.config_path(handle))
         self.assertEqual(cfg['supports_images'], enabled)
@@ -1247,6 +1323,70 @@ class StreamTests(Base):
     s.step()
     self.assertTrue(s.should_exit)
     self.assertEqual(s.out[0]['event'], 'revoked')
+
+  def test_batch_stream_and_roster_sorting(self):
+    class BatchFakeClient(FakeClient):
+      def __init__(self, responses, ack_batch_404=False, fail_ack_batch=False):
+        super().__init__(responses)
+        self.ack_batches = []
+        self.claim_calls = []
+        self.ack_batch_404 = ack_batch_404
+        self.fail_ack_batch = fail_ack_batch
+
+      def claim(self, wait=20, limit=1, coalesce_conv=False):
+        self.claim_calls.append((limit, coalesce_conv))
+        return self.queue.pop(0) if self.queue else {'items': [], 'remaining_waiting': 0}
+
+      def ack_batch(self, leases):
+        if self.fail_ack_batch:
+          raise LyraError(0, 'unreachable', 'down')
+        if self.ack_batch_404:
+          raise LyraError(404, 'not_found', 'missing')
+        self.ack_batches.append(leases)
+        return {'ok': True, 'results': [{'lease_id': l['lease_id'], 'ok': True} for l in leases]}
+
+    fake = BatchFakeClient([{'items': [got(11, 'L11'), got(12, 'L12')], 'remaining_waiting': 2}])
+    s = stream.Streamer('dario', client=fake, owner_pid=SELF, out=[], batch_size=3, coalesce_conv=True)
+    s.step()
+    self.assertEqual(fake.claim_calls, [(3, True)])
+    self.assertEqual(s.out[0]['event'], 'message_batch')
+    self.assertEqual([m['message_id'] for m in s.out[0]['messages']], [11, 12])
+    self.assertEqual(s.out[0]['remaining_waiting'], 2)
+    self.assertEqual(len(fake.ack_batches[0]), 2)
+    self.assertEqual(store.ledger_get('dario', 11)['state'], 'acked')
+    self.assertEqual(store.ledger_get('dario', 12)['state'], 'acked')
+
+    # Older server (404 on ack-batch) falls back to per-lease ack cleanly.
+    fake404 = BatchFakeClient([{'items': [got(13, 'L13'), got(14, 'L14')], 'remaining_waiting': 0}], ack_batch_404=True)
+    s404 = stream.Streamer('dario', client=fake404, owner_pid=SELF, out=[], batch_size=2)
+    s404.step()
+    self.assertEqual(fake404.acks, [('L13', 'delivered'), ('L14', 'delivered')])
+
+    # Transient ack-batch outage leaves leases handed and reconciles on restart without re-emitting.
+    fake_down = BatchFakeClient([{'items': [got(15, 'L15'), got(16, 'L16')], 'remaining_waiting': 0}], fail_ack_batch=True)
+    s_down = stream.Streamer('dario', client=fake_down, owner_pid=SELF, out=[], batch_size=2)
+    s_down.step()
+    self.assertEqual(store.ledger_get('dario', 15)['state'], 'handed')
+    fake_down.fail_ack_batch = False
+    s_up = stream.Streamer('dario', client=fake_down, owner_pid=SELF, out=[], batch_size=2)
+    s_up.step()
+    self.assertIn(('L15', 'delivered'), fake_down.acks)
+    self.assertIn(('L16', 'delivered'), fake_down.acks)
+    self.assertEqual(s_up.out, [])
+
+    # Roster helper puts online unheld idle lowest-load agents ahead of busy/held/offline ones.
+    roster_in = [
+      {'kind': 'owner', 'handle': 'owner'},
+      {'kind': 'agent', 'handle': 'dennis', 'online': True, 'hold': False, 'effective_status': 'working', 'waiting': 5, 'active_tasks': 4, 'provider': 'openai'},
+      {'kind': 'agent', 'handle': 'ralph', 'online': True, 'hold': True, 'effective_status': 'idle', 'waiting': 0, 'active_tasks': 0, 'provider': 'openai'},
+      {'kind': 'agent', 'handle': 'rick', 'online': True, 'hold': False, 'effective_status': 'idle', 'waiting': 0, 'active_tasks': 0, 'provider': 'openai'},
+      {'kind': 'agent', 'handle': 'jobs', 'online': True, 'hold': False, 'effective_status': 'idle', 'waiting': 1, 'active_tasks': 1, 'provider': 'openai'},
+      {'kind': 'agent', 'handle': 'chris', 'online': True, 'hold': False, 'effective_status': 'idle', 'waiting': 0, 'active_tasks': 0, 'provider': 'anthropic'},
+    ]
+    self.assertEqual([x['handle'] for x in lyra_link.sort_and_filter_roster(roster_in, provider='openai')],
+                     ['rick', 'jobs', 'dennis', 'ralph'])
+    self.assertEqual([x['handle'] for x in lyra_link.sort_and_filter_roster(roster_in, idle_only=True)],
+                     ['chris', 'rick', 'jobs'])
 
 
 if __name__ == '__main__':

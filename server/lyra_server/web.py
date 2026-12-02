@@ -174,6 +174,19 @@ def h_me(ctx):
   return {'user': ctx.app._user_view(ctx.user)}
 
 
+@route('PATCH', r'/api/v1/me/avatar', BROWSER)
+def h_self_avatar(ctx):
+  return ctx.app.update_self_avatar(ctx.principal, ctx.body())
+
+
+@route('POST', r'/api/v1/me/avatar', BROWSER)
+def h_self_picture(ctx):
+  if ctx.h.headers.get_content_type() == 'application/json':
+    ctx.app.check_self_avatar_fields(ctx.principal, ctx.body())
+    raise ApiError(415, 'unsupported_media_type', 'expected an image body')
+  return ctx.app.upload_avatar(ctx.principal['id'], ctx.read_bytes(ctx.settings.max_avatar_bytes, 'avatar_too_large'))
+
+
 @route('GET', r'/api/v1/board', BROWSER)
 def h_board(ctx):
   board = ctx.app.guest_board(ctx.principal) if ctx.is_guest else ctx.app.board()
@@ -505,13 +518,46 @@ def h_conv_msgs(ctx, cid):
   return out
 
 
+@route('GET', r'/api/v1/memory', EITHER)
+def h_memory_list(ctx):
+  q = ctx.query()
+  return ctx.app.memory_list(ctx.principal, ctx.is_admin, q.get('scope'), _int(q.get('id')))
+
+
+@route('GET', r'/api/v1/memory/snapshot', EITHER)
+def h_memory_snapshot(ctx):
+  return ctx.app.memory_snapshot(ctx.principal, ctx.is_admin)
+
+
+@route('POST', r'/api/v1/memory', EITHER)
+def h_memory_add(ctx):
+  return ctx.app.memory_add(ctx.principal, ctx.is_admin, ctx.body())
+
+
+@route('PATCH', r'/api/v1/memory/(\d+)', EITHER)
+def h_memory_patch(ctx, eid):
+  return ctx.app.memory_patch(ctx.principal, ctx.is_admin, int(eid), ctx.body())
+
+
+@route('DELETE', r'/api/v1/memory/(\d+)', EITHER)
+def h_memory_remove(ctx, eid):
+  return ctx.app.memory_remove(ctx.principal, ctx.is_admin, int(eid), _int(ctx.query().get('expected_version')))
+
+
+@route('POST', r'/api/v1/memory/(\d+)/(approve|reject)', EITHER)
+def h_memory_decide(ctx, eid, verdict):
+  body = ctx.body()
+  ev = body.get('expected_version') if isinstance(body, dict) else None
+  return ctx.app.memory_decide(ctx.principal, ctx.is_admin, int(eid), verdict == 'approve', expected_version=ev)
+
+
 @route('GET', r'/api/v1/messages/search', SHARED)
 def h_msg_search(ctx):
   q = ctx.query()
   return ctx.app.search_messages(ctx.principal, q.get('q'),
                                  conversation_id=_int(q.get('conversation_id')),
                                  limit=_int(q.get('limit')) or 30,
-                                 include_all=ctx.can_read_all)
+                                 include_all=ctx.can_read_all, before=_int(q.get('before')))
 
 
 @route('GET', r'/api/v1/messages/(\d+)/location', SHARED)
@@ -700,7 +746,14 @@ def h_history(ctx):
 def h_claim(ctx):
   q = ctx.query()
   wait = float(q.get('wait') or 25)
-  return ctx.app.claim(ctx.principal, wait=wait)
+  limit = _int(q.get('limit'))
+  coalesce = str(q.get('coalesce_conv') or '').strip().lower() in ('1', 'true', 'yes')
+  return ctx.app.claim(ctx.principal, wait=wait, limit=1 if limit is None else limit, coalesce_conv=coalesce)
+
+
+@route('POST', r'/api/v1/deliveries/ack-batch', AGENT)
+def h_ack_batch(ctx):
+  return ctx.app.ack_batch(ctx.principal, ctx.body().get('leases'))
 
 
 @route('POST', r'/api/v1/deliveries/([A-Za-z0-9_\-]+)/(delivered|unconfirmed|failed)', AGENT)

@@ -744,6 +744,43 @@ class RegistryMixin:
     self.events.notify()
     return {'updated': True}
 
+  @staticmethod
+  def check_self_avatar_fields(principal, data):
+    if 'id' in data or 'principal_id' in data:
+      raise ApiError(422, 'invalid_target', 'the session selects the avatar')
+    if principal['kind'] == 'guest' and 'display_name' in data:
+      raise ApiError(403, 'name_locked', 'guest names are locked')
+    if set(data) - {'icon', 'color', 'image', 'display_name'}:
+      raise ApiError(422, 'bad_avatar', 'unknown avatar field')
+    if data.get('image') is not None:
+      raise ApiError(422, 'bad_avatar', 'upload a picture to set it')
+
+  def update_self_avatar(self, principal, data):
+    self.check_self_avatar_fields(principal, data)
+    pid = principal['id']
+    with self.db.tx() as c:
+      p = c.execute('SELECT avatar,display_name FROM principals WHERE id=?', (pid,)).fetchone()
+      name = p['display_name']
+      if 'display_name' in data:
+        raw = data['display_name']
+        if (not isinstance(raw, str) or not 1 <= len(raw.strip()) <= 64
+            or any(unicodedata.category(ch) == 'Cc' for ch in raw)):
+          raise ApiError(422, 'bad_name', 'use 1 to 64 characters without control characters')
+        name = raw.strip()
+      old = loads(p['avatar'])
+      avatar = dict(old) if isinstance(old, dict) else ({'icon': old} if old else {})
+      for key in ('icon', 'color', 'image'):
+        if key in data:
+          if data[key] is None:
+            avatar.pop(key, None)
+          else:
+            avatar[key] = data[key]
+      encoded = clean_avatar(avatar or None) if set(data) & {'icon', 'color', 'image'} else p['avatar']
+      c.execute('UPDATE principals SET display_name=?,avatar=? WHERE id=?', (name, encoded, pid))
+      self.events.append(c, 'principal', id=pid, action='updated')
+    self.events.notify()
+    return {'display_name': name, 'avatar': loads(encoded)}
+
   def upload_avatar(self, pid, data):
     """Store an avatar under <data_dir>/avatars/<sha256_16>.<ext> and point the principal at it.
 
@@ -1441,11 +1478,21 @@ class RegistryMixin:
     return self.presence_view(pid)['modes']
 
   def teammates(self, principal):
-    rows = self.db.all("SELECT * FROM principals WHERE status='admitted' AND kind IN ('owner','agent') AND id != ? "
-                       'ORDER BY kind DESC, display_name', (principal['id'],))
+    with self.db.lock:
+      rows = self.db.all("SELECT * FROM principals WHERE status='admitted' AND kind IN ('owner','agent') AND id != ? "
+                         'ORDER BY kind DESC, display_name', (principal['id'],))
+      active_map = self.active_task_counts()
+      waiting_map = self.waiting_counts_map()
+      pools = {r['id']: {'id': r['id'], 'provider': r['provider'], 'label': r['label']}
+               for r in self.db.all('SELECT id, provider, label FROM pools')}
+      pres_by_pid = {p['id']: (self.presence_view(p['id']) if p['kind'] == 'agent' else None) for p in rows}
     out = []
     for p in rows:
-      pres = self.presence_view(p['id']) if p['kind'] == 'agent' else None
+      is_agent = p['kind'] == 'agent'
+      pres = pres_by_pid[p['id']]
+      counts = waiting_map.get(p['id'], {'waiting': 0, 'unconfirmed': 0}) if is_agent else {'waiting': 0, 'unconfirmed': 0}
+      pool = pools.get(p['pool_id']) if (is_agent and p['pool_id']) else None
+      provider = pool['provider'] if pool else (pres.get('provider') if pres else None)
       out.append({
         'handle': p['handle'], 'display_name': p['display_name'], 'kind': p['kind'],
         'role': p['role'], 'avatar': loads(p['avatar']),
@@ -1453,6 +1500,15 @@ class RegistryMixin:
         'capabilities': pres['capabilities'] if pres else {'images': True},
         'modes': pres['modes'] if pres else ['queue'],
         'busy': (pres['status'] or {}).get('busy') if pres else None,
+        'effective_status': pres['effective_status'] if pres else None,
+        'waiting': counts.get('waiting', 0),
+        'unconfirmed': counts.get('unconfirmed', 0),
+        'active_tasks': active_map.get(p['id'], 0),
+        'hold': (p['hold_since'] is not None) if is_agent else False,
+        'pool': pool,
+        'provider': provider,
+        'model': (pres['status'] or {}).get('model') if pres else None,
+        'host': pres.get('host') if pres else None,
       })
     return out
 

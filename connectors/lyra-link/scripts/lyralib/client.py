@@ -135,24 +135,61 @@ class Client:
     path = f'/api/v1/conversations/{int(conversation_id)}/messages'
     return self.request('GET', path + ('?' + query if query else ''))
 
-  def search_messages(self, query, *, conversation_id=None, limit=None):
+  def search_messages(self, query, *, conversation_id=None, limit=None, before=None):
     params = {'q': query}
     if conversation_id is not None:
       params['conversation_id'] = int(conversation_id)
     if limit is not None:
       params['limit'] = int(limit)
+    if before is not None:
+      params['before'] = int(before)
     return self.request('GET', '/api/v1/messages/search?' + urlencode(params))
 
   def message_location(self, message_id):
     return self.request('GET', f'/api/v1/messages/{int(message_id)}/location')
 
-  def claim(self, wait=20):
-    return self.request('POST', f'/api/v1/deliveries/claim?wait={int(wait)}',
-                        timeout=wait + 15, retries=0)
+  def memory_show(self, scope='org', project=None):
+    params = {'scope': scope}
+    if project is not None:
+      params['id'] = int(project)
+    return self.request('GET', '/api/v1/memory?' + urlencode(params))
+
+  def memory_add(self, scope, body, project=None):
+    payload = {'scope': scope, 'body': body}
+    if project is not None:
+      payload['project_id'] = int(project)
+    return self.request('POST', '/api/v1/memory', payload, retries=0)
+
+  def memory_patch(self, entry_id, body, expected_version):
+    return self.request('PATCH', f'/api/v1/memory/{int(entry_id)}',
+                        {'body': body, 'expected_version': expected_version}, retries=0)
+
+  def memory_remove(self, entry_id, expected_version):
+    return self.request('DELETE', f'/api/v1/memory/{int(entry_id)}?expected_version={int(expected_version)}',
+                        retries=0)
+
+  def memory_decide(self, entry_id, verdict):
+    if verdict not in ('approve', 'reject'):
+      raise ValueError('expected approve or reject')
+    return self.request('POST', f'/api/v1/memory/{int(entry_id)}/{verdict}', retries=0)
+
+  def memory_snapshot(self):
+    return self.request('GET', '/api/v1/memory/snapshot', timeout=3, retries=0)
+
+  def claim(self, wait=20, limit=1, coalesce_conv=False):
+    path = f'/api/v1/deliveries/claim?wait={int(wait)}'
+    if limit != 1:
+      path += f'&limit={int(limit)}'
+    if coalesce_conv:
+      path += '&coalesce_conv=1'
+    return self.request('POST', path, timeout=wait + 15, retries=0)
 
   def ack(self, lease_id, outcome, reason=None):
     return self.request('POST', f'/api/v1/deliveries/{lease_id}/{outcome}',
                         {'reason': reason} if reason else {})
+
+  def ack_batch(self, leases):
+    return self.request('POST', '/api/v1/deliveries/ack-batch', {'leases': leases})
 
   def upload_attachment(self, path):
     path = Path(path)

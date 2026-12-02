@@ -259,7 +259,7 @@ function renderBody(text, opts) {
 // Project people carry no kind, so tag every non-owner principal (an integer id); the right-click resolves it
 // against admitted agents. Project faces ('project-<id>', square) are never tagged: their rows keep their own menu.
 function tagAgentAvatar(el, p) {
-  if (!isGuest() && p && p.kind !== 'owner' && Number.isInteger(p.id) && el && el.setAttribute) el.setAttribute('data-agent-avatar-id', String(p.id));
+  if (!isGuest() && p && p.kind !== 'owner' && p.kind !== 'guest' && Number.isInteger(p.id) && el && el.setAttribute) el.setAttribute('data-agent-avatar-id', String(p.id));
   return el;
 }
 
@@ -415,6 +415,9 @@ function showLogin(ended = false) {
   S.pending.board = S.pending.convs = S.pending.conv = false;
   S.session.abort();
   S.session = new AbortController();
+  if ($('avatar-dialog').open) $('avatar-dialog').close();
+  AV.session += 1;
+  AV.target = AV.draft = null;
   endTaskHistory();                           // never left open over the sign-in card (it sits in the top layer)
   $('main').hidden = true;
   $('login').hidden = false;
@@ -425,6 +428,18 @@ function showLogin(ended = false) {
   }
 }
 
+function renderIdentityChip() {
+  const chip = $('guest-identity');
+  const face = viewer();
+  const hint = face.display_name + ', ' + face.kind + '. Change your avatar.';
+  chip.hidden = false;
+  chip.disabled = !S.board;
+  chip.setAttribute('aria-label', hint);
+  chip.dataset.tip = hint;
+  chip.replaceChildren(avatar(face, 'sm'), h('span', {class: 'me-name', text: face.display_name}));
+}
+$('guest-identity').addEventListener('click', () => startAvatarDialog('self', viewer()));
+
 async function boot() {
   try {
     const r = await api('GET', '/api/v1/auth/me');
@@ -434,12 +449,7 @@ async function boot() {
     store = isGuest() && MOD.store ? MOD.store.create(null, { namespace: 'guest-' + S.me.principal_id }) : ownerStore;
     $('qs-input').placeholder = isGuest() ? 'Jump to a chat, section or message…' : 'Jump to an agent, chat, section or message…';
     $('qs-input').setAttribute('aria-label', isGuest() ? 'Search conversations, sections and messages' : 'Search agents, conversations, sections and messages');
-    $('guest-identity').hidden = !isGuest();
-    if (isGuest()) {
-      const name = S.me.display_name || S.me.username;
-      $('guest-identity').setAttribute('aria-label', name + ', guest');
-      $('guest-identity').replaceChildren(avatar(S.me, 'xs'), h('span', { class: 'me-name', text: name }), h('span', { class: 'pill info', text: 'Guest' }));
-    }
+    renderIdentityChip();
     if (isGuest()) {
       const selectors = ['.tab-agents', '#tab-questions', '.tab[data-tab=senate]', '.tab[data-tab=guests]', '#pane-agents',
         '#pane-senate', '#pane-guests', '#sidebar-toggle', '#notifyToggle', '#notify-menu', '#notify-status', '#conv-menu', '#agent-menu',
@@ -653,7 +663,7 @@ function applyTheme() {
   const dark = effectiveTheme() === 'dark';
   const t = $('themeToggle');
   t.setAttribute('aria-checked', String(dark));
-  t.title = dark ? 'Dark theme (switch to light)' : 'Light theme (switch to dark)';
+  t.dataset.tip = dark ? 'Dark theme (switch to light)' : 'Light theme (switch to dark)';
   t.querySelector('.sr-only').textContent = 'Dark theme';
   if (S.board) renderRoleBadges();
 }
@@ -723,7 +733,7 @@ function applySidebar() {
   document.documentElement.style.setProperty('--sidebar-w', S.view.sidebarWidth + 'px');
   const t = $('sidebar-toggle');
   t.setAttribute('aria-expanded', String(!collapsed));
-  t.title = collapsed ? 'Show agents sidebar (H)' : 'Hide agents sidebar (H)';
+  t.dataset.tip = collapsed ? 'Show agents sidebar (H)' : 'Hide agents sidebar (H)';
   const r = $('sidebar-resizer');
   r.setAttribute('aria-valuemax', String(sidebarMax()));
   r.setAttribute('aria-valuenow', String(Math.min(S.view.sidebarWidth, sidebarMax())));
@@ -827,12 +837,14 @@ async function loadBoard(passive = false) {
   if (seq <= v.committed) return false;
   v.committed = seq;
   S.board = board;
+  renderIdentityChip();
   if (Array.isArray(board.questions_open)) {
     if (!commitQuestions(questionSeq, board.questions_open, S.resync.pending)) board.questions_open = S.questions;
   }
   if (dismissedBeforeRead) reconcileQuotaDismissals(board, dismissedBeforeRead);
   favorites.snapshot(board.favorites);
   if (MOD.av && MOD.av.setRoleBadges) MOD.av.setRoleBadges(board.role_badges);
+  renderMembers();
   if (S.lastEventId == null && board.last_event_id != null) S.lastEventId = String(board.last_event_id);
   return true;
 }
@@ -844,6 +856,7 @@ async function loadConvs(passive = false) {
   if (seq <= v.committed) return false;
   v.committed = seq;
   S.convs = r.conversations || [];
+  renderMembers();
   if (S.questionKeys != null) syncConvOpenQuestions();
   if (isGuest()) {
     const allowed = new Set(S.convs.map(c => c.id));
@@ -1174,9 +1187,10 @@ function onEvent(type, ev) {
       scheduleQuestions(d);
       break;
     case 'reaction': onReactionEvent(d); break;           // one message's pills; the board is unchanged
-    case 'project': invalidate({ board: true }); historyEvent(d); break;   // cards, and an open task timeline
+    case 'project': memberProjectRevision++; invalidate({ board: true }); historyEvent(d); break;   // cards, and an open task timeline
     case 'conversation': invalidate({ convs: true }); break;
     case 'guest_scope':
+      refreshDrawerGuests();
       invalidate({ convs: true });
       if (!isGuest() && currentTab() === 'guests') window.LyraGuestAdmin.refresh();
       break;
@@ -1304,8 +1318,8 @@ function renderNotifyToggle() {
   const perm = notifySupported() ? Notification.permission : 'unsupported';
   const on = S.view.notify && perm === 'granted';
   b.dataset.on = String(on);
-  b.title = 'Notifications: desktop ' + (on ? 'on' : 'off') + ', group chats ' + (S.view.groupMentionsOnly ? '@owner only' : 'all messages');
-  b.setAttribute('aria-label', b.title);
+  b.dataset.tip = 'Notifications: desktop ' + (on ? 'on' : 'off') + ', group chats ' + (S.view.groupMentionsOnly ? '@owner only' : 'all messages');
+  b.setAttribute('aria-label', b.dataset.tip);
   desktop.setAttribute('aria-disabled', String(perm === 'denied' || perm === 'unsupported'));
   desktop.setAttribute('aria-checked', String(on));
   desktop.querySelector('small').textContent = perm === 'denied' ? "Blocked in this browser's site settings."
@@ -1560,15 +1574,15 @@ function workLink(a) {
   const w = a.current_work;
   if (!w) return null;
   if (w.kind === 'task' && w.task) {
-    return h('button', { type: 'button', class: 'work-link', title: workHint(w), onclick: () => goToWork(w) },
+    return h('button', { type: 'button', class: 'work-link', 'data-tip': workHint(w), onclick: () => goToWork(w) },
     w.project ? h('span', { class: 'muted', text: w.project.name + ' › ' }) : null,
     h('span', { text: `#${w.task.id} ${w.task.title}` }));
   }
   if (w.kind === 'project') {
-    return h('button', { type: 'button', class: 'work-link', title: workHint(w), onclick: () => goToWork(w) },
+    return h('button', { type: 'button', class: 'work-link', 'data-tip': workHint(w), onclick: () => goToWork(w) },
       `${w.project ? w.project.name : 'Project'} chat`);
   }
-  return h('button', { type: 'button', class: 'work-link', title: workHint(w), onclick: () => goToWork(w) },
+  return h('button', { type: 'button', class: 'work-link', 'data-tip': workHint(w), onclick: () => goToWork(w) },
   `Replying to ${w.from ? w.from.display_name : 'a message'}`, h('span', { class: 'muted tnum', text: ` #${w.message_id}` }));
 }
 
@@ -1603,7 +1617,7 @@ function jumpToTask(projectId, taskId) {
 
 function statusPill(a) {
   const act = activity(a);
-  return h('span', { class: 'pill ' + act.cls, title: act.title, 'data-status': act.key, text: act.label });
+  return h('span', { class: 'pill ' + act.cls, 'data-tip': act.title, 'data-status': act.key, text: act.label });
 }
 
 function attentionSort(list) {
@@ -1648,7 +1662,7 @@ function ctxRing(p) {
     if (cls === 'ring-fill') c.setAttribute('stroke-linecap', v > 0 ? 'round' : 'butt');
     svg.append(c);
   });
-  return h('span', { class: 'ctx-ring ' + (ctxBand(v) || 'mid'), role: 'img', title: `Context window ${Math.round(v)}% used`,
+  return h('span', { class: 'ctx-ring ' + (ctxBand(v) || 'mid'), role: 'img', 'data-tip': `Context window ${Math.round(v)}% used`,
     'aria-label': `Context window ${Math.round(v)}% used`, 'data-pct': Math.round(v) }, svg);
 }
 
@@ -1710,14 +1724,14 @@ function agentRow(a) {
   const role = roleName(a);
   const main = h('button', { type: 'button', class: 'agent-main', 'aria-expanded': String(expanded),
     'aria-controls': detailsId, 'aria-label': `${a.display_name}${role ? ', ' + role : ''}, details`,
-    title: admitted ? 'Click for details · Middle-click to chat' : 'Click for details',
+    'data-tip': admitted ? 'Click for details · Middle-click to chat' : 'Click for details',
     onclick: () => { toggleIn(S.view.expandedAgentIds, a.id); renderAgents(); },
     oncontextmenu: admitted ? (ev) => openAgentMenu(ev, a) : null,
     onkeydown: admitted ? (ev) => { if (ev.key === 'ContextMenu' || (ev.shiftKey && ev.key === 'F10')) openAgentMenu(ev, a); } : null },
     h('span', { class: 'agent-chev', 'aria-hidden': 'true' }, icon('chevron', 14)));
   // The work label opens the work; its secondary gestures match the row's: the context menu (right-click,
   // Shift+F10, the menu key) and middle-click to chat (Sama's review).
-  const workBtn = work ? h('button', { type: 'button', class: 'agent-work', title: `${work}: ${workHint(a.current_work)}`,
+  const workBtn = work ? h('button', { type: 'button', class: 'agent-work', 'data-tip': `${work}: ${workHint(a.current_work)}`,
     onclick: () => goToWork(a.current_work),
     oncontextmenu: admitted ? (ev) => openAgentMenu(ev, a) : null,
     onkeydown: admitted ? (ev) => { if (ev.key === 'ContextMenu' || (ev.shiftKey && ev.key === 'F10')) openAgentMenu(ev, a); } : null },
@@ -1730,14 +1744,14 @@ function agentRow(a) {
         h('span', { class: 'agent-name', text: a.display_name }),
         p.provider ? prov(p.provider, 13, null) : null,
         ctx,
-        model ? h('span', { class: 'agent-model', title: model, text: model }) : null,
-        B.modelPending(a) ? h('span', { class: 'model-pending', title: 'Model change pending',
+        model ? h('span', { class: 'agent-model', 'data-tip': model, text: model }) : null,
+        B.modelPending(a) ? h('span', { class: 'model-pending', 'data-tip': 'Model change pending',
           'aria-label': 'Model change pending' }, h('span', { class: 'model-pending-dot', 'aria-hidden': 'true' })) : null),
       h('span', { class: 'agent-line2' },
-        a.hold ? h('span', { class: 'pill hold', title: `Held${a.hold.reason ? ': ' + a.hold.reason : ''}`, text: 'held' }) : null,
+        a.hold ? h('span', { class: 'pill hold', 'data-tip': `Held${a.hold.reason ? ': ' + a.hold.reason : ''}`, text: 'held' }) : null,
         statusPill(a),
         workBtn,
-        extras.length ? h('span', { class: 'agent-extra', title: extras.join(', '), text: extras.join(', ') }) : null)));
+        extras.length ? h('span', { class: 'agent-extra', 'data-tip': extras.join(', '), text: extras.join(', ') }) : null)));
 
   // Chat is a gesture, not chrome: middle-click the row (the drawer keeps "Message" for keyboard and touch).
   if (admitted) B.bindMiddleClick(main, () => openWith(a));
@@ -1790,7 +1804,7 @@ function agentDetails(a, id) {
   if (a.status === 'admitted') {
     const holdBtn = a.hold
       ? h('button', { type: 'button', class: 'ghost', onclick: () => setHold(a, false) }, 'Resume delivery')
-      : h('button', { type: 'button', class: 'ghost', title: 'Stop handing it new messages without revoking access',
+      : h('button', { type: 'button', class: 'ghost', 'data-tip': 'Stop handing it new messages without revoking access',
         onclick: () => setHold(a, true) }, 'Hold delivery');
     const muteBtn = h('button', { type: 'button', class: 'ghost', 'aria-pressed': String(muted),
       onclick: () => { toggleIn(S.view.mutedAgentIds, a.id); renderAgents(); } }, muted ? 'Unmute' : 'Mute notifications');
@@ -1871,7 +1885,7 @@ function modelSection(a) {
       disabled: !!busy, onclick: () => cancelModel(a) }, 'Cancel'));
   }
   actions.append(h('button', { type: 'button', class: 'ghost', 'data-act': 'model-refresh', 'data-focus': `model-refresh-${a.id}`,
-    disabled: !ctl.canRefresh || !!busy, title: ctl.canRefresh ? 'Ask the connector for its current model list' : 'The agent must be online',
+    disabled: !ctl.canRefresh || !!busy, 'data-tip': ctl.canRefresh ? 'Ask the connector for its current model list' : 'The agent must be online',
     onclick: () => refreshCatalog(a) }, 'Refresh catalog'));
   box.append(actions);
   return box;
@@ -1922,7 +1936,7 @@ function consumerNode(a) {
   const p = (a && a.presence) || {};
   const on = !!p.consumer_active;
   return h('span', { class: 'consumer ' + (on ? 'is-on' : 'is-off'),
-    title: on ? 'A connector is taking this agent\'s messages' : 'No connector is taking this agent\'s messages right now' },
+    'data-tip': on ? 'A connector is taking this agent\'s messages' : 'No connector is taking this agent\'s messages right now' },
   h('span', { class: 'consumer-dot', 'aria-hidden': 'true' }), h('span', { text: on ? 'active' : 'inactive' }),
   !on && p.last_claim_at ? h('span', { class: 'consumer-sub muted' }, agoNode(p.last_claim_at, 'last claim ')) : null);
 }
@@ -1930,13 +1944,13 @@ function consumerNode(a) {
 function wakeNode(ctrl) {
   const c = ctrl || {};
   return h('span', { class: 'wake-info' }, h('span', { class: 'wake-kind', text: wakeLabel(c) }),
-    c.wake_target ? h('code', { class: 'wake-target', title: c.wake_target, text: c.wake_target }) : null);
+    c.wake_target ? h('code', { class: 'wake-target', 'data-tip': c.wake_target, text: c.wake_target }) : null);
 }
 
 function wakeButton(a, cls) {
   const ctrl = a.control || {};
   const b = h('button', { type: 'button', class: (cls || 'ghost') + ' wake-btn', 'data-wake': a.id,
-    title: ctrl.wake_kind && ctrl.wake_kind !== 'none' ? `Wake ${a.display_name} through ${wakeLabel(ctrl)}`
+    'data-tip': ctrl.wake_kind && ctrl.wake_kind !== 'none' ? `Wake ${a.display_name} through ${wakeLabel(ctrl)}`
       : `Signal ${a.display_name}'s waiting connector (no wake method registered)`,
     onclick: () => wakeAgent(a, b) }, icon('wake', 14), h('span', { text: 'Wake' }));
   return b;
@@ -2004,7 +2018,7 @@ function renderByMachine(root, admitted) {
     const detailsId = 'host-details-' + host.host.replace(/[^a-zA-Z0-9_-]/g, '_');
     const card = h('button', { type: 'button', class: 'rail-card', 'aria-expanded': String(expanded),
       'aria-controls': detailsId, 'data-host': host.host, 'aria-haspopup': 'menu',
-      title: aliased ? `${name} (${host.host}). Right-click to rename.` : `${host.host}. Right-click to rename.`,
+      'data-tip': aliased ? `${name} (${host.host}). Right-click to rename.` : `${host.host}. Right-click to rename.`,
       onclick: () => { toggleIn(S.view.expandedMachineIds, host.host); renderAgents(); },
       oncontextmenu: (ev) => openHostMenu(ev, host),
       onkeydown: (ev) => {
@@ -2089,7 +2103,7 @@ function paintResetCountdowns() {
   document.querySelectorAll('[data-reset-at]').forEach((el) => {
     const text = quotaText(el.getAttribute('data-reset-prefix') || '', Number(el.getAttribute('data-reset-at')));
     if (el.classList.contains('qbar')) {
-      el.title = text;
+      el.dataset.tip = text;
       const track = el.querySelector('.track');
       if (track) track.setAttribute('aria-label', text + (el.classList.contains('is-low') ? ', low' : ''));
     } else {
@@ -2157,7 +2171,7 @@ function quotaBars(pool) {
     const prefix = `${b.name}: ${Math.round(b.remaining)}% left`;
     const text = quotaText(prefix, b.resets_at);
     const attrs = Object.assign(
-      { class: 'qbar' + (b.short ? ' is-short' : '') + (b.cls === 'bad' ? ' is-low' : ''), title: text, 'data-window': b.label },
+      { class: 'qbar' + (b.short ? ' is-short' : '') + (b.cls === 'bad' ? ' is-low' : ''), 'data-tip': text, 'data-window': b.label },
       resetAttrs(prefix, b.resets_at));
     if (b.group) attrs['data-group'] = b.group;
     children.push(h('span', attrs,
@@ -2209,7 +2223,7 @@ function poolGroup(pool, agents) {
   const plan = distinct(pool.subscription);
   const low = B.quotaLowInfo(pool)?.remaining < 10;
   const card = h('button', { type: 'button', class: 'rail-card pool-card' + (low ? ' is-low' : ''), 'aria-expanded': String(expanded), 'aria-controls': detailsId,
-    'data-pool-id': pool.id, 'data-focus': 'pool-' + pool.id, title: [pool.label, runtimeSummary, pool.subscription].filter(Boolean)
+    'data-pool-id': pool.id, 'data-focus': 'pool-' + pool.id, 'data-tip': [pool.label, runtimeSummary, pool.subscription].filter(Boolean)
       .filter((v, i, arr) => arr.findIndex((x) => norm(x) === norm(v)) === i).concat(low ? ['Quota low'] : []).join(', '),
     onclick: () => { toggleIn(S.view.expandedPoolIds, pool.id); renderAgents(); } },
     h('span', { class: 'rail-title' }, h('span', { class: 'rail-name', text: pool.label }),
@@ -2359,7 +2373,7 @@ function renderQuotaAlert() {
     };
     box.append(h('span', { class: 'quota-copy' }, 'Quota low: ' + label + ' has ' + Math.round(remaining) + '% left. ',
       h('button', { type: 'button', class: 'quota-show', onclick: () => showQuotaPool(pool) }, 'Show pool')),
-      h('button', { type: 'button', class: 'quota-hide', title: 'Hide until ' + label + ' is back above 10%',
+      h('button', { type: 'button', class: 'quota-hide', 'data-tip': 'Hide until ' + label + ' is back above 10%',
         'aria-label': 'Hide quota alert for ' + label, onclick: hide }, icon('close', 14)));
   }
   if (focused) {
@@ -2441,7 +2455,7 @@ function renderNeeds() {
     const current = S.currentQuestionKey === key;
     box.append(h('button', { type: 'button', class: 'needs-item needs-question',
       'data-needs-key': key, 'data-message-id': q.message_id, 'data-card-index': q.card_index,
-      'aria-current': current ? 'true' : null, 'aria-label': label, title: label,
+      'aria-current': current ? 'true' : null, 'aria-label': label, 'data-tip': label,
       onclick: () => jumpToQuestion(q) },
       h('span', { class: 'needs-q-disc', 'aria-hidden': 'true', text: '?' }),
       h('span', { class: 'needs-text' },
@@ -2462,7 +2476,7 @@ function renderNeeds() {
     const key = `a:${n.agent.id}`;
     box.append(h('button', { type: 'button', class: 'needs-item',
       'data-needs-key': key, 'data-agent-id': n.agent.id, 'data-kind': n.kind,
-      'data-kinds': n.kinds.join(' '), title: `${n.agent.display_name}: ${n.why}`,
+      'data-kinds': n.kinds.join(' '), 'data-tip': `${n.agent.display_name}: ${n.why}`,
       onclick: () => { S.needsKey = key; S.currentQuestionKey = null; renderNeeds(); openWith(n.agent); } },
       avatar(n.agent, 'sm'),
       h('span', { class: 'needs-text' }, h('span', { class: 'needs-name', text: n.agent.display_name }),
@@ -2588,7 +2602,11 @@ function openAgentMenu(ev, a, anchor) {
       onclick: () => { leave(); openWith(a); } }, h('span', { class: 'ctx-label', text: `Message ${a.display_name}` })));
   // Escape returns focus to what opened the menu: its nearest focusable (a message row, a project card), else its
   // header region (a chat or project header, focusable by script only). The agent's card is the last fallback.
-  let back = anchor && anchor.closest('button, a[href], input, select, textarea, [tabindex]');
+  let back = anchor?.closest('.drawer-row')?.querySelector('.lead-radio') ||
+    anchor?.closest('button, a[href], input, select, textarea, [tabindex]');
+  // The group pill now wraps the avatars. Escape from an avatar's menu still returns to the
+  // stable chat header when a live update has already rebuilt its children.
+  if (back?.matches('#conv-header [aria-controls="members-drawer"]')) back = null;
   if (anchor && !back) {
     back = anchor.closest('#conv-header, .proj-head, dialog');
     if (back && !back.hasAttribute('tabindex')) back.setAttribute('tabindex', '-1');
@@ -2740,16 +2758,21 @@ function startAvatarDialog(kind, target) {
   const from = pending && pending.save ? pending.save
     : { name: project ? target.name : target.display_name, avatar: target.avatar };
   setAvatarDraft(from.name, from.avatar);
-  $('avatar-dialog-title').textContent = project ? 'Project avatar' : 'Edit name & avatar';
+  const self = kind === 'self';
+  const hideName = project || (self && target.kind === 'guest');
+  $('avatar-dialog-title').textContent = self ? 'Your avatar' : project ? 'Project avatar' : 'Edit name & avatar';
   $('avatar-dialog').classList.toggle('is-project', project);
-  $('av-name-field').hidden = project;
+  $('av-name-field').hidden = hideName;
+  $('av-name').disabled = hideName;
   $('av-image-note').textContent = avatarNote(pending);
-  $('av-preview-handle').textContent = project ? 'Project' : '@' + target.handle;
+  $('av-preview-handle').textContent = self
+    ? (target.kind === 'guest' ? 'Guest, seen by the owner and people in your shared chats' : 'Owner')
+    : project ? 'Project' : '@' + target.handle;
   $('av-error').textContent = '';
   $('av-file').value = '';
   renderAvatarDialog();
   $('avatar-dialog').showModal();
-  if (project) focusAvatarField($('av-icons'));
+  if (hideName) focusAvatarField($('av-icons'));
   else { $('av-name').focus(); $('av-name').select(); }
 }
 
@@ -2759,7 +2782,7 @@ function avatarDraftFace() {
   const t = AV.target;
   const d = AV.draft;
   return AV.kind === 'project' ? projectFace({ id: t.id, name: t.name, avatar: draftAvatar(d) })
-    : { id: t.id, handle: t.handle, role: t.role, display_name: d.name || t.display_name, avatar: draftAvatar(d) };
+    : { id: t.id, kind: t.kind, handle: t.handle, role: t.role, display_name: d.name || t.display_name, avatar: draftAvatar(d) };
 }
 
 // The swatches stay in the page while the draft changes: only their checked state, tab stop and face
@@ -2799,7 +2822,7 @@ function renderAvatarDialog() {
     label: k === 'initials' ? 'Initials' : k === customIcon ? 'Custom icon' : k }));
   syncSwatches($('av-icons'), icons,
     (c) => h('button', { type: 'button', role: 'radio', class: 'av-swatch av-icon' + (c.custom ? ' is-custom' : ''),
-      'data-key': c.key, 'data-icon': c.key, title: c.label, 'aria-label': c.label,
+      'data-key': c.key, 'data-icon': c.key, 'data-tip': c.label, 'aria-label': c.label,
       onclick: () => { if (AV.draft && !avatarSaving()) { AV.draft.icon = c.key; renderAvatarDialog(); } } }, h('span', { 'aria-hidden': 'true' })),
     (el, c) => {
       el.firstElementChild.textContent = c.key === 'initials' ? ((L && L.initials(draft.display_name, draft.handle)) || '?')
@@ -2815,7 +2838,7 @@ function renderAvatarDialog() {
   syncSwatches($('av-colors'), colors,
     (c) => {
       const b = h('button', { type: 'button', role: 'radio', class: 'av-swatch av-color' + (c.bg ? '' : ' is-auto') + (c.custom ? ' is-custom' : ''),
-        'data-key': c.key, 'data-color': c.custom ? 'custom' : c.name, title: c.label, 'aria-label': c.label,
+        'data-key': c.key, 'data-color': c.custom ? 'custom' : c.name, 'data-tip': c.label, 'aria-label': c.label,
         onclick: () => { if (AV.draft && !avatarSaving()) { AV.draft.color = c.bg ? c.name : null; renderAvatarDialog(); } } });
       if (c.bg) b.style.backgroundColor = c.bg;          // CSSOM, never a style attribute in markup
       return b;
@@ -2893,7 +2916,8 @@ $('av-file').addEventListener('change', async () => {
   $('av-image-note').textContent = 'Uploading…';
   renderAvatarDialog();
   try {
-    const r = await api('POST', `/api/v1/admin/${project ? 'projects' : 'principals'}/${a.id}/avatar`, file,
+    const url = AV.kind === 'self' ? '/api/v1/me/avatar' : `/api/v1/admin/${project ? 'projects' : 'principals'}/${a.id}/avatar`;
+    const r = await api('POST', url, file,
       { 'Content-Type': file.type });
     const av = r.avatar && typeof r.avatar === 'object' ? r.avatar
       : Object.assign({}, draftAvatar(avatarParts(avatarConfirmed(key, a).avatar)) || {}, { image: r.url });
@@ -2935,7 +2959,7 @@ $('avatar-form').addEventListener('submit', async (ev) => {
   // Compared with what the server last confirmed (AV_CONFIRMED), not with the object captured at open time.
   const base = avatarConfirmed(key, { name: project ? a.name : a.display_name, avatar: a.avatar });
   const body = {};
-  if (!project && name !== base.name) body.display_name = name;
+  if (!project && !(AV.kind === 'self' && a.kind === 'guest') && name !== base.name) body.display_name = name;
   const next = draftAvatar(d);
   if (JSON.stringify(next) !== JSON.stringify(draftAvatar(avatarParts(base.avatar)))) body.avatar = next;
   if (!Object.keys(body).length) { $('avatar-dialog').close(); return; }
@@ -2956,10 +2980,20 @@ $('avatar-form').addEventListener('submit', async (ev) => {
       applyProjectUpdate(a.id, { avatar: saved });
       toast(`Saved the ${name} avatar.`);
     } else {
-      await api('PATCH', `/api/v1/admin/principals/${a.id}`, body);
+      if (AV.kind === 'self') {
+        const patch = {};
+        if ('display_name' in body) patch.display_name = name;
+        const before = avatarParts(base.avatar);
+        for (const field of ['icon', 'color']) {
+          if (before[field] !== d[field]) patch[field] = next?.[field] ?? null;
+        }
+        if (before.image && !d.image) patch.image = null;
+        const result = await api('PATCH', '/api/v1/me/avatar', patch);
+        saved = result.avatar;
+      } else await api('PATCH', `/api/v1/admin/principals/${a.id}`, body);
       setAvatarPending(key, 'save', null);
       confirmAvatar(key, { name, avatar: saved });
-      applyPersonUpdate(a.id, Object.assign({}, body.display_name ? { display_name: name } : {}, 'avatar' in body ? { avatar: next } : {}));
+      applyPersonUpdate(a.id, Object.assign({}, body.display_name ? { display_name: name } : {}, 'avatar' in body ? { avatar: saved } : {}));
       toast(`Saved ${name}.`);
     }
     if (mine()) $('avatar-dialog').close();
@@ -2998,6 +3032,14 @@ function applyProjectUpdate(id, fields) {
 // One person changed (a save here, or a principal event): every place that shows them follows at once:
 // the sidebar card, conversation rows, the open thread's header, and messages already on screen.
 function applyPersonUpdate(id, fields) {
+  if (id === S.me?.principal_id) {
+    const profile = isGuest() ? S.board?.viewer : S.board?.owner;
+    if (profile) Object.assign(profile, fields);
+    Object.assign(S.me, fields);
+    renderIdentityChip();
+  }
+  const guestFace = S.board?.guest_faces?.find(p => p.id === id);
+  if (guestFace) Object.assign(guestFace, fields);
   const a = agentById(id);
   if (a) Object.assign(a, fields);
   const hp = TH.people.find((p) => p && p.id === id);
@@ -3007,14 +3049,16 @@ function applyPersonUpdate(id, fields) {
 
 // all: also redraw the sidebar and the list (a refresh has just drawn them itself).
 function applyPrincipals(all) {
-  const people = new Map(((S.board && S.board.agents) || []).map((a) => [a.id, a]));
+  const faces = [...(S.board?.agents || []), ...(S.board?.guest_faces || [])];
+  if (S.board?.owner) faces.push(S.board.owner);
+  const people = new Map(faces.map(p => [p.id, p]));
   let n = B.refreshPeople(S.msgs, people) + B.refreshPeople(S.optimistic, people);
   for (const c of S.convs) n += B.refreshPeople(c.members, people);
   if (S.conv) n += B.refreshPeople(S.conv.members, people);
   for (const entry of S.cache.values()) B.refreshPeople(entry.msgs, people);
   if (all) { renderAgents(); renderConvList(); syncOpenHistory(); }
   else if (n) renderConvList();
-  if (S.conv && (all || n)) { renderThreadHeader(); renderComposer(); }
+  if (S.conv && (all || n || isGuest())) { renderThreadHeader(); renderComposer(); }
   if (n && S.conv && S.msgsConvId === S.conv.id) renderMessages({ keep: true });
   return n;
 }
@@ -3126,8 +3170,8 @@ function mentionLabel(count) { return `${count} unread mention${count === 1 ? ''
 function setMentionBadge(el, count) {
   el.hidden = !count;
   el.textContent = count === 1 ? '@' : '@' + (count > 99 ? '99+' : count);
-  el.title = mentionLabel(count);
-  el.setAttribute('aria-label', el.title);
+  el.dataset.tip = mentionLabel(count);
+  el.setAttribute('aria-label', el.dataset.tip);
   return el;
 }
 
@@ -3135,7 +3179,7 @@ function setQuestionBadge(el, count) {
   if (!el) return el;
   el.hidden = !count;
   const label = count ? B.questionBadgeLabel(count) : '';
-  el.title = label;
+  el.dataset.tip = label;
   el.setAttribute('aria-label', label);
   el.setAttribute('role', 'img');
   clear(el);
@@ -3209,22 +3253,22 @@ function convRow(c, opts) {
     lead,
     h('span', { class: 'conv-text' },
       h('span', { class: 'conv-title' }, h('span', { text: convTitle(c) }),
-        mode ? h('span', { class: 'group-override', role: 'img', title: modeLabel, 'aria-label': modeLabel },
+        mode ? h('span', { class: 'group-override', role: 'img', 'data-tip': modeLabel, 'aria-label': modeLabel },
           mode === 'mentions' ? '@' : icon('bell', 12)) : null,
         group ? h('span', { class: 'sr-only', text: `, ${groupKindLabel(c.kind).toLowerCase()} chat` }) : null),
       h('span', { class: 'conv-excerpt', text: convExcerpt(c) })),
     h('span', { class: 'conv-meta' },
       h('span', { text: c.last ? shortTime(c.last.created_at) : '' }),
-      quiet && !qCount ? h('span', { class: 'quiet-unread-dot', role: 'img', title: quietLabel, 'aria-label': quietLabel }) : null,
-      group && !unread && !quiet && !qCount ? h('span', { class: 'conv-members', title: `${members} member${members === 1 ? '' : 's'}`,
+      quiet && !qCount ? h('span', { class: 'quiet-unread-dot', role: 'img', 'data-tip': quietLabel, 'aria-label': quietLabel }) : null,
+      group && !unread && !quiet && !qCount ? h('span', { class: 'conv-members', 'data-tip': `${members} member${members === 1 ? '' : 's'}`,
         'aria-label': `${members} member${members === 1 ? '' : 's'}` }, icon('people', 12), h('span', { class: 'tnum', text: String(members) })) : null,
       unread || qCount ? h('span', { class: 'conv-counts' },
         qCount ? setQuestionBadge(h('span', { class: 'count-badge is-needs question-badge' }), qCount) : null,
         unread ? h('span', { class: 'count-badge', 'aria-label': `${unread} unread`, text: unread > 99 ? '99+' : String(unread) }) : null,
         unread && c.unread_mention_count ? setMentionBadge(h('span', { class: 'count-badge mention-badge', role: 'img' }), c.unread_mention_count) : null) : null));
-  if (group) main.title = `${groupKindLabel(c.kind)} chat, ${members} member${members === 1 ? '' : 's'}`;
+  if (group) main.dataset.tip = `${groupKindLabel(c.kind)} chat, ${members} member${members === 1 ? '' : 's'}`;
   const pin = isGuest() ? null : h('button', { type: 'button', class: 'conv-pin quiet', 'aria-pressed': String(!!c.pinned),
-    'aria-label': (c.pinned ? 'Unpin ' : 'Pin ') + convTitle(c), title: c.pinned ? 'Unpin conversation' : 'Pin conversation',
+    'aria-label': (c.pinned ? 'Unpin ' : 'Pin ') + convTitle(c), 'data-tip': c.pinned ? 'Unpin conversation' : 'Pin conversation',
     onclick: (ev) => { ev.stopPropagation(); togglePin(c); } }, icon('pin', 16));
   if (node) B.bindMiddleClick(main, () => toggleProject(node.project.id));
   return h('div', { class: 'conv-row' + (active ? ' active' : '') + (unread ? ' unread' : '') + (consul ? ' is-consul' : '')
@@ -3287,7 +3331,7 @@ function expandToggle(node) {
       + (questions ? `, ${B.questionBadgeLabel(questions)}` : '')
       + (unread ? `, ${node.unread} unread` : '')
       + (mentions ? ', ' + mentionLabel(mentions) : ''),
-    title: open ? 'Hide task chats (middle-click the project)' : 'Show task chats (middle-click the project)',
+    'data-tip': open ? 'Hide task chats (middle-click the project)' : 'Show task chats (middle-click the project)',
     onclick: (ev) => { ev.stopPropagation(); toggleProject(node.project.id); focusExpand(node.conv.id); } },
     h('span', { class: 'conv-expand-chev', 'aria-hidden': 'true' }, icon('chevron', 12)),
     h('span', { class: 'conv-expand-n tnum', 'aria-hidden': 'true', text: String(n) }),
@@ -3379,7 +3423,7 @@ function renderConvList() {
       // One quiet row at the end of the group, aligned with the chat rows: it opens Projects, where the
       // chats of paused or finished work live. The full sentence is its accessible name and tooltip.
       const what = `${g.elsewhere} chat${g.elsewhere === 1 ? '' : 's'} of paused or finished work`;
-      rows.push(h('button', { type: 'button', class: 'conv-elsewhere', title: `${what}. Open Projects`,
+      rows.push(h('button', { type: 'button', class: 'conv-elsewhere', 'data-tip': `${what}. Open Projects`,
         'aria-label': `${what}. Open Projects`, onclick: () => openProjectTab(null) },
         h('span', { class: 'conv-elsewhere-icon', 'aria-hidden': 'true' }, icon('archive', 16)),
         h('span', { class: 'conv-elsewhere-label', text: 'Paused or finished work' }),
@@ -3419,7 +3463,7 @@ function renderConvMenu(focusSel) {
   const pinned = !!c.pinned;
   if (menu.firstChild) menu.append(h('div', { class: 'ctx-sep', role: 'separator' }));
   menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'hide', 'aria-disabled': String(pinned),
-      title: pinned ? 'Pinned cannot be hidden' : null, onclick: () => hideConv(c) },
+      'data-tip': pinned ? 'Pinned cannot be hidden' : null, onclick: () => hideConv(c) },
       h('span', { class: 'ctx-label', text: 'Hide conversation' }),
       pinned ? h('span', { class: 'ctx-note', text: 'Pinned cannot be hidden' }) : null));
   menu.hidden = false;
@@ -3440,6 +3484,9 @@ function renderGroupSection(menu, c) {
   const g = c.kind === 'project' ? convGroupsNow() : null;
   const node = g ? g.groupTree.concat(Object.values(g.pinnedTasks)).find((n) => n.conv.id === c.id && n.project && n.total) : null;
   const items = [];
+  if (p && B.isGroup(c)) items.push(h('button', { type:'button', role:'menuitem', class:'ctx-item', 'data-act':'members',
+    onclick:() => { closeConvMenu(false); openMembers(c.id, document.querySelector('.conv-row[data-conv-id="' + c.id + '"] .conv-main')); } },
+    h('span', {class:'ctx-label', text:'Members and roles…'})));
   if (node) {
     const open = projectExpanded(node);
     items.push(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'expand',
@@ -3472,7 +3519,7 @@ function renderAgentDmSection(menu, m, c) {
       paged.pages > 1 ? pager(paged.page, paged.pages, 'Agent DM pages', (p) => {
         m.page = p; renderConvMenu(p > paged.page ? '.pager-btn:last-of-type' : '.pager-btn:first-of-type'); }) : null),
     paged.items.length ? paged.items.map((x) => h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-conv-id': x.id,
-      title: x.last ? B.plainExcerpt(x.last.excerpt) : '', onclick: () => { closeConvMenu(false); openConv(x.id, { user: true }); } },
+      'data-tip': x.last ? B.plainExcerpt(x.last.excerpt) : '', onclick: () => { closeConvMenu(false); openConv(x.id, { user: true }); } },
       avatar(other(x), 'xs'), h('span', { class: 'clip ctx-label', text: other(x).display_name || convTitle(x) }),
       h('span', { class: 'ctx-time tnum', text: x.last ? shortTime(x.last.created_at) : '' })))
       : h('p', { class: 'ctx-empty', text: `${agent.display_name || 'This agent'} has no DMs with other agents yet.` })));
@@ -3533,7 +3580,7 @@ function syncChatsTabPopup() {
   const on = currentTab() === 'chats';
   if (on) { tab.setAttribute('aria-haspopup', 'menu'); tab.setAttribute('aria-expanded', String(!!S.unreadMenu)); }
   else { tab.removeAttribute('aria-haspopup'); tab.removeAttribute('aria-expanded'); }
-  tab.title = on ? 'Chats. Click again, or press Tab, for unread chats' : '';
+  tab.dataset.tip = on ? 'Chats. Click again, or press Tab, for unread chats' : '';
 }
 
 function unreadLead(c) {
@@ -3574,7 +3621,7 @@ function renderUnreadMenu(opts) {
     const title = convTitle(c);
     const excerpt = convExcerpt(c);
     menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item um-row' + (mentions ? ' has-mention' : ''),
-      'data-conv-id': c.id, 'aria-label': B.unreadRowLabel(title, unread, mentions, questions), title: excerpt,
+      'data-conv-id': c.id, 'aria-label': B.unreadRowLabel(title, unread, mentions, questions), 'data-tip': excerpt,
       onclick: () => openFromUnreadMenu(c.id) },
     h('span', { class: 'um-lead' }, unreadLead(c)),
     h('span', { class: 'um-text' }, h('span', { class: 'um-title clip', text: title }), h('span', { class: 'um-excerpt clip', text: excerpt })),
@@ -4368,12 +4415,13 @@ function renderThread() {
 // The thread header's one extra control: Search chat (also F). Kept out of the way on the right.
 function searchToggle() {
   if (!S.conv || S.conv.id == null) return null;
-  return h('button', { type: 'button', class: 'icon-btn conv-search-btn', 'aria-label': 'Search chat', title: 'Search chat (F)',
+  return h('button', { type: 'button', class: 'icon-btn conv-search-btn', 'aria-label': 'Search chat', 'data-tip': 'Search chat (F)',
     'aria-controls': 'thread-search', 'aria-expanded': String(S.ts.open), 'aria-keyshortcuts': 'F',
     onclick: () => (S.ts.open ? closeThreadSearch(true) : openThreadSearch()) }, icon('search', 17));
 }
 
 function renderThreadHeader() {
+  const focusedGroup = document.activeElement?.closest('#conv-header [aria-controls="members-drawer"]')?.dataset.convId;
   const head = clear($('conv-header'));
   head.className = 'conv-header';
   const back = h('button', { type: 'button', class: 'conv-back quiet', 'aria-label': 'Back to conversations',
@@ -4398,16 +4446,16 @@ function renderThreadHeader() {
     const where = kind === 'task'
       ? [g.project ? `Task in ${g.project.name}` : 'Task chat', g.leader ? `led by ${g.leader.display_name}` : 'no leader']
       : ['Project chat', g.leader ? `managed by ${g.leader.display_name}` : 'no manager'];
+    const title = h('span', { class: 'who-name' }, h('span', { text: convTitle(S.conv) }),
+      h('span', { class: 'tag-group is-' + kind, text: groupKindLabel(kind) }),
+      g.task ? h('span', { class: 'pill ' + taskStatusCls(g.task.status), text: stateLabel(TASK_STATES, g.task.status) }) : null);
+    const face = kind === 'project' ? projectAvatar(g.project || convProject(S.conv), 'md') : groupTile(kind);
+    const triggers = drawerTriggers(S.conv, g, face, title, where.join(', ') + ', ' + n + (n === 1 ? ' member' : ' members'), n);
     head.classList.add('is-group');
-    head.append(kind === 'project' ? projectAvatar(g.project || convProject(S.conv), 'md') : groupTile(kind),
-      h('div', { class: 'conv-who' },
-        h('div', { class: 'who-name' }, h('span', { text: convTitle(S.conv) }),
-          h('span', { class: 'tag-group is-' + kind, text: groupKindLabel(kind) }),
-          g.task ? h('span', { class: 'pill ' + taskStatusCls(g.task.status), text: stateLabel(TASK_STATES, g.task.status) }) : null),
-        h('div', { class: 'who-sub', text: `${where.join(', ')}, ${n} member${n === 1 ? '' : 's'}` })),
-      !isGuest() ? notificationSelect(S.conv) : null,
-      MOD.av ? h('span', { class: 'group-stack', title: g.members.map((m) => m.display_name).join(', ') },
-        avatarStack(g.members.slice(0, 5), 'sm')) : null, searchToggle());
+    head.append(...triggers.title, ...(!isGuest() ? [notificationSelect(S.conv)] : []), triggers.pill, searchToggle());
+    if (focusedGroup === String(S.conv.id)) {
+      [...head.querySelectorAll('[aria-controls="members-drawer"]')].find(el=>el.getClientRects().length)?.focus({preventScroll:true});
+    }
     return;
   }
   const a = recipientAgent();
@@ -4513,7 +4561,7 @@ async function submitAnswers(m, spec, q, summary) {
 function deliveryRow(m) {
   return h('span', { class: 'dlv-row', role: 'list', 'aria-label': 'Delivery to each agent' },
     B.deliveryBadges(m.deliveries).map((b) => h('span', { class: 'dlv' + (b.cls ? ' is-' + b.cls : ''), role: 'listitem',
-      title: b.title, 'data-state': b.state, 'data-handle': b.handle },
+      'data-tip': b.title, 'data-state': b.state, 'data-handle': b.handle },
     h('span', { class: 'dlv-dot', 'aria-hidden': 'true' }), h('span', { class: 'dlv-who', text: '@' + b.handle }),
     h('span', { class: 'dlv-state', text: b.label }))));
 }
@@ -4533,14 +4581,14 @@ function messageNode(m, ctx) {
     h('strong', { text: mine ? 'You' : m.sender.display_name }),
     m.sender.kind === 'guest' ? h('span', { class: 'pill', text: 'Guest' }) : null,
     team ? h('span', { text: `to ${m.recipient.display_name}` }) : null,
-    h('time', { datetime: new Date((m.created_at || now()) * 1000).toISOString(), title: fullTime(m.created_at),
+    h('time', { datetime: new Date((m.created_at || now()) * 1000).toISOString(), 'data-tip': fullTime(m.created_at),
       text: shortTime(m.created_at) }),
     !isGuest() && m.mode === 'jump' ? h('span', { class: 'pill info', text: 'Jump queue' }) : null,
     !isGuest() && m.retry ? h('span', { class: 'pill', text: 'retried' }) : null);
   const quoted = m.reply_to ? `${m.reply_to.sender_name}: ${B.plainExcerpt(m.reply_to.excerpt)}` : '';
   const bubble = h('div', { class: 'bubble' }, head,
     m.reply_to ? h('button', { type: 'button', class: 'quote', 'data-reply-to': m.reply_to.id,
-      title: 'Jump to the message this replies to', 'aria-label': `Jump to the replied message. ${quoted}`,
+      'data-tip': 'Jump to the message this replies to', 'aria-label': `Jump to the replied message. ${quoted}`,
       onclick: () => jumpToMessage(m.reply_to.id) }, h('span', { class: 'quote-text', text: quoted })) : null,
     m.body ? h('div', { class: 'msg-body' }, renderBody(m.body, { mentions: group ? memberHandles() : null,
       questions: questionsFor(m), onJumpMessage: (id) => jumpToMessage(id), onJumpTask: (id) => jumpToTaskId(id) })) : null,
@@ -4558,7 +4606,7 @@ function messageNode(m, ctx) {
           foot.append(h('button', { type: 'button', class: 'quiet', onclick: () => cancelMessage(m) }, 'Cancel'));
         }
       }
-    } else if (mine && !isGuest()) foot.append(h('span', { class: 'msg-state', title: 'No @mention and no leader: no agent was notified',
+    } else if (mine && !isGuest()) foot.append(h('span', { class: 'msg-state', 'data-tip': 'No @mention and no leader: no agent was notified',
       text: 'Posted, no agent notified' }));
   } else if (mine && m.recipient && m.recipient.kind === 'agent' && MOD.life) {
     const handlers = receiptHandlers(m);
@@ -4612,7 +4660,7 @@ function viewer() {
   const profile = isGuest() ? S.board?.viewer : S.board?.owner;
   return { id: me.principal_id ?? profile?.id, role: S.role, kind: isGuest() ? 'guest' : 'owner',
     handle: me.handle || profile?.handle || me.username,
-    display_name: profile?.display_name || me.display_name || me.username };
+    display_name: profile?.display_name || me.display_name || me.username, avatar: profile?.avatar };
 }
 
 function wishes(mid) {
@@ -4893,7 +4941,7 @@ function openMsgMenu(ev, m) {
     if (menu.firstChild) menu.append(h('div', { class: 'ctx-sep', role: 'separator' }));
     const label = h('span', { class: 'ctx-label', text: 'Copy ID' });
     menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'copy-id',
-      title: `Copy ${ref}`, onclick: () => copyMessageRef(ref, label) },
+      'data-tip': `Copy ${ref}`, onclick: () => copyMessageRef(ref, label) },
     label, h('span', { class: 'ctx-id tnum', text: ref })));
   }
   if (!menu.firstChild) return;
@@ -4958,7 +5006,7 @@ function liveNode(m, ctx) {
 function postedThumb(image) {
   const img = thumb(image);
   if (S.conv && !S.conv.read_only && S.conv.kind !== 'agent_agent') {
-    img.title = 'Click to zoom · Middle-click to insert a reference';
+    img.dataset.tip = 'Click to zoom · Middle-click to insert a reference';
     B.bindMiddleClick(img, () => {
       insertAttachmentRef({ image, name: image.filename || 'Image' });
       $('compose-body').focus();
@@ -5239,7 +5287,7 @@ async function showDetails(m) {
   if (r.failed_at) steps.push(['Failed', r.failed_at]);
   body.append(h('ol', { class: 'lc-steps' }, steps.map(([label, ts]) => h('li', { class: ts ? '' : 'is-missing' },
     h('span', { text: label }),
-    ts ? h('time', { datetime: new Date(ts * 1000).toISOString(), title: fullTime(ts), text: preciseTime(ts) })
+    ts ? h('time', { datetime: new Date(ts * 1000).toISOString(), 'data-tip': fullTime(ts), text: preciseTime(ts) })
       : h('span', { class: 'muted', text: 'not yet' })))));
   const d = r.durations_ms || {};
   const max = Math.max(1, ...DURATIONS.map(([k]) => d[k] || 0));
@@ -5439,7 +5487,7 @@ function renderModeToggle() {
     const on = m === S.composeMode;
     seg.append(h('button', { type: 'button', role: 'radio', class: 'seg-btn' + (m === 'jump' ? ' is-jump' : ''),
       'data-mode': m, 'aria-checked': String(on), tabindex: on ? '0' : '-1',
-      title: m === 'jump' ? 'Deliver ahead of queued messages, once the agent is idle' : 'Deliver in order after earlier messages',
+      'data-tip': m === 'jump' ? 'Deliver ahead of queued messages, once the agent is idle' : 'Deliver in order after earlier messages',
       onclick: () => pickMode(m, false) }, modeLabel(m)));
   }
   if (hadFocus) { const b = seg.querySelector('[aria-checked="true"]'); if (b) b.focus(); }
@@ -5521,13 +5569,13 @@ function renderRoute() {
   el.dataset.route = r.kind;
   if (r.kind === 'mentions') {
     el.append(h('span', { class: 'route-label', text: 'To:' }), ...r.targets.map((t) => h('span', { class: 'route-who', text: '@' + t.handle })));
-    el.title = `Only the mentioned agents receive this message (${r.targets.map((t) => t.display_name).join(', ')})`;
+    el.dataset.tip = `Only the mentioned agents receive this message (${r.targets.map((t) => t.display_name).join(', ')})`;
   } else if (r.kind === 'leader') {
     el.append(h('span', { class: 'route-label', text: 'Default:' }), h('span', { class: 'route-who', text: '@' + r.leader.handle }));
-    el.title = `Without an @mention, ${r.leader.display_name} (the ${role}) receives this message`;
+    el.dataset.tip = `Without an @mention, ${r.leader.display_name} (the ${role}) receives this message`;
   } else {
     el.append(h('span', { class: 'route-label', text: 'No recipient:' }), h('span', { text: '@mention an agent' }));
-    el.title = `No ${role} to fall back on: mention an agent, or the message is only posted`;
+    el.dataset.tip = `No ${role} to fall back on: mention an agent, or the message is only posted`;
   }
   if (r.unknown.length) el.append(h('span', { class: 'route-unknown', text: r.unknown.map((x) => '@' + x).join(' ') + ' not in this chat' }));
 }
@@ -5536,7 +5584,7 @@ function updateMention() {
   const ta = $('compose-body');
   if (!inGroup() || ta.selectionStart !== ta.selectionEnd) { closeMention(); return; }
   const q = B.mentionQuery(ta.value, ta.selectionStart);
-  const items = q ? B.mentionCandidates(groupInfo().members, q.query) : [];   // all members; the list scrolls
+  const items = q ? B.mentionCandidates(groupInfo().members, q.query, null, { agentById }) : [];   // all members sorted by load
   if (!q || !items.length) { closeMention(); return; }
   const prev = S.mention.open && S.mention.items[S.mention.sel] ? S.mention.items[S.mention.sel].handle : null;
   S.mention = { open: true, items, q, sel: Math.max(0, items.findIndex((p) => p.handle === prev)) };
@@ -5557,13 +5605,15 @@ function renderMention() {
   }
   const g = groupInfo();
   m.items.forEach((p, i) => {
+    const live = agentById(p.id) || p;
     list.append(h('li', { id: 'mention-opt-' + i, role: 'option', class: 'mention-item', 'aria-selected': String(i === m.sel),
       'data-handle': p.handle,
       onpointerdown: (ev) => { ev.preventDefault(); pickMention(i); },
       onmousemove: () => { if (m.sel !== i) { m.sel = i; renderMention(); } } },
-    avatar(p, 'xs', { status: presenceDot(agentById(p.id) || p) }),
+    avatar(p, 'xs', { status: presenceDot(live) }),
     h('span', { class: 'mention-name', text: p.display_name }),
     h('span', { class: 'mention-handle', text: '@' + p.handle }),
+    loadBadges(live),
     p.id === g.leaderId ? h('span', { class: 'mention-tag', text: S.conv.kind === 'task' ? 'leader' : 'manager' }) : null));
   });
   ta.setAttribute('aria-controls', 'mention-list');
@@ -5676,11 +5726,11 @@ function renderImages() {
     let tile;
     if (!item.image) tile = h('span', { class: 'staged-uploading', text: 'Uploading…' });
     else if (item.broken) {
-      tile = h('button', { type: 'button', class: 'staged-uploading staged-retry', title: `${item.name} could not be loaded`,
+      tile = h('button', { type: 'button', class: 'staged-uploading staged-retry', 'data-tip': `${item.name} could not be loaded`,
         onclick: () => { item.broken = false; renderImages(); } }, 'Could not load. Retry');
     } else {
       tile = thumb(item.image, { onError: item.restored ? (img) => onDraftImageError(item, img) : null });
-      tile.title = 'Click to zoom · Middle-click to insert a reference';
+      tile.dataset.tip = 'Click to zoom · Middle-click to insert a reference';
       B.bindMiddleClick(tile, () => insertAttachmentRef(item));
     }
     strip.append(h('div', { class: 'staged-image', 'data-attachment-id': item.image ? item.image.id : null }, tile,
@@ -5973,7 +6023,7 @@ function chatButton(convId, name, opts) {
   const unread = c ? B.ownerUnread(c, S.view) : 0;
   const label = `Open the ${name} chat` + (unread ? `, ${unread} unread` : '');
   return h('button', { type: 'button', class: (o.cls || 'ghost') + ' chat-btn' + (unread ? ' has-unread' : ''),
-    'aria-label': o.text ? null : label, title: o.title || label, disabled: convId == null, 'data-conv-id': convId,
+    'aria-label': o.text ? null : label, 'data-tip': o.title || label, disabled: convId == null, 'data-conv-id': convId,
     onclick: (ev) => { ev.stopPropagation(); openGroupChat(convId); } },
   icon('chat', 16), o.text ? h('span', { text: o.text }) : null,
   unread ? h('span', { class: 'count-badge', 'aria-hidden': o.text ? null : 'true', text: unread > 99 ? '99+' : String(unread) }) : null);
@@ -5984,9 +6034,25 @@ function taskLeaderId(t) {
   return t.leader ? t.leader.id : null;
 }
 
-function avatarRow(people, size) {
-  return h('span', { class: 'avatar-row' }, (people || []).slice(0, 6).map((p) => avatar(p, size || 'xs',
-    { label: p.display_name })));
+function projectManager(pm) {
+  if (!pm) return h('span', { class: 'person muted', text: 'No manager' });
+  return h('span', { class: 'person' }, avatar(pm, 'xs'),
+    h('span', { class: 'person-name', 'data-tip': pm.display_name, text: pm.display_name }));
+}
+
+function projectMemberRow(project, limit) {
+  const members = project.members.filter(p => p.id !== project.pm?.id);
+  if (!members.length) return null;
+  // A final face fits in the space a +1 badge would take.
+  const shown = members.length === limit + 1 ? members : members.slice(0, limit);
+  const rest = members.slice(shown.length);
+  const hiddenNames = rest.map(p => p.display_name).join(', ');
+  return h('span', { class: 'avatar-row' }, shown.map(p => {
+    const face = avatar(p, 'xs', { label: p.display_name });
+    if (!face.dataset.tip) face.dataset.tip = face.getAttribute('aria-label') || p.display_name;
+    return face;
+  }), rest.length ? h('span', { class: 'members-more', text: '+' + rest.length,
+    role: 'img', 'data-tip': hiddenNames, 'aria-label': rest.length + ' more members: ' + hiddenNames }) : null);
 }
 
 function taskCounts(p) {
@@ -6002,7 +6068,7 @@ function countBar(counts) {
   if (!counts.total) return bar;
   for (const k of ['done', 'in_review', 'in_progress', 'blocked', 'cancelled']) {
     if (!counts[k]) continue;
-    const seg = h('span', { class: 'cb-' + k, title: `${counts[k]} ${stateLabel(TASK_STATES, k).toLowerCase()}` });
+    const seg = h('span', { class: 'cb-' + k, 'data-tip': `${counts[k]} ${stateLabel(TASK_STATES, k).toLowerCase()}` });
     seg.style.width = (100 * counts[k] / counts.total) + '%';
     bar.append(seg);
   }
@@ -6036,7 +6102,7 @@ function projectsFocusRestore(root, mark) {
 // A disabled one says why in its tooltip.
 function addButton(label, onclick, disabledWhy) {
   if (isGuest()) return null;
-  return h('button', { type: 'button', class: 'add-btn', 'aria-label': label, title: disabledWhy || label,
+  return h('button', { type: 'button', class: 'add-btn', 'aria-label': label, 'data-tip': disabledWhy || label,
     disabled: !!disabledWhy, onclick }, icon('plus', 18));
 }
 
@@ -6060,17 +6126,17 @@ function renderProjects() {
     // The card opens the project (click, or Enter on its main button); the chat button and a
     // middle-click open the project chat.
     const card = h('div', { class: 'proj-card' + (active ? ' active' : ''), 'data-project-id': p.id,
-      title: p.conversation_id != null ? 'Click for tasks · Middle-click for the project chat' : null,
+      'data-tip': p.conversation_id != null ? 'Click for tasks · Middle-click for the project chat' : null,
       onclick: () => { S.view.activeProjectId = p.id; S.view.projectView = 'detail'; saveView(); renderProjects(); renderTabs(); } },
       h('button', { type: 'button', class: 'proj-card-main', 'aria-current': active ? 'true' : null },
-        h('span', { class: 'proj-card-top' }, projectAvatar(p, 'sm'), h('span', { class: 'proj-card-name', text: p.name }),
+        h('span', { class: 'proj-card-top' }, projectAvatar(p, 'sm'), h('span', { class: 'proj-card-name', 'data-tip': p.name, text: p.name }),
           projectPill(p.status)),
         guestTaskNote(p), countBar(counts),
         h('span', { class: 'proj-card-foot' },
-          h('span', { class: 'person' }, p.pm ? avatar(p.pm, 'xs') : null, p.pm ? p.pm.display_name : 'No manager'),
-          avatarRow(p.members),
-          h('span', { class: 'tnum', text: `${counts.done || 0}/${counts.total - (counts.cancelled || 0)} done` +
-            (counts.blocked ? `, ${counts.blocked} blocked` : '') }))),
+          projectManager(p.pm), projectMemberRow(p, 4),
+          h('span', { class: 'project-counts' },
+            h('span', { class: 'tnum', text: `${counts.done || 0}/${counts.total - (counts.cancelled || 0)} done` }),
+            counts.blocked ? h('span', { class: 'pill warn', text: counts.blocked + ' blocked' }) : null))),
       isGuest() && p.access === 'task' ? null : favorites.button('project', p.id, p.name),
       chatButton(p.conversation_id, `${p.name} project`, { cls: 'icon-btn proj-chat' }));
     if (p.conversation_id != null) B.bindMiddleClick(card, () => openGroupChat(p.conversation_id));
@@ -6109,8 +6175,8 @@ function projectDetail(p) {
       isGuest() ? null : h('button', { type: 'button', class: 'ghost', onclick: () => openProjectDialog(p) }, 'Edit project')),
     guestTaskNote(p), p.description ? h('div', { class: 'msg-body' }, renderBody(p.description)) : null,
     h('div', { class: 'people' },
-      h('span', {}, 'Manager ', p.pm ? h('span', { class: 'person' }, avatar(p.pm, 'xs'), p.pm.display_name) : 'none'),
-      h('span', {}, `Members (${p.members.length}) `, avatarRow(p.members))),
+      h('span', { class: 'project-manager' }, p.pm ? 'Manager' : null, projectManager(p.pm)),
+      h('span', { class: 'project-members' }, `Members (${p.members.length})`, projectMemberRow(p, 6))),
     countBar(counts)));
   frag.append(h('div', { class: 'proj-toolbar' },
     h('div', { class: 'filters', role: 'group', 'aria-label': 'Filter tasks by status' },
@@ -6132,8 +6198,8 @@ function projectDetail(p) {
     // The leader comes first and carries a "Lead" tag; the others follow in their order.
     const people = t.assignees.slice().sort((x, y) => (y.id === leadId) - (x.id === leadId));
     const row = h('div', { class: 'task is-' + t.status, 'data-task-id': t.id,
-      title: t.conversation_id != null ? 'Middle-click for the task chat' : null },
-      h('span', { class: 'prio p' + prio, title: 'Priority', text: stateLabel(PRIORITIES, prio) }),
+      'data-tip': t.conversation_id != null ? 'Middle-click for the task chat' : null },
+      h('span', { class: 'prio p' + prio, 'data-tip': 'Priority', text: stateLabel(PRIORITIES, prio) }),
       h('span', { class: 'task-title', text: t.title }),
       h('span', { class: 'task-side' }, favorites.button('task', t.id, t.title), chatButton(t.conversation_id, `${t.title} task`, { cls: 'icon-btn task-chat' }), statusSel,
         historyButton(p, t),
@@ -6146,7 +6212,7 @@ function projectDetail(p) {
         const lead = a.id === leadId;
         const label = lead ? `${a.display_name} leads this task. Chat with ${a.display_name}` : `Chat with ${a.display_name}`;
         return h('span', { class: 'task-person' + (lead ? ' is-lead' : '') },
-          isGuest() ? avatar(a, 'xs', { label: a.display_name }) : h('button', { type: 'button', title: label, 'aria-label': label,
+          isGuest() ? avatar(a, 'xs', { label: a.display_name }) : h('button', { type: 'button', 'data-tip': label, 'aria-label': label,
             onclick: () => { const ag = agentById(a.id); if (ag) openWith(ag); } }, avatar(a, 'xs')),
           lead ? h('span', { class: 'lead-tag', 'aria-hidden': 'true', text: 'Lead' }) : null);
       })));
@@ -6178,15 +6244,17 @@ async function patchTask(t, data) {
   schedule({ board: true });
 }
 
-function memberChecks(root, people, selected, locked) {
-  clear(root);
-  if (!people.length) root.append(h('p', { class: 'list-empty', text: 'No eligible agents.' }));
-  for (const p of people) {
-    const id = `${root.id}-${p.id}`;
-    root.append(h('label', { class: 'pick', for: id },
-      h('input', { type: 'checkbox', id, value: p.id, checked: selected.includes(p.id), disabled: locked === p.id }),
-      avatar(p, 'xs'), p.display_name));
-  }
+function loadBadges(agent) {
+  const info = B.agentLoad(agent);
+  if (!info) return null;
+  const statusCls = info.status === 'idle' ? 'is-idle'
+    : (info.status === 'offline' || info.status === 'detached' || info.status === 'held' ? 'is-off' : 'is-busy');
+  const chips = [h('span', { class: 'load-pill ' + statusCls, text: info.status })];
+  if (info.waiting > 0) chips.push(h('span', { class: 'load-pill is-wait tnum', text: `${info.waiting} waiting` }));
+  if (info.activeTasks > 0) chips.push(h('span', { class: 'load-pill tnum', text: `${info.activeTasks} task${info.activeTasks === 1 ? '' : 's'}` }));
+  if (info.waiting >= 3) chips.push(h('span', { class: 'load-pill is-hot', text: 'Hot queue' }));
+  else if (info.activeTasks >= 3) chips.push(h('span', { class: 'load-pill is-hot', text: 'Heavy load' }));
+  return h('span', { class: 'load-badges' }, ...chips);
 }
 
 let editingProject = null;
@@ -6206,17 +6274,7 @@ function openProjectDialog(p) {
   PROJECT_STATES.forEach(([k, label]) => statusSel.append(h('option', { value: k, selected: (p ? p.status : 'active') === k, text: label })));
   statusSel.disabled = !p;
   const agents = (S.board.agents || []).filter((a) => a.status === 'admitted');
-  const pm = clear($('pf-pm'));
-  pm.append(h('option', { value: '', text: 'No manager' }));
-  agents.forEach((a) => pm.append(h('option', { value: a.id, selected: p && p.pm_principal_id === a.id, text: a.display_name })));
-  const selected = p ? p.members.map((m) => m.id) : [];
-  const paint = () => memberChecks($('pf-members'), agents, selected.concat(pm.value ? [Number(pm.value)] : []),
-    pm.value ? Number(pm.value) : null);
-  pm.onchange = () => {
-    selected.splice(0, selected.length, ...Array.from($('pf-members').querySelectorAll('input:checked')).map((i) => Number(i.value)));
-    paint();
-  };
-  paint();
+  setMemberPicker('pf-members', agents, p?.members || [], p?.pm_principal_id, false);
   paintProjectAvatarRow();
   $('pf-error').textContent = '';
   $('project-dialog').showModal();
@@ -6257,15 +6315,22 @@ $('avatar-dialog').addEventListener('close', () => {
 
 $('project-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
-  const pm = $('pf-pm').value ? Number($('pf-pm').value) : null;
-  const ids = Array.from($('pf-members').querySelectorAll('input:checked')).map((i) => Number(i.value));
-  if (pm && !ids.includes(pm)) ids.push(pm);
+  const { ids, lead } = memberPickers.get('pf-members');
   const body = { name: $('pf-name').value.trim(), description: $('pf-desc').value.trim() || null,
-    pm_principal_id: pm, member_ids: ids };
+    pm_principal_id: lead, member_ids: ids.slice() };
   if (!body.name) { $('pf-error').textContent = 'Enter a project name.'; return; }
   try {
     let r;
-    if (editingProject) r = await api('PATCH', `/api/v1/projects/${editingProject.id}`, Object.assign(body, { status: $('pf-status').value }));
+    if (editingProject) {
+      const latest = await freshMemberProject(editingProject.id);
+      const before = editingProject.members.map(m => m.id);
+      body.member_ids = latest.members.map(m => m.id).filter(id => !before.includes(id) || ids.includes(id));
+      for (const id of ids) if (!before.includes(id) && !body.member_ids.includes(id)) body.member_ids.push(id);
+      if (lead === editingProject.pm_principal_id && latest.pm_principal_id !== lead) {
+        body.pm_principal_id = body.member_ids.includes(latest.pm_principal_id) ? latest.pm_principal_id : null;
+      }
+      r = await api('PATCH', `/api/v1/projects/${editingProject.id}`, Object.assign(body, { status: $('pf-status').value }));
+    }
     else r = await api('POST', '/api/v1/projects', body);
     $('project-dialog').close();
     S.view.activeProjectId = r.project.id;
@@ -6303,8 +6368,7 @@ function openTaskDialog(p, t, preset) {
   $('tf-blocked').value = t && t.blocked_reason ? t.blocked_reason : '';
   syncBlockedField();
   // Assignees come strictly from the project's members (spec 8.3); the leader from the assignees.
-  memberChecks($('tf-assignees'), p.members, t ? t.assignees.map((a) => a.id) : []);
-  syncLeaderOptions(t ? taskLeaderId(t) : null);
+  setMemberPicker('tf-assignees', p.members, t?.assignees || [], t ? taskLeaderId(t) : null, !!t);
   $('tf-error').textContent = '';
   $('task-dialog').showModal();
   if (preset && preset.status === 'blocked') $('tf-blocked').focus(); else $('tf-title').focus();
@@ -6312,33 +6376,14 @@ function openTaskDialog(p, t, preset) {
 
 $('tf-status').addEventListener('change', syncBlockedField);
 
-// Task leader: one of the checked assignees. Without a choice the server picks the lowest id,
-// so the form shows that default instead of an empty option.
-function syncLeaderOptions(preferred) {
-  const sel = $('tf-leader');
-  const checked = Array.from($('tf-assignees').querySelectorAll('input:checked')).map((i) => Number(i.value));
-  const people = ((taskProject && taskProject.members) || []).filter((m) => checked.includes(m.id));
-  const keep = preferred != null ? preferred : (sel.value ? Number(sel.value) : null);
-  clear(sel);
-  if (!people.length) {
-    sel.append(h('option', { value: '', text: 'Choose assignees first' }));
-    sel.disabled = true;
-    return;
-  }
-  sel.disabled = false;
-  const want = people.some((m) => m.id === keep) ? keep : Math.min(...people.map((m) => m.id));
-  people.forEach((m) => sel.append(h('option', { value: m.id, selected: m.id === want,
-    text: m.display_name + (B.roleTag(m.role) ? ` (${B.roleTag(m.role).text})` : '') })));
-}
-$('tf-assignees').addEventListener('change', () => syncLeaderOptions(null));
-
 $('task-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
-  const ids = Array.from($('tf-assignees').querySelectorAll('input:checked')).map((i) => Number(i.value));
+  const { ids, lead } = memberPickers.get('tf-assignees');
   if (!ids.length) { $('tf-error').textContent = 'Select at least one project member.'; return; }
+  if (lead == null || !ids.includes(lead)) { $('tf-error').textContent = 'Choose a new leader'; return; }
   const body = { title: $('tf-title').value.trim(), description: $('tf-desc').value.trim() || null,
     status: $('tf-status').value, priority: Number($('tf-priority').value), assignee_ids: ids,
-    leader_principal_id: $('tf-leader').value ? Number($('tf-leader').value) : null };
+    leader_principal_id: lead };
   if (!body.title) { $('tf-error').textContent = 'Enter a task title.'; return; }
   if (body.status === 'blocked') body.blocked_reason = $('tf-blocked').value.trim() || null;
   const seq = taskDialogSeq;
@@ -6384,7 +6429,7 @@ function endTaskHistory() {
 function historyButton(p, t) {
   const b = B.historyButton(t.history_count, t.title);
   return h('button', { type: 'button', class: 'quiet task-history', 'data-act': 'history', 'aria-label': b.label,
-    title: b.label, onclick: () => openTaskHistory(p, t) },
+    'data-tip': b.label, onclick: () => openTaskHistory(p, t) },
   h('span', { text: 'History' }), b.count ? h('span', { class: 'count-badge is-muted tnum', 'aria-hidden': 'true', text: String(b.count) }) : null);
 }
 
@@ -6396,17 +6441,17 @@ function currentWorkLine(t) {
   const who = aw ? (agentById(aw.id) || aw) : null;
   if (!cw && !who) return null;
   const name = who ? (who.display_name || who.handle || '') : '';
-  const face = who ? h('span', { class: 'task-now-who', title: `Working now: ${name}` },
+  const face = who ? h('span', { class: 'task-now-who', 'data-tip': `Working now: ${name}` },
     avatar(who, 'xs', { label: `Working now: ${name}` })) : null;
   if (!cw) {
-    return h('span', { class: 'task-now', title: `Working now: ${name}` }, face,
+    return h('span', { class: 'task-now', 'data-tip': `Working now: ${name}` }, face,
       h('span', { class: 'task-now-label', text: 'Working now' }), h('span', { class: 'task-now-text', text: name }));
   }
-  return h('span', { class: 'task-now', title: `Current work: ${cw.summary}` + (who ? ` · ${name} is working on it` : '') },
+  return h('span', { class: 'task-now', 'data-tip': `Current work: ${cw.summary}` + (who ? ` · ${name} is working on it` : '') },
     face,
     h('span', { class: 'task-now-label', text: 'Current work' }),
     h('span', { class: 'task-now-text', text: cw.summary }),
-    cw.at ? h('span', { class: 'task-now-when', title: fullTime(cw.at) }, agoNode(cw.at)) : null);
+    cw.at ? h('span', { class: 'task-now-when', 'data-tip': fullTime(cw.at) }, agoNode(cw.at)) : null);
 }
 
 function historyTask() {
@@ -6473,7 +6518,7 @@ function inlinePersonChip(p, text) {
   const retired = personRetired(p);
   const who = personLabel(p) || text;
   return h('span', { class: 'th-inline-person' + (retired ? ' is-retired' : ''),
-    title: retired ? `${who} (Retired)` : null },
+    'data-tip': retired ? `${who} (Retired)` : null },
   avatar(p, '2xs', { inline: true, retired }),
   h('span', { class: 'th-inline-name', text }));
 }
@@ -6499,7 +6544,7 @@ function renderWorkerNames(workers) {
   names.forEach((n, i) => {
     if (i > 0) out.push(i === names.length - 1 ? ' and ' : ', ');
     out.push(n.retired
-      ? h('span', { class: 'is-retired', title: `${n.text} (Retired)`, 'aria-label': `${n.text}, Retired`, text: n.text })
+      ? h('span', { class: 'is-retired', 'data-tip': `${n.text} (Retired)`, 'aria-label': `${n.text}, Retired`, text: n.text })
       : n.text);
   });
   return out;
@@ -6536,7 +6581,7 @@ function renderTaskHistory() {
         current ? h('span', { class: 'pill info th-current', text: 'Current' }) : null,
         h('span', { class: 'pill th-kind-pill', text: B.historyKindLabel(e.kind) }),
         e.status ? h('span', { class: 'th-status', text: stateLabel(TASK_STATES, e.status) }) : null,
-        h('time', { datetime: new Date((e.created_at || 0) * 1000).toISOString(), title: fullTime(e.created_at),
+        h('time', { datetime: new Date((e.created_at || 0) * 1000).toISOString(), 'data-tip': fullTime(e.created_at),
           text: fullTime(e.created_at) })),
       h('p', { class: 'th-summary' }, ...renderHistoryText(e.summary, merged.list)),
       // A handoff saved with a note or other changes is its own line, from the row's data (Task #21 QA).
@@ -6545,7 +6590,7 @@ function renderTaskHistory() {
       workers.length || (ppl.showPoster && poster) ? h('div', { class: 'th-byline' },
         workers.length ? h('span', { class: 'th-workers' }, ...renderWorkerNames(workers)) : null,
         ppl.showPoster && poster ? h('span', { class: 'th-posted' + (posterRetired ? ' is-retired' : ''),
-          title: posterRetired ? `${personLabel(poster)} (Retired)` : null },
+          'data-tip': posterRetired ? `${personLabel(poster)} (Retired)` : null },
         h('span', { class: 'th-posted-label', text: 'Posted by' }),
         avatar(poster, 'xs', { retired: posterRetired }),
         h('span', { class: 'th-poster-name', text: personLabel(poster) })) : null)
@@ -6648,9 +6693,8 @@ $('tf-use-latest').addEventListener('click', () => {
   $('tf-priority').value = String(Math.max(0, Math.min(3, t.priority)));
   $('tf-blocked').value = t.blocked_reason || '';
   syncBlockedField();
-  const ids = t.assignees.map((a) => a.id);
-  $('tf-assignees').querySelectorAll('input[type="checkbox"]').forEach((i) => { i.checked = ids.includes(Number(i.value)); });
-  syncLeaderOptions(taskLeaderId(t));
+  taskProject = projectById(taskProject.id) || taskProject;
+  setMemberPicker('tf-assignees', taskProject.members, t.assignees, taskLeaderId(t), true);
   $('tf-conflict').hidden = true;
   $('tf-submit').textContent = 'Save task';
   conflictTask = null;
@@ -6914,7 +6958,7 @@ function renderControl() {
           h('span', { class: 'muted clip', text: '@' + a.handle }))),
       h('span', { class: 'control-status' }, statusPill(a)),
       h('span', { class: 'control-consumer' }, consumerNode(a)),
-      h('span', { class: 'control-wake', title: ctrl.wake_target || wakeLabel(ctrl) }, wakeNode(ctrl)),
+      h('span', { class: 'control-wake', 'data-tip': ctrl.wake_target || wakeLabel(ctrl) }, wakeNode(ctrl)),
       wakeButton(a, 'ghost')));
   }
   if (keep) {
@@ -6977,7 +7021,7 @@ function renderConsul() {
       h('strong', { text: i.display_name || i.handle || `invite ${i.id}` }),
       h('span', { class: 'pill ' + (i.state === 'open' ? 'info' : i.state === 'redeemed' ? 'ok' : ''), text: i.state }),
       h('span', { class: 'grow muted', text: `issued by @${i.issued_by ? i.issued_by.handle : 'unknown'}${i.reason ? `: ${i.reason}` : ''}` }),
-      h('span', { class: 'muted', title: fullTime(i.created_at), text: shortTime(i.created_at) }),
+      h('span', { class: 'muted', 'data-tip': fullTime(i.created_at), text: shortTime(i.created_at) }),
       i.state === 'open' ? h('button', { type: 'button', class: 'danger', onclick: () => cancelInvite(i) }, 'Cancel') : null));
   }
 }
@@ -7154,7 +7198,7 @@ function renderRoleChrome() {
   const written = !!((saved.info || '').trim() || (saved.charter || '').trim());
   meta.textContent = written && saved.updated_at ? `Saved ${ago(saved.updated_at)}${savedBy(saved)}`
     : written ? 'Saved' : `Not written yet: ${B.tierLabel(role)} agents see nothing for this tier.`;
-  meta.title = written && saved.updated_at ? fullTime(saved.updated_at) : '';
+  meta.dataset.tip = written && saved.updated_at ? fullTime(saved.updated_at) : '';
   $('role-stale').hidden = !e.stale;
   const dirty = rpDirty(role);
   const problem = B.policyProblem(e.draft.info, e.draft.charter);
@@ -7282,7 +7326,7 @@ function renderAdmin() {
       i.target_principal_id ? h('span', { class: 'pill info', text: 're-admission' }) : null,
       h('span', { class: 'grow muted', text: [i.issued_by ? `by ${i.issued_by.display_name}` : null,
         i.reason ? `reason: ${i.reason}` : null].filter(Boolean).join(', ') }),
-      h('span', { class: 'muted', title: fullTime(i.expires_at), text: `expires ${shortTime(i.expires_at)}` }),
+      h('span', { class: 'muted', 'data-tip': fullTime(i.expires_at), text: `expires ${shortTime(i.expires_at)}` }),
       h('button', { type: 'button', class: 'danger', onclick: () => cancelInvite(i) }, 'Cancel')));
   }
 
@@ -7307,7 +7351,7 @@ function renderAdmin() {
         ...members.map((a) => h('option', { value: a.id, selected: p.reporter_principal_id === a.id, text: a.display_name })))),
       h('button', { type: 'button', class: 'ghost', onclick: () => savePool(p, form) }, 'Save'));
     pr.append(h('div', { class: 'list-row' },
-      h('strong', { class: 'grow pool-title', title: poolLabel(p) }, prov(p.provider, 18), h('span', { class: 'clip', text: poolLabel(p) })),
+      h('strong', { class: 'grow pool-title', 'data-tip': poolLabel(p) }, prov(p.provider, 18), h('span', { class: 'clip', text: poolLabel(p) })),
       h('span', { class: 'muted', text: `${members.length} member(s)` }), form));
   }
 }
@@ -7398,7 +7442,7 @@ function renderStorage(st) {
     stat('Host disk', disk.free_bytes != null ? `${fmtBytes(disk.free_bytes)} free` : 'unknown',
       disk.total_bytes != null ? `of ${fmtBytes(disk.total_bytes)}` : null),
     stat('Server uptime', st.uptime_sec != null ? uptime(st.uptime_sec) : 'unknown')));
-  box.append(h('p', { class: 'muted note', title: st.data_dir, text: `Data directory: ${st.data_dir}` }));
+  box.append(h('p', { class: 'muted note', 'data-tip': st.data_dir, text: `Data directory: ${st.data_dir}` }));
 }
 
 const CLEANUP_CONFIRM = {
@@ -7762,7 +7806,7 @@ function renderThreadSearch() {
       onclick: () => pickThreadResult(i),
       onmousemove: () => { if (t.sel !== i) { t.sel = i; renderThreadSearch(); } } },
     h('span', { class: 'ts-meta' }, h('strong', { text: senderLabel(r.sender) }),
-      h('time', { datetime: new Date(r.created_at * 1000).toISOString(), title: fullTime(r.created_at), text: shortTime(r.created_at) }),
+      h('time', { datetime: new Date(r.created_at * 1000).toISOString(), 'data-tip': fullTime(r.created_at), text: shortTime(r.created_at) }),
       h('span', { class: 'ts-id', text: '#' + r.id })),
     snippetNode(B.plainExcerpt(r.snippet || r.excerpt || ''), t.q, 'ts-snippet')));
   });
@@ -8032,7 +8076,9 @@ document.addEventListener('keydown', (ev) => {
     return;
   }
   if (isTyping(ev.target) || ev.ctrlKey || ev.metaKey || ev.altKey) return;
-  if (key === '/') {
+  if (key.toLowerCase() === 'm' && currentTab() === 'chats' && S.conv && B.isGroup(S.conv)) {
+    ev.preventDefault(); openMembers(S.conv.id, [...$('conv-header').querySelectorAll('[aria-controls="members-drawer"]')].find(b=>b.getClientRects().length));
+  } else if (key === '/') {
     if (!$('composer').hidden) { ev.preventDefault(); setTab('chats'); $('compose-body').focus(); }
   } else if (key === '?') {
     ev.preventDefault();
@@ -8071,7 +8117,7 @@ setInterval(() => {
       if (!q) return;
       const label = B.questionRowLabel(q, t);
       row.setAttribute('aria-label', label);
-      row.title = label;
+      row.dataset.tip = label;
     });
   }
   paintResetCountdowns();
@@ -8086,6 +8132,7 @@ if (MOD.brand) {
   ['anthropic', 'openai', 'google', 'moonshot'].forEach((p) => row.append(MOD.brand.provider(p, 18)));
 }
 
+initMemberDrawer();
 loadView();
 applyTheme();
 applySidebar();
