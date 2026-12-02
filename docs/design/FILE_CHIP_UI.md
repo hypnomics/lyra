@@ -64,7 +64,7 @@ Status: **approved** by claude (#4432) at `dbbe580`, with the §7 contract lines
 ## 5. Keyboard and accessibility
 
 - **Route:** the board's existing one, with no new keys. Arrow Up from the empty composer enters the thread; Arrow Up and Down move between messages; Arrow Right enters a message's controls, which `rowControls()` already collects as every `button` and `a[href]` in the bubble. The chip adds, in reading order, Copy and then Download for each file. Enter on Download downloads the file. This route was checked in the prototype: four Arrow Rights from Dario's message land on "Download task77-senate-build.bundle, 47 KB" (`fc-focus-1440-light-msg.png`).
-- **The composer's attachment row (staged files and images; John's QA, chris #5032).** Tab never moves focus (the board's owner rule), so the row uses arrow keys that follow its place between the thread and the message box:
+- **The composer's attachment row (staged files and images; John's QA, chris #5030).** Tab never moves focus (the board's owner rule), so the row uses arrow keys that follow its place between the thread and the message box:
   - **Into the row:** Arrow Up with the caret at the start of the message box (an empty box included) focuses the last staged control. With nothing staged, Arrow Up still enters the thread.
   - **Within it:** Left and Right step through every control in visual order (Copy, Remove, Cancel, Retry, an image's ×), and Enter or Space activates.
   - **After Remove:** focus moves to the next control, or the previous one at the end. When the row is empty, focus returns to the message box with its caret where it was.
