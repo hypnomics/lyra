@@ -199,10 +199,11 @@ William's sky needs colours the board doesn't have, so the scene gets its own sm
 - **Opening a badge** sets the hidden `#badge-role` select to that role and dispatches its `change`, so today's `renderRoleBadges()` loads the saved or draft badge for that role. Then it focuses `#badge-glyph`.
 - **Popover layout** (272 px, compact per William #4186):
   - title "Consul badge" or "Senator badge";
-  - row 1: the live preview (`#badge-preview`, a 44 px sample with the coin), then the Glyph select, at most 150 px wide;
-  - row 2: three **round colour swatches**, 30 px (44 px on touch), each with a short visible label under it ("Face", "Glyph", "Edge"). Each `input[type="color"]` keeps its full accessible name and tooltip ("Face color"). The swatch is styled with `::-webkit-color-swatch` and `::-moz-color-swatch` at `border-radius: 50%`. `BADGE_FIELDS` gets the short labels, with the full name as `aria-label`;
-  - row 3, right-aligned on one line: Reset to default (ghost), then Save badge (primary, disabled until there's a change), both 32 px (44 px on touch);
-  - `#badge-feedback` under them ("Badge saved." or "Default badge restored.").
+  - **no idle side space (William #4304):** every row spans the popover's full content width;
+  - row 1: the live preview (`#badge-preview`, a 44 px sample with the coin), then the Glyph select, stretched to fill the rest of the row;
+  - row 2: three **round colour swatches**, 30 px (44 px on touch), each with a short visible label under it ("Face", "Glyph", "Edge"), spread edge to edge (`justify-content: space-between`). Each `input[type="color"]` keeps its full accessible name and tooltip ("Face color"). The swatch is styled with `::-webkit-color-swatch` and `::-moz-color-swatch` at `border-radius: 50%`. `BADGE_FIELDS` gets the short labels, with the full name as `aria-label`;
+  - row 3: Reset to default (ghost) and Save badge (primary, disabled until there's a change) as two equal halves of the row (`grid-template-columns: 1fr 1fr`), 32 px tall. On phones they stack, each full width at 44 px;
+  - `#badge-feedback` under them ("Badge saved." or "Default badge restored."), taking no space while empty.
 - **No duplicate tooltip (William #4186):** the shared custom select (`select.js`) shows its value as a tooltip only when the visible label is truncated (`label.scrollWidth > label.clientWidth`), instead of always. This is a one-line, board-wide change, so a fully visible "Crown" no longer gets a "Crown" tooltip anywhere.
 - **Ids kept:** `#role-badge-form`, `#badge-role` (still in the form, hidden with its label), `#badge-glyph`, `#badge-colors` with `#badge-face`, `#badge-ink` and `#badge-rim`, `#badge-save`, `#badge-reset` and `#badge-feedback`. Drafts, save and reset behave exactly as today.
 - **Closing:** Esc, a second click on the same badge, or a pointer press outside closes it, and focus returns to the badge that opened it (claude #4079). Opening the other badge switches the editor to that role. While closed it's `hidden`, so its controls aren't in the tab order.
