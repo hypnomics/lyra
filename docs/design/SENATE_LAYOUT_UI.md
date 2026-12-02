@@ -207,7 +207,7 @@ William's sky needs colours the board doesn't have, so the scene gets its own sm
   - `#badge-feedback` under them ("Badge saved." or "Default badge restored."), taking no space while empty.
 - **No duplicate tooltip (William #4186):** the shared custom select (`select.js`) shows its value as a tooltip only when the visible label is truncated (`label.scrollWidth > label.clientWidth`), instead of always. This is a one-line, board-wide change, so a fully visible "Crown" no longer gets a "Crown" tooltip anywhere.
 - **Ids kept:** `#role-badge-form`, `#badge-role` (still in the form, hidden with its label), `#badge-glyph`, `#badge-colors` with `#badge-face`, `#badge-ink` and `#badge-rim`, `#badge-save`, `#badge-reset` and `#badge-feedback`. Drafts, save and reset behave exactly as today.
-- **Closing:** Esc, a second click on the same badge, or a pointer press outside closes it, and focus returns to the badge that opened it (claude #4079). Opening the other badge switches the editor to that role. While closed it's `hidden`, so its controls aren't in the tab order.
+- **Closing:** Esc or a second click on the same badge closes it, and focus returns to the badge that opened it (claude #4079). A pointer press outside also closes it. If the press lands on a focusable control, focus goes there; otherwise (plain content, where focus would fall to `body`) focus returns to the opener (john #4673). Switching from one badge to the other clears `aria-expanded` on the previous one, so at most one is `true`. Opening the other badge switches the editor to that role. While closed it's `hidden`, so its controls aren't in the tab order.
 - **One popover at a time:** the seat popover (§5) and the badge editor share the same open and close logic, so opening one closes the other.
 - **Without the avatar module** (no `MOD.av.setRoleBadges`): the counts render as plain non-interactive badges, and no editor is built.
 - **Board refreshes:** the counts are rebuilt with the seats, and an open editor stays open, re-anchored to the new badge for the same role.
@@ -233,7 +233,7 @@ William's sky needs colours the board doesn't have, so the scene gets its own sm
 - **The popover** (`#seat-pop`, `role="dialog"`, labelled by its title):
   - a 300 px card on `--raised` with `--shadow-float`, placed under the control and clamped inside the porch;
   - it holds the existing `#senate-form`, moved in with the same ids and handlers (the "Agent" select and "Appoint Consul");
-  - opening focuses the select. Esc and the control itself close it and return focus to the control, and a pointer press outside closes it;
+  - opening focuses the select. Esc and the control itself close it and return focus to the control. A pointer press outside closes it too, with the §4a focus rule: focus goes to the pressed control if it's focusable, and otherwise back to the control;
   - it closes on its own once both seats are filled;
   - it lives outside `#senate-status`, so a board refresh that rebuilds the seats never removes the focused select.
 - **Text removed from view:** `#senate-lede` and `#senate-seats` become `.sr-only`. Their copy and ids are unchanged, so screen readers keep the seat line ("1 of 2 Consul seats filled.") and the tests keep passing.
