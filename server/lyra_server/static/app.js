@@ -3718,7 +3718,7 @@ function cancelOutsideRefocus() {
   S.unreadRefocus = null;
 }
 
-function refocusAfterOutsideClick(back, pointerId) {
+function refocusAfterOutsideClick(back, pointerId, isLost = (ae) => $('unread-menu').contains(ae)) {
   cancelOutsideRefocus();
   let done = false;
   let after = null;
@@ -3735,7 +3735,7 @@ function refocusAfterOutsideClick(back, pointerId) {
     if (done) return;
     stop();
     const ae = document.activeElement;
-    const lost = !ae || ae === document.body || $('unread-menu').contains(ae);    // still on the hidden row, or nowhere
+    const lost = !ae || ae === document.body || isLost(ae);    // still on the hidden row (or plain content), or nowhere
     if (lost && back && back.isConnected && back.getClientRects().length) back.focus({ preventScroll: true });
   };
   const later = (ms) => { clearTimeout(after); after = setTimeout(settle, ms); };
@@ -6864,7 +6864,9 @@ $('badge-role').addEventListener('change', () => {
   $('badge-feedback').textContent = '';
   renderRoleBadges();
 });
-$('role-badge-form').addEventListener('input', (ev) => {
+// Colour inputs send `input` while picking; select.js's glyph select reports a pick as `change` only (john #4673).
+// Both land here, and a repeat with the same value changes nothing.
+function onBadgeField(ev) {
   const field = ev.target;
   const name = field.id === 'badge-glyph' ? 'glyph' : field.dataset.color;
   if (!name || savingBadge) return;
@@ -6875,7 +6877,9 @@ $('role-badge-form').addEventListener('input', (ev) => {
   else badgeDrafts.set(role, draft);
   $('badge-feedback').textContent = '';
   renderRoleBadges();
-});
+}
+$('role-badge-form').addEventListener('input', onBadgeField);
+$('role-badge-form').addEventListener('change', onBadgeField);
 
 async function saveRoleBadge(reset) {
   const role = $('badge-role').value;
@@ -7098,29 +7102,33 @@ function renderConsul() {
   if (!consuls.length) box.append(h('div', { class: 'seat-empty' }, seatAdd(), h('span', { class: 'seat-empty-note', text: 'No Consul appointed' })));
   else if (!full) box.append(h('div', { class: 'seat-solo' }, plaque(consuls[0]), seatAdd()));
   else consuls.forEach((c, i) => { if (i) box.append(senatePillar()); box.append(plaque(c)); });
-  $('seat-pop-title').textContent = seatName;
   // The lede is visually hidden (§5) but keeps its copy for screen readers and tests.
   $('senate-lede').textContent = (multi
     ? 'Up to two admitted agents serve together as Co-Consuls. '
     : 'One admitted agent serves as Consul. ')
     + 'Only the Owner appoints or dismisses a Consul, and a dismissed Consul keeps Senator standing. '
     + 'Each Consul may issue one-time agent invites with a recorded reason.';
-  const seated = new Set(consuls.map((c) => c.id));
-  const sel = $('senate-agent');
-  const keep = sel.value;                                   // the Owner's choice survives board refreshes
-  clear(sel);
-  const admitted = (S.board.agents || []).filter((a) => a.status === 'admitted' && !seated.has(a.id));
-  sel.append(h('option', { value: '', text: admitted.length ? 'Choose an agent' : 'No other admitted agents' }));
-  admitted.forEach((a) => sel.append(h('option', { value: a.id, text: `${a.display_name} (@${a.handle})` })));
-  sel.value = admitted.some((a) => String(a.id) === keep) ? keep : '';   // ineligible now: choose again
-  sel.disabled = full || !admitted.length;
-  $('senate-form').querySelector('button[type="submit"]').disabled = full || !admitted.length;
+  if (full) dropSeatPop();
+  else {
+    ensureSeatPop();
+    $('seat-pop-title').textContent = seatName;
+    const seated = new Set(consuls.map((c) => c.id));
+    const sel = $('senate-agent');
+    const keep = sel.value;                                 // the Owner's choice survives board refreshes
+    clear(sel);
+    const admitted = (S.board.agents || []).filter((a) => a.status === 'admitted' && !seated.has(a.id));
+    sel.append(h('option', { value: '', text: admitted.length ? 'Choose an agent' : 'No other admitted agents' }));
+    admitted.forEach((a) => sel.append(h('option', { value: a.id, text: `${a.display_name} (@${a.handle})` })));
+    sel.value = admitted.some((a) => String(a.id) === keep) ? keep : '';   // ineligible now: choose again
+    sel.disabled = !admitted.length;
+    $('senate-form').querySelector('button[type="submit"]').disabled = !admitted.length;
+  }
   $('senate-seats').textContent = !full ? (multi ? `${consuls.length} of ${CONSUL_SEATS} Consul seats filled.` : '')
     : multi ? 'Both Consul seats are taken. Dismiss a Consul to appoint another.'
       : 'The Consul seat is taken. Dismiss the Consul to appoint another.';
   renderSenateCounts(consuls.length);
-  // A refresh rebuilds the seats and counts: re-anchor an open popover, or close the seat one once both seats are taken.
-  if (POP.open === 'seat') { if (full) closePop(false); else reanchorPop($('seat-add')); }
+  // A refresh rebuilds the seats and counts: re-anchor an open popover (the seat one is gone once the seats are full).
+  if (POP.open === 'seat') reanchorPop($('seat-add'));
   else if (POP.open === 'badge') reanchorPop(document.querySelector(`.senate-count.is-${POP.role}`));
 }
 
@@ -7145,6 +7153,71 @@ function renderSenateCounts(consulCount) {
 const POP = { open: null, anchor: null, role: null };
 function popEl(kind) { return $(kind === 'seat' ? 'seat-pop' : 'badge-pop'); }
 
+// §11 (john #4673): the seat popover and its Appoint form are owner-only controls, so they are built here, on the
+// owner render path and only while a seat is free, from an inert <template>; at full seats they are removed.
+function ensureSeatPop() {
+  if ($('seat-pop')) return;
+  const tpl = $('seat-pop-tpl');
+  tpl.after(tpl.content.cloneNode(true));
+  bindPopKeys($('seat-pop'), 'seat');
+  $('senate-form').addEventListener('submit', submitConsul);
+  bindPickToSubmit($('senate-form'));
+}
+function dropSeatPop() {
+  const el = $('seat-pop');
+  if (!el) return;
+  const hadFocus = el.contains(document.activeElement);
+  if (POP.open === 'seat') closePop(false);
+  el.remove();
+  if (hadFocus) $('senate-status').focus({ preventScroll: true });    // the "+" went with the last free seat
+}
+
+// §5, §7 keyboard route (chris #4714). Tab never moves focus on this board (William's rule), so choosing an agent
+// moves focus to the form's Appoint button, where Enter appoints and Arrow Up returns to the picker. select.js reports
+// every commit (the current value too); a native select on touch reports `change`.
+function bindPickToSubmit(form) {
+  const sel = form.querySelector('select'), submit = form.querySelector('button[type="submit"]');
+  const go = () => { if (sel.value && !submit.disabled) submit.focus(); };
+  sel.addEventListener('change', go);
+  sel.addEventListener('lyra-select-commit', go);
+  submit.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'ArrowUp' || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+    const picker = liveControl(form);
+    if (picker && picker !== submit) { ev.preventDefault(); picker.focus(); }
+  });
+}
+
+// §4a keyboard route (chris #4714): Arrow Up and Down step between the rows (glyph, colours, buttons) and Left and
+// Right move within one. The glyph picker keeps its own arrows (select.js opens its list), and committing a glyph
+// moves focus to Face.
+function badgeRows() {
+  return [[liveControl($('badge-pop').querySelector('.badge-glyph'))], [...$('badge-colors').querySelectorAll('input')],
+    [$('badge-reset'), $('badge-save')]].map((row) => row.filter((el) => el && !el.disabled));
+}
+$('role-badge-form').addEventListener('keydown', (ev) => {
+  if (!/^Arrow(Up|Down|Left|Right)$/.test(ev.key) || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+  if (ev.target.closest('.badge-glyph')) return;
+  const rows = badgeRows();
+  const r = rows.findIndex((row) => row.includes(ev.target));
+  if (r < 0) return;
+  const c = rows[r].indexOf(ev.target);
+  const next = ev.key === 'ArrowLeft' || ev.key === 'ArrowRight' ? null : rows[r + (ev.key === 'ArrowDown' ? 1 : -1)];
+  const target = next ? next[Math.min(c, next.length - 1)] : rows[r][c + (ev.key === 'ArrowRight' ? 1 : -1)];
+  ev.preventDefault();
+  if (target) target.focus();
+});
+for (const type of ['lyra-select-commit', 'change']) {
+  $('badge-glyph').addEventListener(type, () => { const face = $('badge-face'); if (face && !face.disabled) face.focus(); });
+}
+
+// The control a keyboard user lands on (Jobs #4698). select.js shows the native select on coarse pointers and its
+// own trigger otherwise, marking the other aria-hidden with tabindex -1, so take the first live control.
+function liveControl(root) {
+  if (!root) return null;
+  return [...root.querySelectorAll('.select-trigger, select, input, textarea, button')].find((el) => !el.disabled
+    && el.tabIndex >= 0 && !el.closest('[aria-hidden="true"]') && el.getClientRects().length > 0) || null;
+}
+
 function placePop() {
   if (!POP.open || !POP.anchor) return;
   const el = popEl(POP.open);
@@ -7161,6 +7234,8 @@ function placePop() {
 
 function openPop(kind, anchor) {
   if (POP.open && (POP.open !== kind)) closePop(false);
+  // Switching badges keeps the popover open: only the new trigger is expanded (john #4673, §4a).
+  if (POP.anchor && POP.anchor !== anchor) POP.anchor.setAttribute('aria-expanded', 'false');
   POP.open = kind; POP.anchor = anchor;
   popEl(kind).hidden = false;
   anchor.setAttribute('aria-expanded', 'true');
@@ -7170,7 +7245,8 @@ function openPop(kind, anchor) {
 function closePop(focus) {
   if (!POP.open) return;
   const anchor = POP.anchor;
-  popEl(POP.open).hidden = true;
+  const el = popEl(POP.open);
+  if (el) el.hidden = true;
   if (anchor) anchor.setAttribute('aria-expanded', 'false');
   POP.open = null; POP.anchor = null; POP.role = null;
   if (focus && anchor && anchor.isConnected) anchor.focus();
@@ -7185,7 +7261,7 @@ function reanchorPop(anchor) {
   if (hadFocus) anchor.focus();
 }
 
-function focusIn(el) { const t = el.querySelector('.select-trigger:not([disabled])') || el.querySelector('select:not([disabled]), button:not([disabled])'); if (t) t.focus(); }
+function focusIn(el) { const t = liveControl(el); if (t) t.focus(); }
 
 function togglePop(kind, anchor) {
   if (POP.open === kind) { closePop(true); return; }
@@ -7199,26 +7275,35 @@ function openBadgeEditor(role, anchor) {
   if (sel.value !== role) { sel.value = role; sel.dispatchEvent(new Event('change')); }
   openPop('badge', anchor);
   POP.role = role;
-  const glyph = $('badge-pop').querySelector('.badge-glyph .select-trigger') || $('badge-glyph');
+  const glyph = liveControl($('badge-pop').querySelector('.badge-glyph'));
   if (glyph) glyph.focus();
 }
 
+// An outside press closes the popover (§4a, §5; chris #4680). A press on a control keeps the focus it gives; on plain
+// content (the inscription, the hall), where focus would drop to <body>, focus goes back to the opener. The board's
+// outside-click settling (Dennis #1356) waits for the gesture's own focus change, on touch too.
+const POP_CONTROL = 'a[href], button, input, select, textarea, summary';
 document.addEventListener('pointerdown', (ev) => {
   if (!POP.open) return;
-  const t = ev.target;
-  if (popEl(POP.open).contains(t) || (POP.anchor && POP.anchor.contains(t)) || (t.closest && t.closest('.select-menu'))) return;
+  const t = ev.target, pop = popEl(POP.open), anchor = POP.anchor;
+  if (pop.contains(t) || (anchor && anchor.contains(t)) || (t.closest && t.closest('.select-menu'))) return;
+  const hadFocus = pop.contains(document.activeElement) || document.activeElement === anchor;
   closePop(false);
+  if (hadFocus && anchor) {
+    refocusAfterOutsideClick(anchor, ev.pointerId, (ae) => pop.contains(ae) || (ae.tabIndex < 0 && !ae.matches(POP_CONTROL)));
+  }
 });
-for (const kind of ['seat', 'badge']) {
-  popEl(kind).addEventListener('keydown', (ev) => {
+function bindPopKeys(el, kind) {
+  el.addEventListener('keydown', (ev) => {
     // An open custom-select menu takes Escape first (select.js listens on window, after this handler).
     if (ev.key !== 'Escape' || POP.open !== kind || document.querySelector('.select-menu')) return;
     ev.preventDefault(); closePop(true);
   });
 }
+bindPopKeys($('badge-pop'), 'badge');
 window.addEventListener('resize', () => placePop());
 
-$('senate-form').addEventListener('submit', async (ev) => {
+async function submitConsul(ev) {
   ev.preventDefault();
   $('senate-error').textContent = '';
   const pid = $('senate-agent').value;
@@ -7226,7 +7311,7 @@ $('senate-form').addEventListener('submit', async (ev) => {
   const path = Array.isArray(S.board.consuls) ? '/api/v1/senate/consuls' : '/api/v1/senate/consul';
   try { await api('POST', path, { principal_id: Number(pid) }); schedule({ board: true, convs: true }); }
   catch (e) { $('senate-error').textContent = senateError(e); }
-});
+}
 
 async function dismissConsul(c, multi) {
   $('senate-error').textContent = '';
@@ -7281,10 +7366,11 @@ function renderSenators() {
       consul ? null : h('button', { type: 'button', class: 'danger senator-remove', 'aria-label': `Remove Senator standing from ${a.display_name}`,
         onclick: () => removeSenator(a) }, 'Remove')));
   }
-  const add = h('button', { type: 'button', id: 'senator-add', class: 'senator-add' + (SB.open ? ' is-open' : ''), role: 'listitem',
+  // The list item wraps a native button, so it stays a button for assistive tech (john #4673).
+  const add = h('button', { type: 'button', id: 'senator-add', class: 'senator-add' + (SB.open ? ' is-open' : ''),
     'aria-expanded': String(SB.open), 'aria-controls': 'senator-form', onclick: () => setSenatorForm(!SB.open, true) },
     h('span', { class: 'plus', 'aria-hidden': 'true' }, icon('plus', 16)), h('span', { text: 'Appoint Senator' }));
-  items.push(add);
+  items.push(h('div', { class: 'senator-add-item', role: 'listitem' }, add));
   if (form.parentNode === box) for (const el of items) box.insertBefore(el, form);
   else { box.append(...items, form); }
   form.hidden = !SB.open;
@@ -7318,11 +7404,12 @@ function setSenatorForm(open, focus) {
   if (add) { add.classList.toggle('is-open', open); add.setAttribute('aria-expanded', String(open)); }
   if (!focus) return;
   if (open) {
-    const target = form.querySelector('.select-trigger') || $('senator-agent');
+    const target = liveControl(form);
     if (target) target.focus();
   } else if (add) add.focus();
 }
 
+bindPickToSubmit($('senator-form'));
 $('senator-form').addEventListener('keydown', (ev) => {
   // An open custom-select menu takes Escape first (select.js listens on window, after this handler).
   if (ev.key === 'Escape' && SB.open && !ev.defaultPrevented && !document.querySelector('.select-menu')) {
@@ -8355,11 +8442,13 @@ function nextUnread() {
 // tabs, buttons, cards or fields. The open @mention list keeps Tab (the composer's own handler
 // picks the handle); in a text field focus simply stays put. Task #26: anywhere else (not typing, no
 // menu or dialog open, no modifier) a plain Tab opens the Unread quick list. Capture phase, so it runs first.
+// Task #77 (chris #4714): the Senate popovers and the open Appoint Senator form follow the dialog route, so Tab
+// in them keeps focus in place and leaves Unread closed.
 document.addEventListener('keydown', (ev) => {
   if (ev.key !== 'Tab' || ev.isComposing) return;
   const t = ev.target && ev.target.closest ? ev.target : null;
   const action = B.tabAction({ mentionOpen: S.mention.open, inComposer: ev.target === $('compose-body'), shift: ev.shiftKey,
-    typing: isTyping(ev.target), inMenu: !!(t && t.closest('[role="menu"], [role="listbox"]')), dialogOpen: anyDialogOpen(),
+    typing: isTyping(ev.target), inMenu: !!(t && t.closest('[role="menu"], [role="listbox"]')), dialogOpen: anyDialogOpen() || !!POP.open || !!(t && t.closest('#senator-form')),
     modifier: ev.ctrlKey || ev.metaKey || ev.altKey });
   if (action === 'mention') return;
   ev.preventDefault();

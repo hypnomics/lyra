@@ -1705,6 +1705,8 @@ dialog input[aria-invalid="true"], dialog select[aria-invalid="true"] { border-c
 .senator-bench .senator-name { gap: .4rem; }
 .senator-bench .senator-name .pill { flex: none; font-size: .7rem; padding-block: 0; }
 .senator-bench .senator-sub { font-size: .8rem; }
+.senator-add-item { display: grid; min-width: 0; }
+.senator-add-item > .senator-add { width: 100%; }
 .senator-add { display: flex; align-items: center; gap: .6rem; min-height: 56px; box-sizing: border-box; padding: .45rem .6rem;
   border: 1px dashed var(--line-strong); border-radius: var(--r-card); background: transparent; color: var(--muted);
   font: inherit; font-size: .88rem; text-align: left; cursor: pointer; }
@@ -1826,6 +1828,13 @@ button.senator-remove, button.invite-cancel, .consul-seat button.consul-dismiss 
   border-radius: 999px; border: 1px solid; font-weight: 700; font-size: .9rem; font-variant-numeric: tabular-nums; line-height: 1;
   background: var(--card); box-shadow: none; }
 button.senate-count { cursor: pointer; }
+/* §4.4, §15 touch targets (Jobs #4698, chris #4714): an invisible 44 px hit area around the badge (inset -6px -5px
+   at the phone's 32 px; the calc keeps 44 px at 26 px too), with a wider gap so the areas never overlap. */
+@media (pointer: coarse) {
+  .senate-counts { gap: .75rem; }
+  button.senate-count { position: relative; }
+  button.senate-count::after { content: ''; position: absolute; inset: calc(50% - 22px) -5px; }
+}
 .senate-count.is-consul { color: var(--consul-ink); border-color: var(--consul-gold); }
 .senate-count.is-senator { color: var(--senator-ink); border-color: var(--senator-line); }
 button.senate-count:hover, .senate-count[aria-expanded="true"] { box-shadow: 0 0 0 2px var(--marble), 0 0 0 3px currentColor; }

@@ -2219,8 +2219,16 @@ class WiredBoardTests(unittest.TestCase):
       self.assertTrue(chrome.eval(open_badge))
       self.assertEqual(chrome.eval("document.getElementById('badge-pop-title').textContent"), 'Consul badge')
       default = chrome.eval(mark + ".querySelector('path').getAttribute('d')")
+      # The glyph alone, picked from the custom menu, enables Save.
+      self.assertTrue(chrome.eval("document.getElementById('badge-save').disabled"))
+      chrome.eval("document.querySelector('#badge-pop .badge-glyph .select-trigger').click(), true")
+      chrome.wait_for("!!document.querySelector('.select-menu [role=option]')", timeout=3)
+      chrome.eval("[...document.querySelectorAll('.select-menu [role=option]')].find((o) =>"
+                  " document.getElementById('badge-glyph').options[+o.dataset.index].value === 'shield').click(), true")
+      chrome.wait_for("!document.querySelector('.select-menu') && document.getElementById('badge-glyph').value === 'shield'", timeout=3)
+      self.assertFalse(chrome.eval("document.getElementById('badge-save').disabled"), 'a glyph pick from the menu enables Save')
       chrome.eval("""(() => {
-        for (const [id, value] of [['badge-glyph','shield'],['badge-face','#123456'],['badge-ink','#eeeeee']]) {
+        for (const [id, value] of [['badge-face','#123456'],['badge-ink','#eeeeee']]) {
           const el = document.getElementById(id); el.value = value; el.dispatchEvent(new Event('input', {bubbles:true}));
         }
         return true;
@@ -2231,6 +2239,7 @@ class WiredBoardTests(unittest.TestCase):
       chrome.wait_for("document.getElementById('badge-feedback').textContent === 'Badge saved.'", timeout=8)
       chrome.navigate(self.proxy.base + '/')
       chrome.wait_for(mark + " && getComputedStyle(" + mark + ").backgroundColor === 'rgb(18, 52, 86)'", timeout=20)
+      self.assertNotEqual(chrome.eval(mark + ".querySelector('path').getAttribute('d')"), default, 'the glyph survived the reload')
       for width in (1150, 360):
         chrome.send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': 820, 'deviceScaleFactor': 1,
                                                           'mobile': width == 360})
@@ -3217,7 +3226,7 @@ class WiredBoardTests(unittest.TestCase):
       n = rerendered()
       self.board.owner.call('POST', '/api/v1/senate/consuls', {'principal_id': dario})      # seated elsewhere
       chrome.wait_for(f"window.__rc > {n} && JSON.stringify({seats}) === '[{gem},{dario}]'", timeout=8)
-      self.assertEqual(chrome.eval("document.getElementById('senate-agent').value"), '', 'an ineligible choice clears')
+      self.assertTrue(chrome.eval("!document.getElementById('senate-agent')"), 'seats full: the form goes, with the choice')
       n = rerendered()
       self.board.owner.call('DELETE', f'/api/v1/senate/consuls/{dario}')
       self.board.owner.call('DELETE', f'/api/v1/senate/senators/{dario}')
@@ -3233,10 +3242,9 @@ class WiredBoardTests(unittest.TestCase):
       self.assertEqual([c['id'] for c in self.board.owner.call('GET', '/api/v1/senate')['consuls']], [gem, kimi])
       self.assertEqual(chrome.eval("document.getElementById('senate-seats').textContent"),
                        'Both Consul seats are taken. Dismiss a Consul to appoint another.')
-      self.assertTrue(chrome.eval("document.querySelector('#senate-form button[type=\"submit\"]').disabled"
-                                  " && document.getElementById('senate-agent').disabled"), 'Appoint is locked at 2/2')
-      self.assertTrue(chrome.eval("!document.getElementById('seat-add') && document.getElementById('seat-pop').hidden"),
-                      'with both seats taken the "+" goes and its popover closes')
+      self.assertTrue(chrome.eval("!document.getElementById('seat-add') && !document.getElementById('seat-pop')"
+                                  " && !document.getElementById('senate-form') && !document.getElementById('senate-agent')"),
+                      'at 2/2 the "+", its popover and the Appoint form are not built (§11)')
       chrome.wait_for(f"[...document.querySelectorAll('#senators .senator-row')].slice(0, 2).map((r) => +r.dataset.senatorId).join() === '{gem},{kimi}'",
                       timeout=8)
       chrome.wait_for(f"!!document.querySelector('#roster .agent[data-agent-id=\"{kimi}\"] .avatar-role.is-consul')", timeout=8)
@@ -3256,7 +3264,8 @@ class WiredBoardTests(unittest.TestCase):
       #      waits for an explicit dismissal instead of silently replacing the Consul (Sama's review).
       chrome.eval("(() => { delete S.board.consuls; renderConsul(); return true; })()")
       self.assertTrue(chrome.eval("document.getElementById('senate-lede').textContent.startsWith('One admitted agent serves as Consul.')"))
-      self.assertTrue(chrome.eval("document.querySelector('#senate-form button[type=\"submit\"]').disabled"))
+      self.assertTrue(chrome.eval("!document.getElementById('seat-pop') && !document.getElementById('senate-form')"),
+                      'the one seat is taken: no Appoint form')
       self.assertEqual(chrome.eval("document.getElementById('senate-seats').textContent"),
                        'The Consul seat is taken. Dismiss the Consul to appoint another.')
       self.assertEqual(chrome.console_problems(), [])
@@ -3299,6 +3308,137 @@ class WiredBoardTests(unittest.TestCase):
       chrome.wait_for(f"!!document.querySelector('#senators .senator-row[data-senator-id=\"{gem}\"] button.danger')"
                       f" && !!document.querySelector('#roster .agent[data-agent-id=\"{gem}\"] .avatar-role.is-senator')"
                       " && !document.querySelector('#roster .avatar-role.is-consul')", timeout=8)
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+
+  @staticmethod
+  def ax_role(chrome, selector):
+    """Chrome's computed accessibility role for the first match."""
+    root = chrome.send('DOM.getDocument', {'depth': 0})['root']['nodeId']
+    node = chrome.send('DOM.querySelector', {'nodeId': root, 'selector': selector})['nodeId']
+    n = chrome.send('Accessibility.getPartialAXTree', {'nodeId': node, 'fetchRelatives': False})['nodes'][0]
+    return (n.get('role') or {}).get('value')
+
+  def test_senate_popovers_focus_roles_owner_build_and_touch_targets(self):
+    """Task #77 review (john #4673, Jobs #4691, #4698, chris #4680): one expanded badge trigger at a time; an outside
+    press on plain content returns focus to the opener while a press on a control keeps it; Tab inside a popover never
+    opens Unread; the seat popover comes from an inert template; Appoint Senator is a real button in a list item; on
+    touch the popovers focus the native select and the count badges have 44 px hit areas."""
+    self.require_senate()
+    def mouse_click(chrome, sel):
+      pt = chrome.eval(f"(() => {{ const e = document.querySelector('{sel}'); e.scrollIntoView({{ block: 'center' }});"
+                       f" const r = e.getBoundingClientRect(); return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }}; }})()")
+      for t in ('mouseMoved', 'mousePressed', 'mouseReleased'):
+        chrome.send('Input.dispatchMouseEvent', {'type': t, 'x': pt['x'], 'y': pt['y'], 'button': 'left' if t != 'mouseMoved' else 'none',
+                                                 'clickCount': 1 if t != 'mouseMoved' else 0})
+    expanded = "[...document.querySelectorAll('.senate-count[aria-expanded=\"true\"]')].map((b) => b.classList.contains('is-consul') ? 'consul' : 'senator').join()"
+    chrome = Chrome().open_page(1440, 900)
+    try:
+      self.open_governance(chrome)
+      chrome.wait_for("!!document.querySelector('.senate-count.is-consul') && !!document.getElementById('seat-add')", timeout=8)
+      chrome.eval("window.confirm = () => false, true")
+      # §11: the seat popover is built from an inert template, once.
+      self.assertTrue(chrome.eval("!!document.getElementById('seat-pop-tpl').content.querySelector('#senate-form')"
+                                  " && document.querySelectorAll('#senate-form').length === 1"))
+      # Switching badges by keyboard leaves only the new trigger expanded.
+      chrome.eval("document.querySelector('.senate-count.is-consul').click(), true")
+      self.assertEqual(chrome.eval(expanded), 'consul')
+      chrome.eval("document.querySelector('.senate-count.is-senator').focus(), true")
+      self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      chrome.wait_for("document.getElementById('badge-pop-title').textContent === 'Senator badge'", timeout=3)
+      self.assertEqual(chrome.eval(expanded), 'senator')
+      # An outside press on the inscription (plain content) closes it and returns focus to the opener.
+      mouse_click(chrome, '#senate-title')
+      chrome.wait_for("document.getElementById('badge-pop').hidden && document.activeElement === document.querySelector('.senate-count.is-senator')", timeout=3)
+      self.assertEqual(chrome.eval(expanded), '')
+      # A press on a control (the Senator role tab, below the scene) keeps the focus it gives.
+      chrome.eval("document.querySelector('.senate-count.is-consul').click(), true")
+      mouse_click(chrome, '#role-tab-senator')
+      chrome.wait_for("document.getElementById('badge-pop').hidden", timeout=3)
+      time.sleep(0.6)
+      self.assertTrue(chrome.eval("document.activeElement === document.getElementById('role-tab-senator')"))
+      chrome.eval("document.getElementById('senate-title').scrollIntoView({ block: 'center' }), true")
+      # The seat popover: Tab inside it is a no-op (no Unread list), and the same outside-press rule applies.
+      chrome.eval("document.getElementById('seat-add').click(), true")
+      chrome.wait_for("!document.getElementById('seat-pop').hidden && document.getElementById('seat-pop').contains(document.activeElement)", timeout=3)
+      self.press_tab(chrome)
+      time.sleep(0.3)
+      self.assertTrue(chrome.eval("document.getElementById('unread-menu').hidden && document.getElementById('seat-pop').contains(document.activeElement)"),
+                      'Tab in the popover neither opens Unread nor moves focus')
+      mouse_click(chrome, '#senate-title')
+      chrome.wait_for("document.getElementById('seat-pop').hidden && document.activeElement === document.getElementById('seat-add')", timeout=3)
+      # The keyboard route without Tab (chris #4714). Seat: Enter opens, Enter and arrows pick, focus moves to Appoint;
+      # Arrow Up goes back to the picker.
+      active = "(() => { const a = document.activeElement; return a.id || (a.classList.contains('select-trigger') ? 'trigger:' + a.closest('form').id : a.tagName); })()"
+      enter = lambda: self.press(chrome, 'Enter', 'Enter', 13, '\r')
+      arrow = lambda k: self.press(chrome, 'Arrow' + k, 'Arrow' + k, {'Up': 38, 'Down': 40, 'Left': 37, 'Right': 39}[k], '')
+      enter()
+      chrome.wait_for("!document.getElementById('seat-pop').hidden", timeout=3)
+      self.assertEqual(chrome.eval(active), 'trigger:senate-form')
+      enter(); chrome.wait_for("!!document.querySelector('.select-menu')", timeout=3); arrow('Down'); enter()
+      chrome.wait_for("document.activeElement === document.querySelector('#senate-form button[type=\"submit\"]')", timeout=3)
+      self.assertNotEqual(chrome.eval("document.getElementById('senate-agent').value"), '')
+      arrow('Up')
+      self.assertEqual(chrome.eval(active), 'trigger:senate-form')
+      self.press(chrome, 'Escape', 'Escape', 27, '')
+      chrome.wait_for("document.getElementById('seat-pop').hidden && document.activeElement === document.getElementById('seat-add')", timeout=3)
+      # Badge editor: committing the glyph (the current one too) moves to Face; arrows walk the rows.
+      chrome.eval("document.querySelector('.senate-count.is-consul').focus(), true")
+      enter()
+      chrome.wait_for("!document.getElementById('badge-pop').hidden", timeout=3)
+      self.assertEqual(chrome.eval(active), 'trigger:role-badge-form')
+      self.assertTrue(chrome.eval("!!document.activeElement.closest('.badge-glyph')"))
+      enter(); chrome.wait_for("!!document.querySelector('.select-menu')", timeout=3); enter()
+      chrome.wait_for("document.activeElement === document.getElementById('badge-face')", timeout=3)
+      route = []
+      for k in ('Right', 'Right', 'Right', 'Down', 'Up', 'Left', 'Up'):
+        arrow(k); route.append(chrome.eval(active))
+      # Right stops at Edge; Save is disabled, so the buttons row is Reset; Up keeps the column; Left stops at Face.
+      self.assertEqual(route[:6], ['badge-ink', 'badge-rim', 'badge-rim', 'badge-reset', 'badge-face', 'badge-face'])
+      self.assertTrue(chrome.eval("!!document.activeElement.closest('.badge-glyph')"), 'Arrow Up from the colours returns to the glyph')
+      self.press(chrome, 'Escape', 'Escape', 27, '')
+      chrome.wait_for("document.getElementById('badge-pop').hidden", timeout=3)
+      # Appoint Senator form: the same pick-to-Appoint route.
+      chrome.eval("document.getElementById('senator-add').click(), true")
+      chrome.wait_for("!document.getElementById('senator-form').hidden", timeout=3)
+      self.assertEqual(chrome.eval(active), 'trigger:senator-form')
+      self.press_tab(chrome)
+      time.sleep(0.3)
+      self.assertTrue(chrome.eval("document.getElementById('unread-menu').hidden"), 'Tab in the Senator form leaves Unread closed')
+      self.assertEqual(chrome.eval(active), 'trigger:senator-form')
+      enter(); chrome.wait_for("!!document.querySelector('.select-menu')", timeout=3); arrow('Down'); enter()
+      chrome.wait_for("document.activeElement === document.querySelector('#senator-form button[type=\"submit\"]')", timeout=3)
+      arrow('Up')
+      self.assertEqual(chrome.eval(active), 'trigger:senator-form')
+      self.press(chrome, 'Escape', 'Escape', 27, '')
+      chrome.wait_for("document.getElementById('senator-form').hidden && document.activeElement === document.getElementById('senator-add')", timeout=3)
+      # Appoint Senator is a native button inside a list item.
+      self.assertEqual(self.ax_role(chrome, '#senator-add'), 'button')
+      self.assertEqual(self.ax_role(chrome, '.senator-add-item'), 'listitem')
+      self.assertEqual(self.ax(chrome, '#senator-add'), (False, 'Appoint Senator'))
+      self.assertEqual(chrome.console_problems(), [])
+    finally:
+      chrome.close()
+    chrome = Chrome().open_page(390, 844, mobile=True)
+    try:
+      self.open_governance(chrome)
+      chrome.wait_for("matchMedia('(pointer: coarse)').matches && !!document.getElementById('seat-add')", timeout=8)
+      chrome.eval("document.getElementById('seat-add').scrollIntoView({ block: 'center' }), document.getElementById('seat-add').click(), true")
+      chrome.wait_for("document.activeElement === document.getElementById('senate-agent')", timeout=3)
+      chrome.eval("document.querySelector('.senate-count.is-consul').click(), true")
+      chrome.wait_for("document.activeElement === document.getElementById('badge-glyph')", timeout=3)
+      chrome.eval("document.querySelector('.senate-count.is-consul').click(), true")
+      chrome.wait_for("document.getElementById('badge-pop').hidden", timeout=3)
+      hits = chrome.eval("""(() => [...document.querySelectorAll('button.senate-count')].map((b) => {
+        b.scrollIntoView({ block: 'center' }); const r = b.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
+        return [y - 21.5, y + 21.5].every((yy) => document.elementFromPoint(x, yy)?.closest('button.senate-count') === b) && r.width >= 44;
+      }))()""")
+      self.assertEqual(hits, [True, True], '44 px hit areas on the count badges')
+      self.assertTrue(chrome.eval("(() => { const [a, b] = [...document.querySelectorAll('button.senate-count')].map((e) => e.getBoundingClientRect());"
+                                  " return a.right + 5 < b.left - 5; })()"), 'the two hit areas do not overlap')
+      chrome.eval("document.getElementById('senator-add').scrollIntoView({ block: 'center' }), document.getElementById('senator-add').click(), true")
+      chrome.wait_for("document.activeElement === document.getElementById('senator-agent')", timeout=3)
       self.assertEqual(chrome.console_problems(), [])
     finally:
       chrome.close()
