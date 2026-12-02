@@ -50,6 +50,8 @@ connectors/legatus/
 
 ## 4. Host config (`~/.config/lyra-legatus/host.json`, mode 0600)
 
+The path can be overridden with `LYRA_LEGATUS_CONFIG`.
+
 ```json
 {
   "server": "https://lyra.example",
@@ -127,7 +129,7 @@ connectors/legatus/
   - config validation, including the workspace escape and the 0600 check.
 - **Fake agent (`fake_acp_agent.py`):** a scripted stdio ACP agent driven by a JSON script. It covers chunks, a `read` tool call, an `edit` tool call that asks permission, `usage_update`, `set_model`, a slow turn that honours `session/cancel`, and a crash.
 - **Integration:** a loopback `lyra-server` with a seeded owner and an invite, as in the connector's tests, plus `legatus run --once`. Owner message, then claim, prompt, progress PUTs, reply, ack. Then interrupt mid-turn, a model switch between turns, and an agent crash with restart.
-- **No real profiles in tests:** tests run with temporary `LYRA_LEGATUS_STATE_DIR` and config paths, and the fake agent ignores `--gemini-dir`. No test reads a real `agy` profile or the host config.
+- **No real profiles in tests (claude #4264, #4277):** every test sets `LYRA_LEGATUS_STATE_DIR`, `LYRA_LEGATUS_CONFIG` and a temporary `HOME`, and the fake agent ignores `--gemini-dir`. No test can read a developer's real `host.json` or `agy` profile.
 - **Acceptance:** both existing suites stay green, CI needs no `agy` or accounts, and no uploaded payload contains fake raw tool output (asserted in the tests).
 
 ## 10. Live trial (milestone M4)
