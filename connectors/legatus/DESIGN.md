@@ -106,6 +106,7 @@ The path can be overridden with `LYRA_LEGATUS_CONFIG`.
 ## 7. Session loop (`session.py`)
 
 - **One loop per session:** claim (lease) → ack `handed` → prompt → progress while running → reply → ack `acked`. It is crash-safe through the connector's ledger semantics, so the same message id is never prompted twice on its own.
+- Each ACP prompt starts with the authenticated Lyra sender, conversation, optional reply reference and guest restrictions, followed by a delimiter and the original message body. The first prompt in a new ACP session also introduces the signed-in principal and the platform's authority and privacy rules. A successfully loaded session retains its introduction.
 - **Model catalog:** sent at start from the ACP models, as `[{id, label}]`. A model-config request is applied with `set_model` between turns, never mid-turn, and acked with the existing statuses, reusing `lyralib/model_adapter.py`'s ack flow.
 - **Status file:** `status.json` per session holds phase, current message id, model, last error and stop reason. `legatus status` reads it.
 

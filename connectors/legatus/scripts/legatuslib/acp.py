@@ -18,8 +18,9 @@ class AcpSession:
   CANCEL_GRACE = 10
   TERMINATE_GRACE = 5
 
-  def __init__(self, workspace, on_event, policy='read_only', control_timeout=30):
+  def __init__(self, workspace, on_event, policy='read_only', control_timeout=30, prepare_prompt=None):
     self.workspace = Path(workspace).resolve()
+    self.prepare_prompt = prepare_prompt
     self.on_event = on_event
     if policy not in ('read_only', 'deny_all', 'allow_all'):
       raise ValueError('unknown permission policy')
@@ -70,7 +71,8 @@ class AcpSession:
       self.capabilities = init.get('agentCapabilities') or {}
       self.auth_methods = init.get('authMethods') or []
       params = {'cwd': str(self.workspace), 'mcpServers': []}
-      if resume_id is not None and self.capabilities.get('loadSession') is True:
+      resumed = resume_id is not None and self.capabilities.get('loadSession') is True
+      if resumed:
         info = await self._control('session/load', dict(params, sessionId=resume_id))
         self.session_id = resume_id
       else:
@@ -80,6 +82,7 @@ class AcpSession:
         raise TransportError('protocol_error')
       self.models = info.get('models') or {}
       self.modes = info.get('modes') or {}
+      self.on_event({'kind': 'session.opened', 'resumed': resumed})
       return self.session_id
     except BaseException:
       await self._disconnect()
@@ -172,6 +175,8 @@ class AcpSession:
         return self._stopped()
       self._active = True
       self.last_update = time.monotonic()
+      if self.prepare_prompt is not None:
+        text = self.prepare_prompt(text)
       result = await self.connection.request('session/prompt', {
         'sessionId': self.session_id, 'prompt': [{'type': 'text', 'text': text}]}, timeout=None)
       reason = result.get('stopReason') if isinstance(result, dict) else None
