@@ -291,7 +291,8 @@ William's sky needs colours the board doesn't have, so the scene gets its own sm
 - **CSP:**
   - the roof, stars and clouds are DOM-built SVGs with CSS-class colours (no `fill` or `stop-color` literals); the sky's gradient is a CSS background; the columns, beam, steps and plaza are plain elements styled from `app.css`;
   - round 4 adds two same-document fragment references, `filter="url(#senate-cloud-f)"` and `fill: url(#senate-tym-g)`. They point into the page's own DOM and fetch nothing, so `img-src` and `connect-src` don't apply. The cloud mask is a CSS gradient, not an image;
-  - the ids are unique on the page; the board builds the scene once per page load;
+  - the scene's SVGs are built **once** per page load and reused on every re-render (board refreshes rebuild only the seats and counts), so `senate-cloud-f` and `senate-tym-g` exist exactly once. A second copy would make `url(#…)` resolve to the first, possibly detached, element (claude #4171);
+  - the fragment references rely on the page having no `<base>` element. `index.html` has none today; adding one would break them in Firefox and Safari, so any future `<base>` needs these references made absolute first (claude #4171);
   - the star field uses a fixed-seed generator, so the SVG is the same on every load and there's nothing random to test around;
   - the popover is placed with CSSOM (`el.style.left`), never a `style` attribute string;
   - `#senate-title` stays a real HTML h2, overlaid on the roof box beside the SVG, never inside it; the SVG is `aria-hidden="true"` (claude #4079);
