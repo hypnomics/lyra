@@ -200,6 +200,8 @@ Status: **round 2**, redesigned on William's feedback #4035. Design only, no imp
 - **CSP:**
   - the roof is one DOM-built SVG with CSS-class colours; the columns, beam and steps are plain elements styled from `app.css`;
   - the popover is placed with CSSOM (`el.style.left`), never a `style` attribute string;
+  - `#senate-title` stays a real HTML h2, overlaid on the roof box beside the SVG, never inside it; the SVG is `aria-hidden="true"` (claude #4079);
+  - while the seat popover is closed it carries `hidden`, so `#senate-form` is out of the tab order; Esc closes it and focus returns to `#seat-add` (claude #4079);
   - no `<style>` (blocked by `style-src-elem`), no `data:` or `url()` images (blocked by `img-src 'self'`), no `innerHTML` or `DOMParser`, and no `style="…"` strings;
   - text is set with `textContent`, and no new font or file is needed.
 - **No new endpoints for the layout.** Filtering and sorting run on the client over the existing payloads:
@@ -216,7 +218,7 @@ Status: **round 2**, redesigned on William's feedback #4035. Design only, no imp
 
 - **Consul seats:** they keep rendering inside `#senate-status`, which keeps its `has-consul` class. Each seat stays `.consul-seat[data-consul-id]` with its `.consul-dismiss` button.
 - **Seat count and lede:** `#senate-seats` and `#senate-lede` keep their ids and exact copy; they're only visually hidden (`.sr-only`), so `test_server.py` and the E2E text assertions pass unchanged.
-- **Appoint Consul:** `#senate-form`, `#senate-agent` and the submit button keep their ids inside the popover. Tests that used them open `#seat-add` first.
+- **Appoint Consul:** `#senate-form`, `#senate-agent` and the submit button keep their ids inside the popover. Tests that used them open `#seat-add` first; a closed popover is `hidden`, so its controls aren't focusable.
 - **Senators:** tiles stay `#senators .senator-row[data-senator-id]`, with `.pill.senator` on Senators and `button.danger` for Remove. `#senator-form` keeps its ids.
 - **Consul invites:** `#senate-invites` is removed. Tests that read it move to the merged Open invites table and its closed disclosure in the same pull request.
 - **Navigation:** the Task #31 navigation keeps reading the sections' h2s, including `#senate-title` inside the roof.
