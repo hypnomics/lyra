@@ -204,8 +204,21 @@ class FilterTests(IsolatedHome, unittest.TestCase):
       chunk('previous-turn ')
       summary.consume(terminal)
       self.assertIsNone(summary.progress())
+      if terminal['kind'] != 'turn.started':
+        chunk('late event from closed turn ')
+        self.assertIsNone(summary.progress())
+        summary.consume({'kind': 'turn.started'})
       chunk('fresh ')
       self.assertEqual(summary.progress()['summary'], 'fresh')
+
+  def test_stream_keeps_complete_sentences_and_releases_last_token_on_final(self):
+    clock = [0]
+    s = Summary(clock=lambda: clock[0], workspace=self.workspace)
+    s.consume({'kind': 'message.delta', 'text': '已完成初步核查。正在处'})
+    self.assertEqual(s.progress()['summary'], '已完成初步核查。')
+    s.consume({'kind': 'message.final', 'text': '已完成初步核查。正在处理'})
+    clock[0] = 3
+    self.assertEqual(s.progress()['summary'], '已完成初步核查。正在处理')
 
   def test_bounded_live_view_retains_plan_recent_tools_and_visible_text(self):
     clock = [0]

@@ -80,7 +80,10 @@ class OutboundText:
     if partial:
       # The last token can be half a path or account name. Wait for its delimiter before publishing it.
       # Also hold prefixes of multiword identities when a chunk ends at an internal space.
-      text = re.sub(r'\S+$', '', text)
+      end = len(text)
+      while end and not text[end - 1].isspace() and text[end - 1] not in '。！？；，':
+        end -= 1
+      text = text[:end]
       folded = text.casefold()
       for name in self._names:
         for space in re.finditer(r'\s+', name):
@@ -191,7 +194,7 @@ class Summary:
     self.plan = []
     self.chunks = []
     self.reply = self._last = self._sent = None
-    self._dirty = False
+    self._dirty = self._closed = False
 
   def _tool(self, ident, status, label):
     if not isinstance(ident, str) or not ident:
@@ -206,6 +209,8 @@ class Summary:
     kind = event['kind']
     if kind == 'turn.started':
       self._reset()
+    elif self._closed:
+      return
     elif kind == 'plan':
       states = {'pending': 'pending', 'in_progress': 'active', 'completed': 'done'}
       self.plan = []
@@ -233,21 +238,28 @@ class Summary:
       tool = event.get('tool')
       name = tool if isinstance(tool, str) and tool in TOOL_KINDS else 'other'
       policy = event['policy']
-      _, label = self.tools.get(event['id'], (None, name))
-      self._tool(event['id'], 'denied', label + ' (denied by ' + policy + ')')
+      state, label = self.tools.get(event['id'], (None, name))
+      if state != 'denied':
+        self._tool(event['id'], 'denied', label + ' (denied by ' + policy + ')')
     elif kind == 'tool.finished' and event['id'] in self.tools:
       state, label = self.tools[event['id']]
       if state != 'denied':
         self._tool(event['id'], 'done' if event['ok'] else 'failed', label)
     elif kind == 'message.final':
       self.reply = self.text.clean(event['text'])
+      self.chunks.clear()
+      self._dirty = True
     elif kind == 'error':
       self._reset()
+      self._closed = True
       self.reply = 'The agent could not complete this turn.'
     elif kind == 'turn.finished' and event['stop_reason'] in ('refusal', 'cancelled'):
       self._reset()
+      self._closed = True
       self.reply = ('Stopped on request.' if event['stop_reason'] == 'cancelled'
                     else 'The agent declined this request.')
+    elif kind == 'turn.finished':
+      self._closed = True
 
   def progress(self):
     now = self.clock()
@@ -255,7 +267,8 @@ class Summary:
       return None
     self._dirty = False
     # Filter across ACP chunk boundaries before clipping. A cropped path can look relative.
-    snippet = _bounded(self.text.clean(''.join(self.chunks), partial=True).strip(), 300, tail=True)
+    visible = self.reply if self.reply is not None else self.text.clean(''.join(self.chunks), partial=True)
+    snippet = _bounded(visible.strip(), 300, tail=True)
     payload = {'phase': 'working', 'bullets': list(self.plan)}
     tail = ''
     if snippet:
