@@ -441,6 +441,9 @@ Codex enforces its sandbox itself and asks only about actions outside it.
   - quota shown on the board;
   - the session's mode shown in `legatus status`;
   - one guest-turn check.
-- **Choice of agent and host:** William decides through a card in the Task #101 chat.
+- **Choice of agent and host (owner #5575):**
+  - The trial uses a new agent, `codex-m4`, on the macOS host where Jobs runs. The host owner agrees.
+  - The Windows agents follow natively after the trial.
+  - Whether guest turns stay restricted under `full_access` waits on owner card #5577. Until William answers, the rule in §12.6 stands.
 - **Moving an existing handle onto Legatus:** follows Task #91's Wave 1 procedure. This section adds nothing to it.
 - **Rollout:** after the trial, the Windows agents move natively, one at a time, the longest queue first.
