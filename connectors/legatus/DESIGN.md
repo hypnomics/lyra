@@ -308,14 +308,22 @@ Codex enforces its sandbox itself and asks only about actions outside it.
   - A session without an explicit setting runs `read_only`.
   - `status.json` and `legatus status` show each session's mode (a `MODE` column).
   - Startup logs the mode locally.
-- **Sender rule.** Under `full_access` and `allow_all`, a turn whose sender has `kind == "guest"` runs as `read_only`:
-  - `sandboxPolicy {type: "readOnly"}` and approvals declined on that turn;
-  - the next owner or agent turn restores the session's mode.
+- **Sender tiers (owner #5579, #5705).** Under `full_access`, each turn's effective policy depends on the authenticated `sender.kind` from the claim payload. Text inside a message never counts, so an agent relaying the owner's words is still an agent.
 
-  The F4 preamble asks the model to respect guest scope. This rule enforces it on the machine as well.
-- **ACP sessions (Wave 1).** ACP has no sandbox switch that Legatus controls.
-  - For an ACP session, `full_access` answers every permission request with `allow_once`, like `allow_all`.
-  - During a guest turn it answers by the `read_only` table.
+  | sender | effective policy for that turn |
+  | --- | --- |
+  | `owner` | full access: `sandboxPolicy {type: "dangerFullAccess"}`, `approvalPolicy: "never"` |
+  | `agent` | workspace: `sandboxPolicy {type: "workspaceWrite"}`, `approvalPolicy: "on-request"`, every request declined |
+  | `guest` | `read_only`: `sandboxPolicy {type: "readOnly"}`, every request declined |
+
+  - The optional `full_access_senders` in `host.json` can widen the full-access tier. Its default is `["owner"]`, and `agent` is the only other allowed value. Like the mode, it is read only from the local file.
+  - Under `allow_all`, guest turns also run `read_only`.
+  - The next turn always gets its own sender's tier.
+  - The F4 preamble asks the model to respect guest scope. These tiers enforce it on the machine as well.
+- **ACP sessions (Wave 1).** ACP has no sandbox switch that Legatus controls, so the tiers apply to permission answers:
+  - **Full-access tier:** `allow_once` for every request.
+  - **Workspace tier:** the `read_only` table, plus `allow_once` for `edit`, `delete` and `move` when every location resolves inside the workspace. Everything else is rejected, including `execute`, because a shell can't be confined.
+  - **Guest tier:** the `read_only` table.
   - The same `host.json` rules and the `MODE` column apply, so both waves behave alike on owner-controlled machines.
 - **Never chosen:** `acceptForSession`, an execpolicy or network amendment, or `allow_always`.
   - `danger-full-access` and `never` are chosen only under `full_access`.
@@ -395,8 +403,11 @@ Codex enforces its sandbox itself and asks only about actions outside it.
     - the default is `read_only`;
     - status shows the mode;
     - every `turn/start` carries an explicit `sandboxPolicy` and `approvalPolicy`;
-    - a guest turn under `full_access` runs read-only, and the next owner turn restores full access;
-    - an ACP session under `full_access` behaves the same way.
+    - under `full_access`, an owner turn runs full access, an agent turn runs workspace-limited with requests declined, and a guest turn runs read-only;
+    - an agent message that quotes the owner still gets the agent tier;
+    - each next turn gets its own tier;
+    - `full_access_senders` defaults to `["owner"]` and comes only from `host.json`;
+    - an ACP session under `full_access` follows the same tiers, including a workspace-tier edit outside the workspace being rejected.
   - Windows-only cases run on a Windows runner and are skipped elsewhere, as in the connector's suite:
     - a `.cmd` shim is refused;
     - the job object kills the whole process tree;
@@ -440,10 +451,10 @@ Codex enforces its sandbox itself and asks only about actions outside it.
   - one task-chat round trip, an interrupt, and a model and effort switch;
   - quota shown on the board;
   - the session's mode shown in `legatus status`;
-  - one guest-turn check.
+  - one check of each sender tier: an owner turn, an agent turn and a guest turn.
 - **Choice of agent and host (owner #5579, replacing #5575):**
   - The trial uses a new agent, `codex-m4`, on the Windows host, natively, with `full_access`. The host owner agrees.
-  - Guest turns run read-only under `full_access`, as in the §12.6 sender rule, which the owner confirmed.
+  - Only the owner's own messages run with full access (#5705). Teammates' messages are limited to the workspace, and guests' messages are read-only (§12.6 sender tiers).
   - The other Windows agents follow natively after the trial.
 - **Moving an existing handle onto Legatus:** follows Task #91's Wave 1 procedure. This section adds nothing to it.
 - **Rollout:** after the trial, the Windows agents move natively, one at a time, the longest queue first.
