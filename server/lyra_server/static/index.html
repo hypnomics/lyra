@@ -235,6 +235,8 @@
             <!-- app.js buildSenateScene() builds the scene here, once, and moves #senate-status into its porch. -->
             <div id="senate-status" class="senate-hall" tabindex="-1"></div>
             <p id="senate-error" class="error" role="alert"></p>
+            <!-- Owner-only (§11): app.js builds the seat popover from this inert template while a seat is free. -->
+            <template id="seat-pop-tpl">
             <div id="seat-pop" class="senate-pop seat-pop" role="dialog" aria-labelledby="seat-pop-title" hidden>
               <h3 id="seat-pop-title" class="senate-pop-title">Appoint a Consul</h3>
               <form id="senate-form" class="seat-form">
@@ -242,6 +244,7 @@
                 <button type="submit" class="primary">Appoint Consul</button>
               </form>
             </div>
+            </template>
             <div id="badge-pop" class="senate-pop badge-pop" role="dialog" aria-labelledby="badge-pop-title" hidden>
               <h3 id="badge-pop-title" class="senate-pop-title">Consul badge</h3>
               <form id="role-badge-form">

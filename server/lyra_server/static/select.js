@@ -193,9 +193,12 @@
     if (!enabled(c.sel.options[index])) return;
     const changed = c.sel.selectedIndex !== index;
     close(true);
-    if (!changed) return;
-    c.sel.selectedIndex = index;
-    c.sel.dispatchEvent(new Event('change', { bubbles: true }));
+    if (changed) {
+      c.sel.selectedIndex = index;
+      c.sel.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    // Every commit, the current value too, so a form can move on from its picker without Tab (Task #77 §4a, §5).
+    c.sel.dispatchEvent(new CustomEvent('lyra-select-commit', { bubbles: true }));
   }
   function open(c) {
     if (coarse.matches || c.sel.matches(':disabled')) return;
