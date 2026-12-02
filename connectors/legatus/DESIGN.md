@@ -103,6 +103,7 @@ The path can be overridden with `LYRA_LEGATUS_CONFIG`.
   - text longer than 80 characters is cut with an ellipsis.
 - **Never uploaded:** tool output content, terminal output or file contents.
 - **Targets are sensitive (claude #4264):** never send an absolute path, a user name or a host name. When a target can't be made workspace-relative, send only the tool kind.
+- **Identities inside names (Freud #4572):** if any path component *contains* the local user name, the host name or its short form (case-insensitive, for identity strings of 3 or more characters), drop the target and send only the tool kind.
 
 ## 7. Session loop (`session.py`)
 
@@ -151,6 +152,6 @@ On the host William picks, with its owner's opt-in: `agy` installed and signed i
   - Non-path targets (shell commands, search queries, URLs) are never echoed. The bullet carries only the tool kind.
 - **Turn state:**
   - `agent_message_chunk` text accumulates per turn into `message.final` on `end_turn`. The buffer resets on `cancelled` and on `agent_exited`, so partial text never leaks into the next turn.
-  - On interrupt, `session/cancel` gets a 10 s grace period. After that the child is terminated (SIGTERM, then SIGKILL after 5 s) and restarted with backoff.
+  - On interrupt, one 10 s deadline runs from the `interrupt` call. It covers both writing `session/cancel` and the end of the turn (Freud #4572). When it runs out, the child is terminated even if the write is still pending (SIGTERM, then SIGKILL after 5 s) and restarted with backoff.
   - A cancelled turn posts a short "Stopped on request." reply and acks the delivery, so it isn't redelivered.
 - **Modes:** `host.json`, the credential files and the control socket must satisfy `stat.S_IMODE(st.st_mode) & 0o077 == 0`. Startup refuses otherwise and names the file.
