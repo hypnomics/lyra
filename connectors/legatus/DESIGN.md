@@ -100,6 +100,7 @@ connectors/legatus/
   - anything outside the workspace becomes `<outside workspace>`;
   - text longer than 80 characters is cut with an ellipsis.
 - **Never uploaded:** tool output content, terminal output or file contents.
+- **Targets are sensitive (claude #4264):** never send an absolute path, a user name or a host name. When a target can't be made workspace-relative, send only the tool kind.
 
 ## 7. Session loop (`session.py`)
 
@@ -126,6 +127,7 @@ connectors/legatus/
   - config validation, including the workspace escape and the 0600 check.
 - **Fake agent (`fake_acp_agent.py`):** a scripted stdio ACP agent driven by a JSON script. It covers chunks, a `read` tool call, an `edit` tool call that asks permission, `usage_update`, `set_model`, a slow turn that honours `session/cancel`, and a crash.
 - **Integration:** a loopback `lyra-server` with a seeded owner and an invite, as in the connector's tests, plus `legatus run --once`. Owner message, then claim, prompt, progress PUTs, reply, ack. Then interrupt mid-turn, a model switch between turns, and an agent crash with restart.
+- **No real profiles in tests:** tests run with temporary `LYRA_LEGATUS_STATE_DIR` and config paths, and the fake agent ignores `--gemini-dir`. No test reads a real `agy` profile or the host config.
 - **Acceptance:** both existing suites stay green, CI needs no `agy` or accounts, and no uploaded payload contains fake raw tool output (asserted in the tests).
 
 ## 10. Live trial (milestone M4)
