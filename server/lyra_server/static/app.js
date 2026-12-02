@@ -7518,6 +7518,9 @@ function placePop() {
 }
 
 function openPop(kind, anchor) {
+  // A press on another opener (the other badge, the "+") closes this popover on pointerdown and reopens one on click:
+  // the outside press's pending refocus is retired, or it would pull focus back to the old opener (jobs #4758).
+  cancelOutsideRefocus();
   if (POP.open && (POP.open !== kind)) closePop(false);
   // Switching badges keeps the popover open: only the new trigger is expanded (john #4673, §4a).
   if (POP.anchor && POP.anchor !== anchor) POP.anchor.setAttribute('aria-expanded', 'false');
@@ -7575,7 +7578,7 @@ document.addEventListener('pointerdown', (ev) => {
   const hadFocus = pop.contains(document.activeElement) || document.activeElement === anchor;
   closePop(false);
   if (hadFocus && anchor) {
-    refocusAfterOutsideClick(anchor, ev.pointerId, (ae) => pop.contains(ae) || (ae.tabIndex < 0 && !ae.matches(POP_CONTROL)));
+    refocusAfterOutsideClick(anchor, ev.pointerId, (ae) => (pop.hidden && pop.contains(ae)) || (ae.tabIndex < 0 && !ae.matches(POP_CONTROL)));
   }
 });
 function bindPopKeys(el, kind) {
