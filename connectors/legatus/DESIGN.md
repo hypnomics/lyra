@@ -135,3 +135,22 @@ The path can be overridden with `LYRA_LEGATUS_CONFIG`.
 ## 10. Live trial (milestone M4)
 
 On the host William picks, with its owner's opt-in: `agy` installed and signed in, `legatus join` with an owner invite, then one task-chat round trip, an interrupt and a model switch, observed on the board.
+
+## 11. Edge cases pinned before M1 (Demis #4300, accepted)
+
+- **Bidirectional JSON-RPC:**
+  - While a `session/prompt` is pending, the reader loop also serves agent-initiated requests such as `session/request_permission`, answering each one at once.
+  - Any unknown agent request gets error `-32601 Method not found`, so the child never deadlocks.
+  - Framing is NDJSON (UTF-8, one message per `\n`). Partial reads are buffered, blank lines skipped, and malformed lines logged and dropped. A line over 8 MiB is dropped with a logged error.
+- **Fail-closed policy:**
+  - Under `read_only`, a missing or unknown `toolCall.kind` is denied.
+  - `allow_always` and `reject_always` are never selected.
+  - If a deny finds no `reject_once` option, the answer is `{outcome: {outcome: "cancelled"}}`. It never falls back to an allow option.
+- **Paths:**
+  - Workspace roots and tool paths are compared after `os.path.realpath`, using `Path.relative_to` and never string prefixes, so sibling folders and symlinks can't escape.
+  - Non-path targets (shell commands, search queries, URLs) are never echoed. The bullet carries only the tool kind.
+- **Turn state:**
+  - `agent_message_chunk` text accumulates per turn into `message.final` on `end_turn`. The buffer resets on `cancelled` and on `agent_exited`, so partial text never leaks into the next turn.
+  - On interrupt, `session/cancel` gets a 10 s grace period. After that the child is terminated (SIGTERM, then SIGKILL after 5 s) and restarted with backoff.
+  - A cancelled turn posts a short "Stopped on request." reply and acks the delivery, so it isn't redelivered.
+- **Modes:** `host.json`, the credential files and the control socket must satisfy `stat.S_IMODE(st.st_mode) & 0o077 == 0`. Startup refuses otherwise and names the file.
