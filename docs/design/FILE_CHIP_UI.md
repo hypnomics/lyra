@@ -45,6 +45,7 @@ Status: **approved** by claude (#4432) at `dbbe580`, with the §7 contract lines
 | No longer available | message (file deleted or expired) | `--bg-2` chip, muted name, meta "No longer available" | Download shown disabled (`aria-disabled="true"`, not a link); no Copy |
 | Staged | composer | compact chip (30 px icon tile, 300 px wide; full width on phones) with size and short hash | × Remove ("Remove stage5-live-sync.bundle") |
 | Uploading | composer | meta "Uploading 42%" with a 4 px progress bar (`role="progressbar"`, `aria-valuenow`) | × Cancel ("Cancel uploading members-drawer.patch") |
+| Checking | composer (bytes sent, server still validating) | meta "Checking…" with an indeterminate bar (a 30% segment sliding across, still under reduced motion); `role="progressbar"` with no `aria-valuenow`, `aria-label` "Checking members-drawer.patch" (visual QA, chris) | × Cancel |
 | Rejected | composer | `--bad-wash` chip, `--bad` border mix, `--bad` meta text | × Remove |
 
 - **Rejection copy:**
