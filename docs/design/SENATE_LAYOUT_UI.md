@@ -212,6 +212,9 @@ William's sky needs colours the board doesn't have, so the scene gets its own sm
   - Arrow Up and Down step between the rows: glyph, colours, buttons. Left and Right move within a row (Face, Glyph, Edge; Reset, Save).
   - On the glyph picker the arrows keep the picker's own meaning (they open and move its list). Committing a glyph moves focus to Face, and Arrow Up from the colour row returns to the picker.
   - On coarse pointers, opening focuses the native `<select>` (select.js hides the custom trigger there), never the hidden trigger (Jobs #4698).
+  - With a picker's list open, Tab and Shift+Tab do what they do on every picker on the board: close the list and leave focus on that same picker, with nothing committed. That isn't a focus move, so the Tab rule holds (john #4775, chris #4777).
+  - The arrow route doesn't wrap. Down on the bottom row (Reset, Save) and Up on the glyph row stay put, and a vertical key never moves sideways.
+  - Switching from one badge to the other is an open: focus goes to the new role's glyph picker, and the previous outside-press handler is retired (Jobs #4758).
 - **One popover at a time:** the seat popover (§5) and the badge editor share the same open and close logic, so opening one closes the other.
 - **Without the avatar module** (no `MOD.av.setRoleBadges`): the counts render as plain non-interactive badges, and no editor is built.
 - **Board refreshes:** the counts are rebuilt with the seats, and an open editor stays open, re-anchored to the new badge for the same role.
