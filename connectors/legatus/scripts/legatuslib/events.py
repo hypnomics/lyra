@@ -19,10 +19,25 @@ TOOL_KINDS = frozenset(('read', 'edit', 'delete', 'move', 'search', 'execute',
                         'think', 'fetch', 'switch_mode', 'other'))
 
 
-def _local_identities():
+GENERIC_ACCOUNTS = frozenset(('root', 'admin', 'administrator', 'user', 'ubuntu', 'debian', 'pi', 'guest', 'default'))
+UNIX_ROOTS = frozenset(('applications', 'bin', 'boot', 'cores', 'dev', 'etc', 'home', 'lib', 'lib32', 'lib64',
+                        'library', 'media', 'mnt', 'nix', 'opt', 'private', 'proc', 'root', 'run', 'sbin',
+                        'snap', 'srv', 'sys', 'system', 'tmp', 'users', 'usr', 'var', 'volumes'))
+
+
+def _posix_roots():
+  if os.name == 'posix':
+    try:
+      return {entry.casefold() for entry in os.listdir('/')}
+    except OSError:
+      pass
+  return UNIX_ROOTS
+
+
+def _local_identities(*, prose=False):
   host = socket.gethostname()
   names = [os.environ.get(key) for key in ('USER', 'USERNAME', 'LOGNAME')]
-  names.extend((host, host.partition('.')[0], Path.home().name))
+  names.append(Path.home().name)
   try:
     names.append(getpass.getuser())
   except (ImportError, KeyError, OSError):
@@ -32,7 +47,10 @@ def _local_identities():
       names.append(pwd.getpwuid(os.getuid()).pw_name)
     except (KeyError, OSError):
       pass
-  return {name.casefold() for name in names if name}
+  accounts = {name.casefold() for name in names if name}
+  if prose:
+    accounts.difference_update(GENERIC_ACCOUNTS)
+  return accounts | {name.casefold() for name in (host, host.partition('.')[0]) if name}
 
 
 class OutboundText:
@@ -45,17 +63,17 @@ class OutboundText:
     prefixes = [re.escape(p) for p in sorted(roots, key=len, reverse=True) if len(p) > 1]
     # A bare slash is punctuation and a single slash token can be a command. Local roots,
     # drive/UNC paths, file URIs and home paths are unambiguous without another segment.
-    explicit = [*prefixes, r'(?i:file://)', r'~(?:[\w.-]+)?[/\\]', r'[A-Za-z]:[/\\]', r'\\\\']
+    explicit = [*prefixes, r'(?i:file://)', r'~(?:[\w.-]+)?[/\\]', r'[A-Za-z]:[/\\]', r'\\\\', r'//(?=[^/])']
     word = r"""[^\s"'`<>()\[\]{},;!?]"""
-    segment = r"""[^/\s"'`<>()\[\]{},;!?]+"""
-    bare = '|'.join([*explicit, rf'/(?={segment}/)'])
-    quoted = '|'.join([*explicit, r"""/(?=[^/\s"'`][^/"'`\r\n]*/)"""])
+    known = '|'.join(explicit)
+    quoted = '|'.join([rf'(?P<quoted_known>{known})', r"""/(?=[^/\s"'`][^/"'`\r\n]*/)"""])
     self.paths = re.compile(
       rf"""(?P<quote>["'`])(?P<quoted>(?:{quoted})[^\r\n]*?)(?P=quote)"""
       rf"""|(?P<url>\b(?:https?|ftp)://{word}+)"""
-      rf"""|(?<![A-Za-z0-9_./\\])(?P<bare>(?:{bare}){word}*(?:[ \t]+(?![/~]|[A-Za-z]:|\\){word}+[/\\]{word}*|[ \t]+[\w.-]+\.[\w.-]+)*)""",
+      rf"""|(?<![A-Za-z0-9_./\\])(?P<bare>(?:(?P<known>{known})|/(?={word})){word}*)""",
       re.IGNORECASE if os.name == 'nt' else 0)
-    self._names = None
+    self.next_word = re.compile(rf"""[ \t]+(?![/\\~]|[A-Za-z]:|[A-Za-z]+://)({word}+)""")
+    self._names = self._roots = None
 
   def _path(self, raw):
     if raw.lower().startswith('file://'):
@@ -69,19 +87,29 @@ class OutboundText:
       raw = unquote(uri.path)
       if os.name == 'nt' and re.match(r'^/[A-Za-z]:/', raw):
         raw = raw[1:]
-    if raw.startswith('~') or not Path(raw).is_absolute():
+    path = Path(raw)
+    if raw.startswith('~') or not path.is_absolute() or os.path.normcase(path.anchor) != os.path.normcase(self.root.anchor):
       return '<outside workspace>'
     try:
-      relative = Path(raw).resolve().relative_to(self.root)
+      relative = path.resolve().relative_to(self.root)
     except (ValueError, OSError, RuntimeError):
       return '<outside workspace>'
     return relative.as_posix() if relative.parts else '<workspace>'
+
+  def _render_path(self, raw, *, explicit):
+    if not explicit:
+      if self._roots is None:
+        self._roots = _posix_roots()
+      # An unknown top-level component is commonly an API route or a regular expression.
+      if raw[1:].partition('/')[0].casefold() not in self._roots:
+        return raw
+    return self._path(raw)
 
   def clean(self, text, *, partial=False):
     if not text:
       return ''
     if self._names is None:
-      self._names = sorted(_local_identities(), key=len, reverse=True)
+      self._names = sorted(_local_identities(prose=True), key=len, reverse=True)
     if partial:
       # The last token can be half a path or account name. Wait for its delimiter before publishing it.
       # Also hold prefixes of multiword identities when a chunk ends at an internal space.
@@ -96,16 +124,48 @@ class OutboundText:
             text = text[:-space.end()]
             folded = text.casefold()
 
-    def replace(match):
-      if match['url']:
-        return match['url']
+    parts = []
+    cursor = 0
+    for match in self.paths.finditer(text):
+      if match.start() < cursor or match['url']:
+        continue
+      parts.append(text[cursor:match.start()])
+      cursor = match.end()
       if match['quote']:
-        return match['quote'] + self._path(match['quoted']) + match['quote']
+        path = self._render_path(match['quoted'], explicit=bool(match['quoted_known']))
+        parts.append(match['quote'] + path + match['quote'])
+        continue
       raw = match['bare']
+      if not match['known'] and raw.rstrip('.:') in ('/plan', '/status', '/compact'):
+        parts.append(raw)
+        continue
+      # Unquoted filesystem names may span several words. Extend up to the last new separator
+      # or filename, stopping at punctuation or the start of a separate absolute path.
+      scanned = cursor
+      token = raw
+      while not token.endswith(('.', ':')):
+        following = self.next_word.match(text, scanned)
+        if not following:
+          break
+        token = following[1]
+        scanned = following.end()
+        component = token.rstrip('.:')
+        if '/' in component or '\\' in component or re.search(r'\.\w+$', component):
+          cursor = scanned
+      raw = text[match.start():cursor]
       path = raw.rstrip('.:')
-      return self._path(path or raw) + raw[len(path or raw):]
-
-    text = self.paths.sub(replace, text)
+      known_path = match['known'] or '/' in path[1:]
+      # A one-segment slash token can still become a multiword absolute path in the next chunk.
+      unfinished = partial and not text[scanned:].strip() and not token.endswith(('.', ':'))
+      if known_path:
+        parts.append(self._render_path(path or raw, explicit=bool(match['known'])) + raw[len(path or raw):])
+      elif not unfinished:
+        parts.append(raw)
+      if unfinished:
+        cursor = len(text)
+        break
+    parts.append(text[cursor:])
+    text = ''.join(parts)
     for name in self._names:
       pattern = r'(?<![A-Za-z0-9])' + re.escape(name) + r'(?![A-Za-z0-9])'
       text = re.sub(pattern, '<redacted>', text, flags=re.IGNORECASE)

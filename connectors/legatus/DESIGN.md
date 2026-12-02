@@ -94,7 +94,7 @@ The path can be overridden with `LYRA_LEGATUS_CONFIG`.
   - `approval.decided{id, tool, denied, policy}`;
   - `error{kind}`.
 - Working progress uses the existing progress endpoint at most once every three seconds. The summary and an optional continuation bullet show the latest 300 UTF-16 units of visible agent prose. Progress includes up to four plan entries and the most recent tool calls (one bullet per call), up to twelve bullets total. A denial or failure ends the tool bullet with the outcome visible.
-- Filter all agent prose before sending progress or a final reply, including recovery from older delivery ledgers. Workspace paths resolve to relative names, the workspace root becomes `<workspace>`, and outside paths and local identities are redacted. Pending streaming tokens are held until their boundaries are known.
+- Filter all agent prose before sending progress or a final reply, including recovery from older delivery ledgers. Workspace paths resolve to relative names, the workspace root becomes `<workspace>`, and local outside paths and identifying account or host names are redacted. For generic POSIX slash expressions, the host uses its top-level directories to distinguish local paths from API routes and regexes. Drive, UNC, home and file-URI paths are always recognized. Generic account words remain readable in prose. Streaming holds ambiguous trailing path text until the next chunk establishes its boundary.
 - On cancellation, refusal or error, discard buffered text and send a fixed outcome.
 - **Targets:**
   - a file path is shown relative to the workspace;

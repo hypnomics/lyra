@@ -43,6 +43,8 @@ class FilterTests(IsolatedHome, unittest.TestCase):
     for override in (
         patch.dict(os.environ, {'USER': 'qa-user', 'USERNAME': 'qa', 'LOGNAME': 'qa-user'}),
         patch('legatuslib.events.socket.gethostname', return_value='Qa-Node.example.test'),
+        patch('legatuslib.events._posix_roots', return_value={
+            'etc', 'outside', 'outside shared folder', 'private folder', 'my documents', 'private', 'root'}),
         patch('legatuslib.events.pwd', None)):
       override.start()
       self.addCleanup(override.stop)
@@ -193,6 +195,52 @@ class FilterTests(IsolatedHome, unittest.TestCase):
                      'Open <outside workspace> and "<outside workspace>".')
     self.assertEqual(render(f'Open "{self.workspace}" or {self.workspace}/entry.md.'),
                      'Open "<workspace>" or entry.md.')
+
+  def test_unquoted_multiword_paths_in_final_and_across_stream_chunks(self):
+    render = OutboundText(self.workspace).clean
+    outside = ('/private folder/notes.md', '/My Documents/secret.txt',
+               '/Outside Shared Folder/private.txt', '/outside/Shared Team Project/private.txt',
+               r'Z:\Offsite Shared Area\New Project\private.txt')
+    for path in outside:
+      with self.subTest(path=path):
+        self.assertEqual(render(f'Read {path} for review.'), 'Read <outside workspace> for review.')
+    for value in ('/private folder/notes.md', '/My Documents/secret.txt'):
+      for quote in ('', '"'):
+        with self.subTest(value=value, quote=quote):
+          text = f'Read {quote}{value}{quote} now. '
+          for end in range(1, len(text) + 1):
+            shown = render(text[:end], partial=True)
+            self.assertNotIn(value, shown)
+            self.assertNotIn(value.split('/', 2)[1].split()[0], shown)
+          self.assertEqual(render(text), f'Read {quote}<outside workspace>{quote} now. ')
+    self.assertEqual(render(f'Changed {self.workspace}/Shared Team Project/run.py.'), 'Changed Shared Team Project/run.py.')
+    self.assertEqual(render('/plan src/app.py and /status'), '/plan src/app.py and /status')
+    for prefix in ('/Outside ', '/Outside Shared ', '/outside/Shared Team ', '/outside/Shared Team Project/priv'):
+      with self.subTest(prefix=prefix):
+        snapshot = render('Reviewing ' + prefix, partial=True)
+        self.assertNotIn('Shared', snapshot)
+        self.assertNotIn('Outside', snapshot)
+        self.assertNotIn('Project', snapshot)
+    self.assertEqual(render('Reviewing /Outside Shared Folder/private.txt now. ', partial=True),
+                     'Reviewing <outside workspace> now. ')
+
+  def test_unknown_routes_regexes_and_generic_account_words_remain_readable(self):
+    with patch.dict(os.environ, {'LOGNAME': 'admin', 'USERNAME': 'root', 'USER': 'user'}), \
+         patch('legatuslib.events.getpass.getuser', return_value='ubuntu'), \
+         patch('legatuslib.events._posix_roots', return_value={'etc', 'root'}) as roots:
+      render = OutboundText(self.workspace).clean
+      for text in ('PATCH /api/v1/admin/pools/3', 'GET /api/v1/tasks/97', 'PUT /messages/{id}/progress',
+                   'Use /foo/g or "/foo/g".', 'The root user runs the admin page on ubuntu.',
+                   'http://localhost:8080/admin/'):
+        with self.subTest(text=text):
+          self.assertEqual(render(text), text)
+      self.assertEqual(render('/etc/passwd and /root/secret'), '<outside workspace> and <outside workspace>')
+      self.assertEqual(render(f'{self.home}/personal.txt'), '<outside workspace>')
+      self.assertEqual(render('file:///unknown/path, //remote/private/file'),
+                       '<outside workspace>, <outside workspace>')
+      self.assertEqual(render('Run on QA-NODE.'), 'Run on <redacted>.')
+      roots.assert_called_once()
+      self.assertEqual(relative_target('old-admin/notes.md', self.workspace), '')
 
   def test_short_local_names_only_redact_whole_prose_tokens(self):
     with patch('legatuslib.events._local_identities', return_value={'dev', 'sam', 'ops', 'qa-node'}):
