@@ -192,12 +192,13 @@ William's sky needs colours the board doesn't have, so the scene gets its own sm
 - **Its form moves** into a popover, `#badge-pop` (`role="dialog"`, labelled by its title), anchored under the count badges.
 - **Count badges are buttons:** `button.senate-count.is-consul` and `.is-senator`. Each shows the role coin at 18 px and the number. Its accessible name is "2 Consuls. Edit the Consul badge", and its tooltip (`data-tip`) is "Edit the Consul badge". It has `aria-haspopup="dialog"`, `aria-controls="badge-pop"` and `aria-expanded`. Hover and open add a 1 px ring in the role colour.
 - **Opening a badge** sets the hidden `#badge-role` select to that role and dispatches its `change`, so today's `renderRoleBadges()` loads the saved or draft badge for that role. Then it focuses `#badge-glyph`.
-- **Popover layout** (320 px):
+- **Popover layout** (272 px, compact per William #4186):
   - title "Consul badge" or "Senator badge";
-  - row 1: the live preview (`#badge-preview`, a 44 px sample with the coin), then the Glyph select;
-  - row 2: three colour inputs, Face, Glyph and Edge, in equal columns;
-  - row 3, right-aligned: Reset to default (ghost), then Save badge (primary, disabled until there's a change);
+  - row 1: the live preview (`#badge-preview`, a 44 px sample with the coin), then the Glyph select, at most 150 px wide;
+  - row 2: three **round colour swatches**, 30 px (44 px on touch), each with a short visible label under it ("Face", "Glyph", "Edge"). Each `input[type="color"]` keeps its full accessible name and tooltip ("Face color"). The swatch is styled with `::-webkit-color-swatch` and `::-moz-color-swatch` at `border-radius: 50%`. `BADGE_FIELDS` gets the short labels, with the full name as `aria-label`;
+  - row 3, right-aligned on one line: Reset to default (ghost), then Save badge (primary, disabled until there's a change), both 32 px (44 px on touch);
   - `#badge-feedback` under them ("Badge saved." or "Default badge restored.").
+- **No duplicate tooltip (William #4186):** the shared custom select (`select.js`) shows its value as a tooltip only when the visible label is truncated (`label.scrollWidth > label.clientWidth`), instead of always. This is a one-line, board-wide change, so a fully visible "Crown" no longer gets a "Crown" tooltip anywhere.
 - **Ids kept:** `#role-badge-form`, `#badge-role` (still in the form, hidden with its label), `#badge-glyph`, `#badge-colors` with `#badge-face`, `#badge-ink` and `#badge-rim`, `#badge-save`, `#badge-reset` and `#badge-feedback`. Drafts, save and reset behave exactly as today.
 - **Closing:** Esc, a second click on the same badge, or a pointer press outside closes it, and focus returns to the badge that opened it (claude #4079). Opening the other badge switches the editor to that role. While closed it's `hidden`, so its controls aren't in the tab order.
 - **One popover at a time:** the seat popover (§5) and the badge editor share the same open and close logic, so opening one closes the other.
@@ -318,6 +319,7 @@ William's sky needs colours the board doesn't have, so the scene gets its own sm
 
 - **CSP:**
   - the roof, stars and clouds are DOM-built SVGs with CSS-class colours (no `fill` or `stop-color` literals); the sky's gradient is a CSS background; the columns, beam, steps and plaza are plain elements styled from `app.css`;
+  - the `.senate-defs` SVG stays rendered but invisible (`position: absolute; width: 0; height: 0; overflow: hidden`), never `display: none` or `hidden`: some browsers drop filters and patterns defined inside a non-rendered SVG (claude #4212);
   - round 5 adds more same-document references of the same kind: `filter="url(#senate-marble-1…5)"`, `url(#senate-marble-wide)`, `url(#senate-marble-roof)` and `fill="url(#senate-ashlar)"`, all defined once in the hidden `.senate-defs` SVG, which is built once with the scene. The hidden SVG is sized by a class, never a `style` attribute;
   - round 4 adds two same-document fragment references, `filter="url(#senate-cloud-f)"` and `fill: url(#senate-tym-g)`. They point into the page's own DOM and fetch nothing, so `img-src` and `connect-src` don't apply. The cloud mask is a CSS gradient, not an image;
   - the scene's SVGs are built **once** per page load and reused on every re-render (board refreshes rebuild only the seats and counts), so `senate-cloud-f` and `senate-tym-g` exist exactly once. A second copy would make `url(#…)` resolve to the first, possibly detached, element (claude #4171);
@@ -401,7 +403,7 @@ The same seed and method, with reduced motion in the screenshot browser. Every s
 | `r5/sl5-two-2560-light.png`, `r5/sl5-two-2560-dark.png` | 2560 |
 | `r5/sl5-one-1920-light.png`, `r5/sl5-one-seat-1440-dark.png` | One Consul with the porch columns; the "+" open |
 | `r5/sl5-none-1440-light.png`, `r5/sl5-none-1920-dark.png` | No Consul |
-| `r5/sl5-badge-1440-light.png`, `r5/sl5-badge-1440-dark.png` | The badge editor |
+| `r5/sl5-badge-1440-light.png`, `r5/sl5-badge-1440-dark.png` | The compact badge editor (round 5.1): round swatches, no duplicate tooltip |
 | `r5/sl5-two-390-light.png`, `r5/sl5-one-390-dark.png`, `r5/sl5-badge-390-dark.png` | Phones |
 
 ### 14.00 Round 4 (`senate-layout/r4/`, on live `aaadf627`)
@@ -497,7 +499,8 @@ Measured with the sidebar open:
   - every stone part (roof, beam, each column, steps, cella wall) shows the marble texture, and the cella wall shows ashlar joints, in both themes;
   - adjacent columns use different variants;
   - the texture never covers the plaques, counts, popovers or the inscription's legibility (contrast at least 4.5:1 against the tympanum tone);
-  - the drift causes no repaint of the textured parts (Performance metrics show no layout or style work while it runs).
+  - the drift causes no repaint of the textured parts (Performance metrics show no layout or style work while it runs);
+  - **scroll test (claude #4212):** scrolling the Senate pane continuously for 4 s (9 px a frame, down and back) with the drift running drops no frames at 1920 or 390, and its main-thread time stays within noise of the same page with the textures removed. Measured, headless Chrome: 240 frames each, p95 16.8 ms, 0 frames over 25 ms; main-thread time 167 ms with textures and 249 ms without at 1920, and 383 ms and 332 ms at 390. The time is mostly the scroll and the navigation's observer, not the textures.
 - **Scene (round 4):**
   - with motion on, `.senate-clouds` has exactly one running animation, its transform changes over time, and no layout or style recalculation happens during it;
   - the cloud loop shows no seam at the 1800 px boundary;
