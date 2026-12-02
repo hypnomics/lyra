@@ -16,8 +16,8 @@ Status: **locked** (round 1.1 plus William's answers in #5163: §1.2 A and §2.7
 | 8 | Larry #5150 | On a 390 phone the member count wraps onto its own line | The count moves into the meta line on every width | §2.2 |
 | 9 | William #5163 | Answers on the #5147 card | Hashing: **A**, HMAC with a server-held secret. Usage: **A**, meters with the reset times written out | §1.2, §2.7 |
 | 10 | Claude #5943 | Pin the HMAC key encoding; say what the HMAC does and doesn't protect; keep emails and paths out of label and plan | Exact encoding with test vectors; a limits note; label and plan rule | §1.2, §1.3 ii, §1.1 |
-| 12 | Claude #6204 | A legacy account label can hold an email; the Task #45 privacy test must survive the removed controls | Account label never shown and not in the browser board payload; the privacy test is rewritten, not deleted | §2.1, §1.4 |
 | 11 | Claude #6093 | Choose a detector by runtime as well as provider; let joined handles control detection | Pinned runtime strings and the detector gate; the `account` command for joined handles | §1.1, §1.4 |
+| 12 | Claude #6204 | A legacy account label can hold an email; the Task #45 privacy test must survive the removed controls | Account label never shown and not in the browser board payload; the privacy test is rewritten, not deleted | §2.1, §1.4 |
 
 ## 1. Contract
 
