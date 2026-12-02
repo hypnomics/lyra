@@ -544,7 +544,8 @@ Measured with the sidebar open:
   - the Role badges section is gone from the page and the navigation;
   - each count badge opens the editor for its role, with focus on the glyph; Esc returns focus to the badge;
   - a saved badge repaints the counts, the plaques, the tiles and every avatar coin; Reset restores the default;
-  - without the avatar module, the counts aren't buttons.
+  - without the avatar module, the counts aren't buttons;
+  - a board refresh (any SSE update) never moves focus: a focused count badge or "+" keeps focus, with or without the editor open (Jobs #4853).
 - **Facade:**
   - the roof is 720 px wide (plus the overhang) at every container width of 760 px and above, and never stretches;
   - wing columns are evenly spaced (pitch 56 to about 70 px), never show a partial column, end within 30 px of the beam's outer end, and grow with the width (0 a side at 1440, 4 at 1920, 5 at 2560, sidebar open);
