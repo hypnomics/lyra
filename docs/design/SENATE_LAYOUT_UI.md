@@ -150,7 +150,7 @@ Status: **round 6**: smooth limestone, William's pick (#4260) among three stones
     - the tympanum darkens under the raking cornice (an SVG `linearGradient` whose stops take `--marble-3` and `--marble-2` through CSS `stop-color`);
     - the roof casts a 3 px shadow onto the beam;
     - each step has a lit top edge.
-  - **Wings:** `repeat(auto-fill, 64px)` from the temple outwards, absolutely placed so they never set the row height. They stand against the sky. Below a 926 px container the wing grids are hidden, because a wing narrower than 87 px can't hold one whole column. The counts: 0 a side at 1440 (sidebar open), 4 at 1920, 5 at 2560.
+  - **Wings:** `repeat(auto-fill, minmax(56px, 1fr))` with `justify-items: center` and a 23 px start padding, from the temple outwards, absolutely placed so they never set the row height. They stand against the sky. The columns spread evenly across the wing, so the outermost one sits about 22 px from the beam end at any width, and the porch-to-wing spacing matches the pitch (visual QA on `e1a3992`; the fixed 64 px tracks left up to 84 px of beam with no column under it once §3's padding applied). Below a 926 px container the wing grids are hidden. The counts, with §3's padding and the sidebar open: 0 a side at 1440, 4 at 1920, 5 at 2560.
 - **Steps and plaza:** three marble steps, each 7 px and each wider than the one above, then a 10 px plaza band that closes the card's bottom corners.
 
 ### 4.3 Scene palette (scoped to `.senate-house`)
@@ -539,7 +539,7 @@ Measured with the sidebar open:
   - without the avatar module, the counts aren't buttons.
 - **Facade:**
   - the roof is 720 px wide (plus the overhang) at every container width of 760 px and above, and never stretches;
-  - wing columns hold a 64 px pitch, never show a partial column, and grow with the width (0 a side at 1440, 4 at 1920, 5 at 2560, sidebar open);
+  - wing columns are evenly spaced (pitch 56 to about 70 px), never show a partial column, end within 30 px of the beam's outer end, and grow with the width (0 a side at 1440, 4 at 1920, 5 at 2560, sidebar open);
   - the inscription sits on the tympanum (overlaid, outside the SVG), and the two count badges sit directly under it with correct numbers and accessible names;
   - no open-invite count anywhere in the hero.
 - **Seats:**
