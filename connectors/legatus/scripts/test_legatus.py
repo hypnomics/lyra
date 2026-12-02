@@ -174,13 +174,33 @@ class FilterTests(IsolatedHome, unittest.TestCase):
       with self.subTest(outside=outside):
         self.assertEqual(render('Check ' + outside + ' now.'), 'Check <outside workspace> now.')
     self.assertEqual(render('qa / QA-USER on qa-node.Example.Test.'),
-                     '<redacted> <outside workspace> <redacted> on <redacted>.')
+                     '<redacted> / <redacted> on <redacted>.')
     self.assertEqual(render('https://example.com/docs/guide'), 'https://example.com/docs/guide')
     try:
       (root / 'alias').symlink_to(self.home, target_is_directory=True)
     except (OSError, NotImplementedError):
       return
     self.assertEqual(render(str(root / 'alias' / 'report.md')), '<outside workspace>')
+
+  @patch('legatuslib.events._local_identities', return_value={'fixture-user'})
+  def test_slash_punctuation_and_commands_survive_the_prose_filter(self, _identities):
+    render = OutboundText(self.workspace).clean
+    for prose in ('Ready for CR / QA now.', 'Options: A / B / C.', '| A / B |', 'Compare foo / bar.py',
+                  'Use "/" or /plan, /status and /compact.', 'Try "/plan".'):
+      with self.subTest(prose=prose):
+        self.assertEqual(render(prose), prose)
+    self.assertEqual(render('Open /etc/passwd and "/private folder/notes.md".'),
+                     'Open <outside workspace> and "<outside workspace>".')
+    self.assertEqual(render(f'Open "{self.workspace}" or {self.workspace}/entry.md.'),
+                     'Open "<workspace>" or entry.md.')
+
+  def test_short_local_names_only_redact_whole_prose_tokens(self):
+    with patch('legatuslib.events._local_identities', return_value={'dev', 'sam', 'ops', 'qa-node'}):
+      render = OutboundText(self.workspace).clean
+      sentence = 'The same sample device was developed for DevOps.'
+      self.assertEqual(render(sentence), sentence)
+      self.assertEqual(render('sam, my_dev_box, QA-NODE.local, @ops, and 在dev旁.'),
+                       '<redacted>, my_<redacted>_box, <redacted>.local, @<redacted>, and 在<redacted>旁.')
 
   def test_stream_filters_before_truncation_and_resets_on_terminal_events(self):
     clock = [0]

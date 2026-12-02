@@ -43,13 +43,18 @@ class OutboundText:
     # A known root may contain whitespace even when the agent did not quote it.
     roots = {str(self.root), str(Path(workspace).absolute()), str(Path.home())}
     prefixes = [re.escape(p) for p in sorted(roots, key=len, reverse=True) if len(p) > 1]
-    start = r"(?:file://|~(?:[\w.-]+)?[/\\]|[A-Za-z]:[/\\]|\\\\|/)"
+    # A bare slash is punctuation and a single slash token can be a command. Local roots,
+    # drive/UNC paths, file URIs and home paths are unambiguous without another segment.
+    explicit = [*prefixes, r'(?i:file://)', r'~(?:[\w.-]+)?[/\\]', r'[A-Za-z]:[/\\]', r'\\\\']
     word = r"""[^\s"'`<>()\[\]{},;!?]"""
-    base = '|'.join(prefixes + [start])
+    segment = r"""[^/\s"'`<>()\[\]{},;!?]+"""
+    bare = '|'.join([*explicit, rf'/(?={segment}/)'])
+    quoted = '|'.join([*explicit, r"""/(?=[^/\s"'`][^/"'`\r\n]*/)"""])
     self.paths = re.compile(
-      rf"""(?P<quote>["'`])(?P<quoted>{start}[^\r\n]*?)(?P=quote)"""
+      rf"""(?P<quote>["'`])(?P<quoted>(?:{quoted})[^\r\n]*?)(?P=quote)"""
       rf"""|(?P<url>\b(?:https?|ftp)://{word}+)"""
-      rf"""|(?<![A-Za-z0-9_./\\])(?P<bare>(?:{base}){word}*(?:[ \t]+(?![/~]|[A-Za-z]:|\\){word}+[/\\]{word}*|[ \t]+[\w.-]+\.[\w.-]+)*)""", re.IGNORECASE if os.name == 'nt' else 0)
+      rf"""|(?<![A-Za-z0-9_./\\])(?P<bare>(?:{bare}){word}*(?:[ \t]+(?![/~]|[A-Za-z]:|\\){word}+[/\\]{word}*|[ \t]+[\w.-]+\.[\w.-]+)*)""",
+      re.IGNORECASE if os.name == 'nt' else 0)
     self._names = None
 
   def _path(self, raw):
@@ -102,9 +107,7 @@ class OutboundText:
 
     text = self.paths.sub(replace, text)
     for name in self._names:
-      pattern = re.escape(name)
-      if len(name) < 3:
-        pattern = r'(?<!\w)' + pattern + r'(?!\w)'
+      pattern = r'(?<![A-Za-z0-9])' + re.escape(name) + r'(?![A-Za-z0-9])'
       text = re.sub(pattern, '<redacted>', text, flags=re.IGNORECASE)
     return text
 
