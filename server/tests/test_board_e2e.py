@@ -3352,6 +3352,17 @@ class WiredBoardTests(unittest.TestCase):
       mouse_click(chrome, '#senate-title')
       chrome.wait_for("document.getElementById('badge-pop').hidden && document.activeElement === document.querySelector('.senate-count.is-senator')", timeout=3)
       self.assertEqual(chrome.eval(expanded), '')
+      # A real click on the other badge while one editor is open switches roles and keeps focus in the editor, after
+      # the outside press has settled (jobs #4758); Esc then closes it back to the new badge.
+      chrome.eval("document.querySelector('.senate-count.is-consul').click(), true")
+      chrome.wait_for("document.getElementById('badge-pop-title').textContent === 'Consul badge'", timeout=3)
+      mouse_click(chrome, '.senate-count.is-senator')
+      chrome.wait_for("document.getElementById('badge-pop-title').textContent === 'Senator badge' && !document.getElementById('badge-pop').hidden", timeout=3)
+      time.sleep(0.8)
+      self.assertTrue(chrome.eval("document.getElementById('badge-pop').contains(document.activeElement)"), 'focus stays in the reopened editor')
+      self.assertEqual(chrome.eval(expanded), 'senator')
+      self.press(chrome, 'Escape', 'Escape', 27, '')
+      chrome.wait_for("document.getElementById('badge-pop').hidden && document.activeElement === document.querySelector('.senate-count.is-senator')", timeout=3)
       # A press on a control (the Senator role tab, below the scene) keeps the focus it gives.
       chrome.eval("document.querySelector('.senate-count.is-consul').click(), true")
       mouse_click(chrome, '#role-tab-senator')
