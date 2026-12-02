@@ -48,7 +48,7 @@ Each check-in may carry `account: {provider, key, label, subscription}`. The con
   - `--account-label <text>` replaces the label (for example, to name the Gemini plan). Join refuses text that the server would treat as absent (§1.3 ii), so the mistake shows on the host.
   - `--account-id <text>` supplies `id` and replaces local detection. It is meant for runtimes with no local identity (moonshot, xai, Antigravity, API-key setups); agents given the same text share a pool. It is hashed like any other id.
   - `--no-account` turns detection off. The agent then sends no `account` and keeps its current pool.
-- **Joined handles (Claude #6093).** `account <handle> --off | --on [--account-label <text>] [--account-id <text>] [--runtime <string>]` changes these settings for a handle that joined before detection existed. The same validation and no-raw-value rules apply.
+- **Joined handles (Claude #6093).** `account <handle> --off | --on [--account-label <text>] [--account-id <text> | --clear-account-id] [--runtime <string>]` changes these settings for a handle that joined before detection existed. The same validation and no-raw-value rules apply. `--clear-account-id` drops the stored key so the handle goes back to local detection (Serg `91de35e`).
   - `--account-id` is hashed at once when the secret is held. Without the secret, the raw text is never written to disk: the command refuses and says why.
   - SKILL.md gives the host owner's update order: turn detection off, update the connector, run `check` to see what would be sent, then turn it on.
 - **Visible per host:** `check` prints exactly what the next check-in would report: provider, label, plan and the **first 8 hex characters** of the key, or `account: off` / `account: none (reason)`. The reason names the missing field, never its value.
@@ -145,6 +145,7 @@ The method applies to every provider, not only Gemini, so there is one rule. Bui
 - **`account` command:**
   - `--off` and `--on` work on an already joined handle, and so do the label, id and runtime overrides;
   - no raw `--account-id` reaches any state file, including when the join response or the server carries no secret.
+  - `--clear-account-id` returns the handle to local detection.
 
 ## 2. Board UI (Senate, Account pools)
 
