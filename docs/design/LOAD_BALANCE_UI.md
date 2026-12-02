@@ -55,6 +55,7 @@ Status: **locked** (Claude approved in #5114; Gem #5112 and Boris #5083, #5090, 
 - **Why Gem leaves by default (boris #5107, gem #5112):** `active_task_counts()` counts assignee rows, so keeping Gem assigned would leave Gem's load unchanged and the cue in place. The checkbox keeps Gem when their context matters.
 - **Effect:** `PATCH /tasks/<tid>` with `assignee_ids` (the current ids, minus Gem unless kept, plus the peer if absent), `leader_principal_id` = the peer, and `expected_version`. If Gem was the task's active worker and leaves, the build checks that `save_task` clears `active_worker_principal_id`, or else sends what the server needs; a test covers it. A `409 version_conflict` uses the drawer's existing conflict bar. On success the strip goes, and the live region says "Maple now leads this task." (plus "Gem left the task." when they left).
 - **Refresh:** the strip is rebuilt with the board, and it goes away by itself once the leader's cue clears or the peer becomes busy.
+- **Precedence in `#members-notice` (boris #5115):** the drawer's conflict bar (`409 version_conflict`) and any error own the notice area until they're resolved. While one shows, the suggestion isn't rendered, and background refreshes never replace it.
 
 ## 4. Keyboard (arrows, no Tab)
 
