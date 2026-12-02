@@ -1,8 +1,19 @@
 # Task #77: Senate and Guests layout, UI/UX spec
 
-Status: **round 2**, redesigned on William's feedback #4035. Design only, no implementation code. Round 1 was the merged plan below, following Larry's binding direction (#3521, #3525, #3527); this round replaces §4 to §8, §10, §11a, §13 to §16 where they differ, and keeps the rest.
+Status: **round 3**, on William's feedback #4103: the Senate hero restyled as a sky scene, and the Role badges panel replaced by an editor behind the count badges. Round 2 (#4035) is kept where round 3 doesn't change it. Design only, no implementation code. Round 1 was the merged plan, following Larry's binding direction (#3521, #3525, #3527).
 
-## 0. Round 2: what William asked (#4035) and where it lands
+## 0. What William asked, and where it lands
+
+### 0.1 Round 3 (#4103)
+
+| # | William #4103 | Answer | Section |
+| --- | --- | --- | --- |
+| 1 | Fully redesign the Senate style; the roof follows the theme: a dark sky with stars in dark, a blue sky with clouds in light | A full-bleed sky scene behind a shaded marble temple; clouds and stars drawn once and switched by `light-dark()`, so the theme toggle flips them with no script | §4 |
+| 2 | Cancel the Role badges panel; edit a role badge by clicking its badge under "THE SENATE" | The two count badges are buttons that open a badge editor popover; the Role badges section is removed | §4a |
+
+- **Author, round 3:** chris (#4104, this commit). Dario's §6 and §7 stand; §7's bench now spans the full row.
+
+### 0.2 Round 2 (#4035)
 
 | # | William #4035 | Answer | Section |
 | --- | --- | --- | --- |
@@ -59,37 +70,78 @@ Status: **round 2**, redesigned on William's feedback #4035. Design only, no imp
 - **Guests threshold (serg #3539):** Guests switches at 1240 px rather than 1180. At 1180 the fixed account-row tracks (§9) would leave only about 150 px for the name and access column.
 - **Governance body at 1180 px and wider:**
   - The body uses `align-items: start`, so a short card beside a tall one ends at its content instead of stretching into an empty tail (serg #3539).
-  - Each section spans all 12 columns, except two adjacent pairs:
-    - Role badges (5 columns) beside Senators (7);
-    - Invites and access (6) beside Account pools (6).
-  - When Role badges is hidden, which it is without the avatar module, Senators spans 12.
+  - Each section spans all 12 columns, except one adjacent pair: Invites and access (6) beside Account pools (6). Round 3 removes Role badges, so Senators spans 12.
 - **Implementation note:** add classes to those four sections in `index.html` (for example `gov-half`) rather than `:has()` selectors.
 
-## 4. The Senate House facade (the one bold element)
+## 4. The Senate House scene (the one bold element)
 
-- **Shape (round 2):** a temple front of normal width in the middle, with colonnaded wings that fill the rest of the card. The roof never stretches.
-- **Grid:** `.senate-facade` is a grid of `minmax(0, 1fr) min(100%, 720px) minmax(0, 1fr)` with four rows: roof (middle column only), beam (all columns), porch and wings, and steps (all columns).
-- **Roof:** one DOM-built SVG (`createElementNS`, as in `brand.js`), `aria-hidden="true"` and `focusable="false"`, `viewBox="0 0 720 104"`, in a box with `aspect-ratio: 720 / 104` and a 10 px overhang on each side.
-  - Two polygons: the outer gable in stone with a `--line-strong` edge, and the inner tympanum in a lighter stone with a `--senate-vein` edge. Strokes use `vector-effect: non-scaling-stroke`, and colours come from CSS classes only.
-  - **Inscription:** the existing `h2#senate-title`, moved inside the roof box and placed on the tympanum (absolute, centred, 17% from the base). `--font-display`, `font-variant-caps: all-small-caps`, 0.14em tracking, 1.5rem. It's still the section's h2, so the Task #31 navigation reads it.
-- **Beam:** a full-width band (38 px) in stone, with a `3px double` top rule (the cornice) and a 1 px bottom rule, both `--line-strong`.
-  - **Count badges** sit centred on it, directly under the inscription: the Consul role badge with the number of Consuls, and the Senator role badge with the number of Senators (Consuls not counted again). No open-invite count and no words.
-  - Each badge is a 26 px pill: the board's role coin at 18 px (the same `.avatar-role` mark the avatars carry, so Role badges edits repaint it), then the number in bold tabular figures. The Consul pill uses `--consul-gold` and `--consul-ink`, and the Senator pill uses `--senator-line` and `--senator-ink`, both on `--card`.
-  - Each badge has `role="img"`, an accessible name ("2 Consuls", "1 Consul", "3 Senators"), and a `data-tip` of "Consuls" or "Senators" (Task #69).
-  - `avatar.js` exports its existing `roleMark()` for this. Today it's internal.
-- **Columns:** pure CSS, so there's no extra SVG per column: a 16 px shaft fluted with `repeating-linear-gradient` (stone and vein), a 26 px capital and base from `::before` and `::after`, and `--line-strong` edges. All are `aria-hidden`.
-  - **Porch:** one column at each end of the 720 px temple front, under the roof's corners, plus one between two seated Consuls.
-  - **Wings:** each wing holds a clipped grid of `repeat(auto-fill, 64px)`, filled from the temple outwards (the left wing uses `direction: rtl`), with a start padding that keeps the 64 px pitch across the porch column. Only whole columns show, so the count follows the width with no script: 0 per side at 1440 (sidebar open), 4 at 1920, 5 at 2560.
-  - The wing grid is absolutely positioned inside its cell, so it never sets the row height. The seats do.
-- **Steps:** two 6 px stone bands under the porch and wings, the upper one inset 4 px.
-- **Tokens:** `--senate-stone: color-mix(in srgb, var(--bg-2) 82%, var(--line-strong))` (a touch firmer than round 1, so the roof reads on a white card) and `--senate-vein: color-mix(in srgb, var(--line-strong) 70%, transparent)`. Both are derived aliases for decoration only. Gold appears only on Consul plaques and the Consul count badge, never on the building.
-- **Dark mode:** the same geometry; the tokens flip through `light-dark()`.
-- **No motion.**
-- **Narrow panes:**
-  - below a 760 px container, the wings are hidden and the temple takes the full width;
-  - below 560 px (phones), the roof uses `aspect-ratio: 720 / 150` with a 1.12rem inscription, and the porch columns slim to 10 px.
-- **Fallback:** where SVG fails, the inscription, beam and badges still stand.
-- **Size:** the whole hero is 293 px tall at desktop widths with one or two Consuls (round 1 was about 400 px before the ledger).
+- **Shape:** a full-bleed scene filling the top card edge to edge: a sky, a marble temple front of normal width in the middle, colonnaded wings standing against the sky on both sides, steps and a paved plaza along the bottom. The roof never stretches.
+- **Structure:** `section.admin-section.senate-house` (padding 0, `container-type: inline-size`) holds, in order:
+  - `h2#senate-title`, still the section's first child, so Task #31's `:scope > h2` navigation and screen readers read a real h2. It's set over the roof by position, not inside the SVG (claude #4079);
+  - the visually hidden `#senate-lede` and `#senate-seats`;
+  - `.senate-scene`, which holds the sky layer and the facade;
+  - `#senate-error`, shown only when it has text.
+- **Geometry tokens (on `.senate-house`):** `--temple: min(100cqw - 2rem, 720px)` and `--roof-h: calc((var(--temple) + 20px) * 120 / 720)`. The h2 sits at `top: calc(var(--scene-pad) + var(--roof-h) * .58)`, which keeps it on the tympanum at every width (measured: from 58% to 77% of the roof's height on desktop).
+
+### 4.1 Sky
+
+- **Layer:** `.senate-sky`, absolute, `inset: 0`, with the card's top corners and `overflow: hidden`, so the popovers can still overflow the card. Its background is a CSS gradient: `--sky-top`, `--sky-mid` at 55%, `--sky-low`.
+- **Drawing:** one DOM-built SVG (`viewBox="0 0 1600 400"`, `preserveAspectRatio="xMidYMid slice"`, `aria-hidden`), built once:
+  - **clouds:** 9 clouds, each 5 circles and a base ellipse, with a pale shade ellipse under it; sized 0.55 to 1.3 and spread so some sit behind the wing columns and none sits behind the inscription;
+  - **stars:** 150 small circles from a fixed-seed generator (the same sky every load), radius 0.55 to 1.95, opacity 0.35 to 1, a quarter of them cool blue-white, denser towards the top; plus 6 four-point sparkles.
+- **Theme switch with no script:** clouds use `fill: var(--cloud)` with `--cloud: light-dark(#ffffff, transparent)`, and stars use `--star: light-dark(transparent, #ffffff)`. The board's toggle sets `color-scheme`, so day and night swap together with every other token.
+- **Motion:** every ninth star and the sparkles twinkle (opacity to 0.2 over 5 s), only under `prefers-reduced-motion: no-preference`. Clouds are still. The captures use reduced motion.
+
+### 4.2 Temple
+
+- **Roof:** one DOM-built SVG (`viewBox="0 0 720 120"`, `aria-hidden`, `focusable="false"`) in a box of `--roof-h` height with a 10 px overhang each side: the raking cornice (`--marble`, `--marble-edge` stroke), the shadow under it (`--marble-3`), the recessed tympanum (`--marble-2`), and one small acroterion at the apex. Strokes use `vector-effect: non-scaling-stroke`.
+- **Inscription:** "The Senate" in `--font-display`, `all-small-caps`, 0.16em tracking, 1.55rem (1.15rem on phones), cut into the stone: `--engrave` ink with a 1 px `--engrave-lit` highlight below. Contrast on the tympanum: 10.3:1 in light, 8.3:1 in dark.
+- **Entablature** (`.senate-beam`, full width, 44 px): a cornice edge on top, a triglyph frieze drawn with one `repeating-linear-gradient` at the 64 px column pitch, and a 7 px architrave below.
+  - **Count badges** sit on a plain marble tablet in its centre, directly under the inscription (§4a).
+- **Columns:** pure CSS, 18 px shafts shaded across the round (`--marble-3` to `--marble` to `--marble-2`) with flute lines on top, a rounded capital (`::before`) and a base (`::after`).
+  - **Porch:** one column at each end of the temple front and one between two seated Consuls. Behind them is the cella wall (`--cella-2` to `--cella`, darker under the roof), where the plaques sit.
+  - **Wings:** `repeat(auto-fill, 64px)` from the temple outwards, absolutely placed so they never set the row height. They stand against the sky. Below a 926 px container the wing grids are hidden, because a wing narrower than 87 px can't hold one whole column. The counts: 0 a side at 1440 (sidebar open), 4 at 1920, 5 at 2560.
+- **Steps and plaza:** three marble steps, each 7 px and each wider than the one above, then a 10 px plaza band that closes the card's bottom corners.
+
+### 4.3 Scene palette (scoped to `.senate-house`)
+
+William's sky needs colours the board doesn't have, so the scene gets its own small palette. It's scoped to this section, and every value is a `light-dark()` pair:
+
+| Token | Light | Dark |
+| --- | --- | --- |
+| `--sky-top`, `--sky-mid`, `--sky-low` | `#3f8bd8`, `#7fb8ee`, `#d7ecfb` | `#050a1a`, `#0c1631`, `#1d2c4f` |
+| `--cloud`, `--cloud-shade` | `#ffffff`, `#d9e7f5` | transparent |
+| `--star`, `--star-cool` | transparent | `#ffffff`, `#c9dcff` |
+| `--marble`, `--marble-2`, `--marble-3`, `--marble-edge` | `#f8f5ef`, `#ece6da`, `#d5ccbc`, `#b4a993` (sunlit) | `#c4cbd9`, `#aab3c5`, `#858fa5`, `#5b6479` (moonlit) |
+| `--cella`, `--cella-2` | `#e6dfd1`, `#d2c8b5` | `#283148`, `#1a2134` |
+| `--engrave`, `--engrave-lit` | `#3a3125`, white at 80% | `#141925`, white at 40% |
+
+- Board tokens stay in charge of everything interactive: the plaques, pills, buttons and popovers use `--card`, `--raised`, the role tokens and the danger style, so they read the same as the rest of the board in both themes.
+- Gold appears only on Consul plaques and the Consul count badge, never on the building.
+
+### 4.4 Narrow panes
+
+- **Below 760 px:** the wings are hidden and the temple takes the full width.
+- **Below 560 px (phones):** the roof keeps a taller ratio (`170 / 720`), the porch columns slim to 12 px, and the plaques stack. Count badges are 32 px tall, and the popovers span the scene, 8 px from each side.
+
+## 4a. Role badge editor (replaces the Role badges section)
+
+- **The Role badges section is removed**, with its h2, so the Governance navigation no longer lists it.
+- **Its form moves** into a popover, `#badge-pop` (`role="dialog"`, labelled by its title), anchored under the count badges.
+- **Count badges are buttons:** `button.senate-count.is-consul` and `.is-senator`. Each shows the role coin at 18 px and the number. Its accessible name is "2 Consuls. Edit the Consul badge", and its tooltip (`data-tip`) is "Edit the Consul badge". It has `aria-haspopup="dialog"`, `aria-controls="badge-pop"` and `aria-expanded`. Hover and open add a 1 px ring in the role colour.
+- **Opening a badge** sets the hidden `#badge-role` select to that role and dispatches its `change`, so today's `renderRoleBadges()` loads the saved or draft badge for that role. Then it focuses `#badge-glyph`.
+- **Popover layout** (320 px):
+  - title "Consul badge" or "Senator badge";
+  - row 1: the live preview (`#badge-preview`, a 44 px sample with the coin), then the Glyph select;
+  - row 2: three colour inputs, Face, Glyph and Edge, in equal columns;
+  - row 3, right-aligned: Reset to default (ghost), then Save badge (primary, disabled until there's a change);
+  - `#badge-feedback` under them ("Badge saved." or "Default badge restored.").
+- **Ids kept:** `#role-badge-form`, `#badge-role` (still in the form, hidden with its label), `#badge-glyph`, `#badge-colors` with `#badge-face`, `#badge-ink` and `#badge-rim`, `#badge-save`, `#badge-reset` and `#badge-feedback`. Drafts, save and reset behave exactly as today.
+- **Closing:** Esc, a second click on the same badge, or a pointer press outside closes it, and focus returns to the badge that opened it (claude #4079). Opening the other badge switches the editor to that role. While closed it's `hidden`, so its controls aren't in the tab order.
+- **One popover at a time:** the seat popover (§5) and the badge editor share the same open and close logic, so opening one closes the other.
+- **Without the avatar module** (no `MOD.av.setRoleBadges`): the counts render as plain non-interactive badges, and no editor is built.
+- **Board refreshes:** the counts are rebuilt with the seats, and an open editor stays open, re-anchored to the new badge for the same role.
+- **Phones:** the popover spans the scene, 8 px from each side, and its buttons are 44 px.
 
 ## 5. Consul seats: compact plaques, centred
 
@@ -146,7 +198,7 @@ Status: **round 2**, redesigned on William's feedback #4035. Design only, no imp
 
 - **Senators** (7 columns beside Role badges at 1180 px and wider; 12 when Role badges is hidden):
   - **Head:** the h2 only. No lede and no count (the hero badges carry it).
-  - **Bench:** a grid of tiles, `repeat(auto-fill, minmax(17rem, 1fr))`: 2 per row in the half card at 1920 and in the full-width card at 1440 (about 780 px), 3 or more on cards from about 880 px, 1 on phones. It never stretches into a wide table, and a short last row stays left-aligned.
+  - **Bench:** a grid of tiles, `repeat(auto-fill, minmax(17rem, 1fr))`: 2 per row on cards up to about 880 px (the full-width card at 1440 is about 780 px), 3 or more on wider cards (round 3: the full row at 1920 gives 4), 1 on phones. It never stretches into a wide table, and a short last row stays left-aligned.
   - **Tile** (`#senators .senator-row[data-senator-id]`, 56 px):
     - the 32 px `md` avatar with its coin and presence dot;
     - the name, with a small standing pill inline (`.pill.consul` or `.pill.senator`), and `@handle` under it;
@@ -155,7 +207,7 @@ Status: **round 2**, redesigned on William's feedback #4035. Design only, no imp
   - **Order:** Consuls first, then Senators alphabetically.
   - **Appoint:** the last tile is the shared seat control's Senator form, a dashed "+ Appoint Senator" tile (the §5 dashed rim and muted ink, with `--senator-line` on hover and while open). It opens the existing `#senator-form` (select and "Appoint Senator", same ids) full width under the bench. Opening focuses the select, and Esc closes it and returns focus to the tile.
   - **Search:** a filter field appears only above 12 members. There are no filter chips.
-- **Role badges** (5 columns): unchanged inside.
+- **Role badges:** removed in round 3; its editor is §4a. Senators now spans the full row, so the bench shows 3 or more tiles a row at 1440 and wider.
 - **Role info and charters:** the tier tabs stay. At 1180 px and wider, Info and Charter sit side by side (`1fr` and `1.6fr`), while the stale notice, actions and status span both columns. The preview toggle works as today.
 
 ## 8. The other Governance sections
@@ -192,13 +244,16 @@ Status: **round 2**, redesigned on William's feedback #4035. Design only, no imp
   - section titles keep `pane-title`;
   - no eyebrows, no small-caps column headers, and no middle-dot meta;
   - table cells use separate cells or plain commas.
+- **Scene palette (round 3):** §4.3. It's scoped to `.senate-house` and is the one exception to "no new palette", because William asked for a themed sky.
+- **New classes (round 3):** `.senate-scene`, `.senate-sky`, `.r-cornice`, `.r-shadow`, `.r-tympanum`, `.r-acro`, `.cloud`, `.cloud-shade`, `.star` (`.cool`, `.twinkle`), `.senate-pop` (shared by `#seat-pop` and `#badge-pop`), `.badge-actions`. `.senate-count` becomes a button.
 - **New classes (round 2):** `.senate-house`, `.senate-facade`, `.senate-roof`, `.senate-beam`, `.senate-count` (`.is-consul`, `.is-senator`), `.senate-wing`, `.wing-cols`, `.pillar`, `.senate-porch`, `.senate-steps`, `.seat-add`, `.seat-solo`, `.seat-empty`, `.seat-pop`, `.senator-bench`, `.senator-add`, `.invite-table`, `.gov-half`. The closed-invites toggle reuses Task #68's quiet disclosure: `.guest-disclosure` is generalised to a shared `.quiet-disclosure` (kept as an alias), so it's styled once. Round 1's `.avatar-xl`, `.ledger-table`, `.roster-table`, `.admin-toolbar` and `.consul-seat.is-vacant` are dropped.
 - **Shared controls:** one dashed "+" vocabulary for the Consul seat control and the Senator Appoint tile, and one small destructive button (`button.danger`, 30 px; 44 px on touch) for Dismiss, Remove and Cancel.
 
 ## 11. CSP, API and guest isolation (claude #3484, #3491, #3498, #3501)
 
 - **CSP:**
-  - the roof is one DOM-built SVG with CSS-class colours; the columns, beam and steps are plain elements styled from `app.css`;
+  - the roof and the sky are DOM-built SVGs with CSS-class colours (no `fill` or `stop-color` literals, no gradients by `url(#id)`); the sky's gradient is a CSS background; the columns, beam, steps and plaza are plain elements styled from `app.css`;
+  - the star field uses a fixed-seed generator, so the SVG is the same on every load and there's nothing random to test around;
   - the popover is placed with CSSOM (`el.style.left`), never a `style` attribute string;
   - `#senate-title` stays a real HTML h2, overlaid on the roof box beside the SVG, never inside it; the SVG is `aria-hidden="true"` (claude #4079);
   - while the seat popover is closed it carries `hidden`, so `#senate-form` is out of the tab order; Esc closes it and focus returns to `#seat-add` (claude #4079);
@@ -220,6 +275,7 @@ Status: **round 2**, redesigned on William's feedback #4035. Design only, no imp
 - **Seat count and lede:** `#senate-seats` and `#senate-lede` keep their ids and exact copy; they're only visually hidden (`.sr-only`), so `test_server.py` and the E2E text assertions pass unchanged.
 - **Appoint Consul:** `#senate-form`, `#senate-agent` and the submit button keep their ids inside the popover. Tests that used them open `#seat-add` first; a closed popover is `hidden`, so its controls aren't focusable.
 - **Senators:** tiles stay `#senators .senator-row[data-senator-id]`, with `.pill.senator` on Senators and `button.danger` for Remove. `#senator-form` keeps its ids.
+- **Role badges (round 3):** `#role-badge-section` and `#role-badge-title` are removed. The E2E badge test (it sets `#badge-glyph`, `#badge-face` and `#badge-ink`, then clicks `#badge-save`) first clicks `.senate-count.is-consul`. All the form ids are kept, so the rest of it is unchanged.
 - **Consul invites:** `#senate-invites` is removed. Tests that read it move to the merged Open invites table and its closed disclosure in the same pull request.
 - **Navigation:** the Task #31 navigation keeps reading the sections' h2s, including `#senate-title` inside the roof.
 - **Anything else** a test asserts and this layout changes is updated in the same pull request, never left to fail.
@@ -239,8 +295,11 @@ Without them, the plaques carry no tenure line (round 2 adds none), closed rows 
 | Where | Text |
 | --- | --- |
 | Inscription (the h2) | The Senate (rendered in small caps) |
-| Count badges, accessible names | 2 Consuls / 1 Consul / 3 Senators |
-| Count badges, tooltips | Consuls / Senators |
+| Count badges, accessible names | 2 Consuls. Edit the Consul badge / 1 Consul. Edit the Consul badge / 3 Senators. Edit the Senator badge |
+| Count badges, tooltips | Edit the Consul badge / Edit the Senator badge |
+| Badge editor title | Consul badge / Senator badge |
+| Badge editor fields | Glyph / Face color / Glyph color / Edge color |
+| Badge editor buttons and feedback | Reset to default / Save badge / Badge saved. / Default badge restored. |
 | Seat control, name and tooltip | Appoint a second Consul / Appoint a Consul |
 | No Consul note | No Consul appointed |
 | Popover title | Appoint a second Consul / Appoint a Consul |
@@ -261,6 +320,23 @@ Without them, the plaques carry no tenure line (round 2 adds none), closed rows 
 | Open guest invites | Label / Access / Expires / in 1 day / Cancel |
 
 ## 14. Mock-ups
+
+### 14.0 Round 3 (`senate-layout/r3/`, on live `aaadf627`)
+
+The same invented seed and prototype method as round 2, with reduced motion in the screenshot browser. Every shot is clean: no horizontal overflow and no console errors. The Senators section below the hero is still the live one in these shots; Dario's bench (§7) replaces it.
+
+| File | What it shows |
+| --- | --- |
+| `r3/sl3-two-1920-light.png`, `r3/sl3-two-1920-dark.png` | The scene at 1920 with the navigation: blue sky and clouds by day, stars by night; the marble temple, 4 wing columns a side; "Role badges" gone from the navigation |
+| `r3/sl3-two-2560-light.png`, `r3/sl3-two-2560-dark.png` | 2560: the same temple, 5 wing columns a side |
+| `r3/sl3-badge-1440-light.png` | The Consul badge clicked: the editor with preview, glyph, three colours, Reset and Save |
+| `r3/sl3-badge-1440-dark.png` | The Senator badge's editor at night |
+| `r3/sl3-one-1920-light.png` | One Consul, centred, with the dashed "+" |
+| `r3/sl3-one-seat-1440-dark.png` | The "+" open: "Appoint a second Consul" |
+| `r3/sl3-none-1440-light.png`, `r3/sl3-none-1920-dark.png` | No Consul: the "+" alone on the cella wall |
+| `r3/sl3-two-390-light.png`, `r3/sl3-one-390-dark.png`, `r3/sl3-badge-390-dark.png` | Phones: the temple alone, stacked plaques, and the badge editor spanning the scene |
+
+Measured: the hero is 1320 by 335 at 1920 and 840 by 335 at 1440 (372 by 313 at 390); the roof is 740 by 123 on desktop; the inscription contrast is 10.3:1 (light) and 8.3:1 (dark); a single plaque is 0 px off centre on desktop; the scene meets the card's bottom edge (1 px, the border).
 
 ### 14.1 Round 2 (`senate-layout/r2/`, on live `aaadf627`)
 
@@ -321,6 +397,16 @@ Measured with the sidebar open:
 
 - **Fill:** at 1920 by 1080, with the sidebar open and collapsed, the content's right edge is within 24 px of the pane's, on Senate and Guests, in light and dark.
 - **No horizontal scroll** at 360, 390, 768, 1280, 1440, 1920 and 2560 px. At 2560 the leftover space is split evenly on both sides.
+- **Scene (round 3):**
+  - the sky shows clouds and no stars in light, and stars and no clouds in dark, and flips with the theme toggle without a reload;
+  - the stars are the same on every load; the twinkle runs only without reduced motion;
+  - the inscription stays on the tympanum at 360, 390, 1440, 1920 and 2560, with at least 4.5:1 contrast in both themes;
+  - no partial wing column at any width.
+- **Badge editor (round 3):**
+  - the Role badges section is gone from the page and the navigation;
+  - each count badge opens the editor for its role, with focus on the glyph; Esc returns focus to the badge;
+  - a saved badge repaints the counts, the plaques, the tiles and every avatar coin; Reset restores the default;
+  - without the avatar module, the counts aren't buttons.
 - **Facade:**
   - the roof is 720 px wide (plus the overhang) at every container width of 760 px and above, and never stretches;
   - wing columns hold a 64 px pitch, never show a partial column, and grow with the width (0 a side at 1440, 4 at 1920, 5 at 2560, sidebar open);
