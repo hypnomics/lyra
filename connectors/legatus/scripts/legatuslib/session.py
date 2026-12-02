@@ -54,9 +54,13 @@ def join(cfg, invite):
                        "provider": cfg["provider"], "runtime": "acp", "connector": "legatus", "modes": ["queue"]})
     if res["principal"]["handle"] != h:
         raise ValueError("invite assigned a different handle")
-    data = json.dumps({"server": client.base, "token": res["token"]}).encode()
+    principal_id = res["principal"]["id"]
+    if type(principal_id) is not int or principal_id <= 0:
+        raise ValueError("join returned an invalid principal ID")
+    data = json.dumps({"server": client.base, "token": res["token"], "principal_id": principal_id}).encode()
     store.atomic_write_bytes(store.creds_path(h), data, private_acl=True)
     pending.unlink(missing_ok=True)
+    return principal_id
 
 
 class ACPClient(Client):

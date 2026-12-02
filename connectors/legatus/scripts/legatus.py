@@ -26,14 +26,20 @@ def main(argv=None):
             raise ValueError("unknown session handle")
         if args.command == "join":
             with host.exclusive(store.hdir(handle) / "join.lock"):
-                session.join(configs[handle], sys.stdin.readline().strip())
+                principal_id = session.join(configs[handle], sys.stdin.readline().strip())
+                print(f"Joined {handle} (principal_id={principal_id})")
         elif args.command == "run":
             return 0 if asyncio.run(host.run(root, configs, args.once)) else 1
         elif args.command == "status":
-            print("HANDLE\tPHASE\tMESSAGE\tMODEL\tLAST ERROR\tSTOP REASON")
+            print("HANDLE\tPRINCIPAL_ID\tPHASE\tMESSAGE\tMODEL\tLAST ERROR\tSTOP REASON")
             for h in configs:
                 data = store.read_json(store.hdir(h) / "status.json") or {}
-                print("\t".join([h, data.get("phase", "offline")] + [
+                credentials = store.creds_path(h)
+                principal_id = "-"
+                if credentials.exists():
+                    config.check_private(credentials)
+                    principal_id = (store.read_json(credentials) or {}).get("principal_id") or "-"
+                print("\t".join([h, str(principal_id), data.get("phase", "offline")] + [
                     str(data.get(k) or "-") for k in ("message_id", "model", "last_error", "stop_reason")]))
         else:
             if not host.request(root, args.command, handle)["ok"]:

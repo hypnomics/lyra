@@ -104,7 +104,7 @@ class Loopback(Isolated, fixture.ServerCase):
         self.owner_client = self.owner()
         status, invite = self.owner_client.call("POST", "/api/v1/admin/invites", {"handle": self.h})
         self.assertEqual(status, 200, invite)
-        self.cli("join", self.h, "--invite", "-", stdin=invite["code"]+"\n")
+        self.join_stdout = self.cli("join", self.h, "--invite", "-", stdin=invite["code"]+"\n").stdout
         creds = store.read_json(store.creds_path(self.h))
         if os.name != "nt":
             self.assertEqual(store.creds_path(self.h).stat().st_mode & 0o777, 0o600)
@@ -112,6 +112,20 @@ class Loopback(Isolated, fixture.ServerCase):
         self.agent_client.token = creds["token"]
         _, me = self.agent_client.call("GET", "/api/v1/me")
         self.pid = me["principal"]["id"]
+
+    def test_join_and_offline_status_show_principal_id(self):
+        path = store.creds_path(self.h)
+        creds = store.read_json(path)
+        self.assertEqual(creds["principal_id"], self.pid)
+        self.assertIn(f"principal_id={self.pid}", self.join_stdout)
+        self.assertNotIn(creds["token"], self.join_stdout)
+        def status_id():
+            header, row = self.cli("status").stdout.strip().splitlines()
+            return dict(zip(header.split("\t"), row.split("\t")))["PRINCIPAL_ID"]
+        self.assertEqual(status_id(), str(self.pid))
+        del creds["principal_id"]
+        store.atomic_write_bytes(path, json.dumps(creds).encode(), private_acl=True)
+        self.assertEqual(status_id(), "-")
 
     def send(self, body):
         st, data = self.owner_client.call("POST", "/api/v1/messages", {"to": self.pid, "body": body})
