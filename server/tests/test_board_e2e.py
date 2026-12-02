@@ -3363,6 +3363,29 @@ class WiredBoardTests(unittest.TestCase):
       self.assertEqual(chrome.eval(expanded), 'senator')
       self.press(chrome, 'Escape', 'Escape', 27, '')
       chrome.wait_for("document.getElementById('badge-pop').hidden && document.activeElement === document.querySelector('.senate-count.is-senator')", timeout=3)
+      # A real board refresh (a message from another client) never moves the keyboard: the same badge node keeps focus
+      # (Jobs #4853, chris #4854, §15).
+      chrome.eval("(() => { window.__rc = 0; const o = window.renderConsul; window.__rc0 = document.activeElement;"
+                  " window.renderConsul = function () { window.__rc++; return o.apply(this, arguments); }; return true; })()")
+      self.board.agents['dario'].call('POST', f'/api/v1/conversations/{self.board.project_conv}/messages', {'body': 'a refresh after Esc'})
+      chrome.wait_for("window.__rc > 0", timeout=8)
+      time.sleep(0.3)
+      self.assertTrue(chrome.eval("document.activeElement === window.__rc0 && window.__rc0.isConnected"
+                                  " && window.__rc0.matches('.senate-count.is-senator')"), 'the refresh kept focus on the same badge')
+      # A hovered badge's tooltip stays open through a refresh, not even one frame hidden (john #4888): same node, same tip.
+      pt = chrome.eval("(() => { const r = document.querySelector('.senate-count.is-consul').getBoundingClientRect();"
+                       " return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()")
+      chrome.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': pt['x'], 'y': pt['y'], 'button': 'none'})
+      chrome.wait_for("!document.getElementById('lyra-tip').hidden && document.getElementById('lyra-tip').textContent === 'Edit the Consul badge'", timeout=3)
+      chrome.eval("(() => { window.__rc = 0; window.__hov = document.querySelector('.senate-count.is-consul'); window.__tipHid = false;"
+                  " new MutationObserver(() => { if (document.getElementById('lyra-tip').hidden) window.__tipHid = true; })"
+                  ".observe(document.getElementById('lyra-tip'), { attributes: true, attributeFilter: ['hidden'] }); return true; })()")
+      self.board.agents['dario'].call('POST', f'/api/v1/conversations/{self.board.project_conv}/messages', {'body': 'a refresh under the pointer'})
+      chrome.wait_for("window.__rc > 0", timeout=8)
+      time.sleep(0.3)
+      self.assertTrue(chrome.eval("window.__hov.isConnected && window.__hov === document.querySelector('.senate-count.is-consul')"
+                                  " && !window.__tipHid && !document.getElementById('lyra-tip').hidden"), 'the hovered badge and its tooltip survive the refresh')
+      chrome.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': 5, 'y': 880, 'button': 'none'})
       # With a picker's list open, a press on plain stonework (a wing) closes list and popover and returns focus to the
       # opener (john #4775): the badge editor, then the seat popover.
       chrome.eval("document.querySelector('.senate-count.is-consul').click(), true")
@@ -3449,11 +3472,15 @@ class WiredBoardTests(unittest.TestCase):
       chrome.wait_for("document.getElementById('senator-form').hidden && document.activeElement === document.getElementById('senator-add')", timeout=3)
       # A board refresh rebuilds the counts, the "+", Dismiss and the Senators bench; focus stays on the same control
       # (jobs #4849: it used to drop to <body>, so Esc's return to a badge could be lost to a refresh).
+      # The counts and the "+" are updated in place (the same node); Dismiss and the Senators bench are rebuilt and
+      # focus returns to the same control.
       kept = {}
       for sel in ('.senate-count.is-senator', '.senate-count.is-consul', '#seat-add', '#senate-status .consul-dismiss', '#senator-add'):
         kept[sel] = chrome.eval(f"(() => {{ document.querySelector('{sel}').focus(); const was = document.activeElement;"
-                                f" renderSenate(); return document.activeElement !== was && document.activeElement === document.querySelector('{sel}'); }})()")
-      self.assertEqual(kept, {k: True for k in kept}, 'each control was rebuilt and got focus back')
+                                f" renderSenate(); const now = document.activeElement;"
+                                f" return now === document.querySelector('{sel}') ? (now === was ? 'same node' : 'refocused') : 'lost'; }})()")
+      self.assertEqual(kept, {'.senate-count.is-senator': 'same node', '.senate-count.is-consul': 'same node', '#seat-add': 'same node',
+                              '#senate-status .consul-dismiss': 'refocused', '#senator-add': 'refocused'})
       # Appoint Senator is a native button inside a list item.
       self.assertEqual(self.ax_role(chrome, '#senator-add'), 'button')
       self.assertEqual(self.ax_role(chrome, '.senator-add-item'), 'listitem')

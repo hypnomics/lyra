@@ -7095,7 +7095,7 @@ function keepFocusIn(box) {
 
 function renderConsul() {
   const restoreFocus = keepFocusIn($('senate-title').closest('section'));
-  const box = clear($('senate-status'));
+  const box = $('senate-status');
   const consuls = boardConsuls();
   const multi = Array.isArray(S.board.consuls);
   const seats = multi ? CONSUL_SEATS : 1;
@@ -7116,9 +7116,18 @@ function renderConsul() {
   const seatAdd = () => h('button', { type: 'button', id: 'seat-add', class: 'seat-add', 'data-focus': 'seat-add', 'aria-label': seatName, 'data-tip': seatName,
     'aria-haspopup': 'dialog', 'aria-controls': 'seat-pop', 'aria-expanded': String(POP.open === 'seat'),
     onclick: (ev) => togglePop('seat', ev.currentTarget) }, icon('plus', 16));
-  if (!consuls.length) box.append(h('div', { class: 'seat-empty' }, seatAdd(), h('span', { class: 'seat-empty-note', text: 'No Consul appointed' })));
-  else if (!full) box.append(h('div', { class: 'seat-solo' }, plaque(consuls[0]), seatAdd()));
-  else consuls.forEach((c, i) => { if (i) box.append(senatePillar()); box.append(plaque(c)); });
+  // With the same number of seats filled, a refresh replaces only the plaques: the "+" keeps its node, and with it any
+  // focus or hover (chris #4854). A change in filled seats rebuilds the hall.
+  const shape = `${consuls.length}/${seats}`;
+  const old = [...box.querySelectorAll('.consul-seat')];
+  if (box.dataset.shape === shape && old.length === consuls.length) old.forEach((el, i) => el.replaceWith(plaque(consuls[i])));
+  else {
+    clear(box);
+    box.dataset.shape = shape;
+    if (!consuls.length) box.append(h('div', { class: 'seat-empty' }, seatAdd(), h('span', { class: 'seat-empty-note', text: 'No Consul appointed' })));
+    else if (!full) box.append(h('div', { class: 'seat-solo' }, plaque(consuls[0]), seatAdd()));
+    else consuls.forEach((c, i) => { if (i) box.append(senatePillar()); box.append(plaque(c)); });
+  }
   // The lede is visually hidden (§5) but keeps its copy for screen readers and tests.
   $('senate-lede').textContent = (multi
     ? 'Up to two admitted agents serve together as Co-Consuls. '
@@ -7150,20 +7159,30 @@ function renderConsul() {
   restoreFocus($('senate-status'));
 }
 
+// The two badges are updated in place, so a board refresh never moves the keyboard or flickers a hovered tooltip
+// (chris #4854, Jobs #4853, §15). One is rebuilt only when it changes kind (button or plain badge); its coin repaints
+// with setRoleBadges like any other.
 function renderSenateCounts(consulCount) {
-  const box = clear($('senate-counts'));
+  const box = $('senate-counts');
   const senators = (S.board.senators || []).filter((x) => x.role !== 'consul').length;
   const editable = badgesEnabled();
   for (const [role, n, one, many] of [['consul', consulCount, 'Consul', 'Consuls'], ['senator', senators, 'Senator', 'Senators']]) {
-    const coin = MOD.av && MOD.av.roleMark ? MOD.av.roleMark(role) : null;
-    if (coin) coin.removeAttribute('data-tip');
-    const kids = [coin, h('span', { class: 'senate-count-n tnum', text: String(n) })];
+    let el = box.querySelector(`.senate-count.is-${role}`);
+    if (!el || (el.tagName === 'BUTTON') !== editable) {
+      const coin = MOD.av && MOD.av.roleMark ? MOD.av.roleMark(role) : null;
+      if (coin) coin.removeAttribute('data-tip');
+      const kids = [coin, h('span', { class: 'senate-count-n tnum' })];
+      const fresh = editable
+        ? h('button', { type: 'button', class: `senate-count is-${role}`, 'data-focus': `count-${role}`, 'data-tip': `Edit the ${one} badge`,
+          'aria-haspopup': 'dialog', 'aria-controls': 'badge-pop', onclick: (ev) => openBadgeEditor(role, ev.currentTarget) }, ...kids)
+        : h('span', { class: `senate-count is-${role}`, role: 'img' }, ...kids);
+      if (el) el.replaceWith(fresh); else box.append(fresh);
+      el = fresh;
+    }
     const label = `${n} ${n === 1 ? one : many}`;
-    box.append(editable
-      ? h('button', { type: 'button', class: `senate-count is-${role}`, 'data-focus': `count-${role}`, 'aria-label': `${label}. Edit the ${one} badge`,
-        'data-tip': `Edit the ${one} badge`, 'aria-haspopup': 'dialog', 'aria-controls': 'badge-pop',
-        'aria-expanded': String(POP.open === 'badge' && POP.role === role), onclick: (ev) => openBadgeEditor(role, ev.currentTarget) }, ...kids)
-      : h('span', { class: `senate-count is-${role}`, role: 'img', 'aria-label': label }, ...kids));
+    el.querySelector('.senate-count-n').textContent = String(n);
+    el.setAttribute('aria-label', editable ? `${label}. Edit the ${one} badge` : label);
+    if (editable) el.setAttribute('aria-expanded', String(POP.open === 'badge' && POP.role === role));
   }
 }
 
