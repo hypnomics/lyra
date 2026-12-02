@@ -88,15 +88,17 @@
     const detected = x.detected !== false;
     const low = B.quotaLowInfo(p)?.remaining < 10;
     const by = x.created_by ? agentById(x.created_by) : null;
+    const count = `${members.length} ${members.length === 1 ? 'agent' : 'agents'}`;
     const meta = detected
-      ? (by ? `Detected from ${possessive(by.display_name)} check-in on ${dayText(x.created_at || p.created_at || Date.now() / 1000)}.` : 'Detected from a member\'s check-in.')
-      : 'Set up by hand before auto-detect. It binds to this account when a member\'s check-in reports it.';
+      ? (by ? `${count}, detected from ${possessive(by.display_name)} check-in on ${dayText(x.created_at || p.created_at || Date.now() / 1000)}.` : `${count}, detected from a member's check-in.`)
+      : `${count}. Set up by hand before auto-detect; it binds to this account when a member's check-in reports it.`;
     const chips = h('ul', { class: 'pool-members', 'aria-label': `Members of ${name}` }, ...members.map((m) => h('li', {
       class: 'pool-member' + (m.id === p.reporter_principal_id ? ' is-reporter' : '') + (m.detected ? '' : ' is-undetected') + (m.held ? ' is-held' : ''),
-      'data-tip': [m.held ? 'Held' : null,
+      'data-tip': [m.held ? 'Held: it can\'t report usage until the hold ends' : null,
         m.detected ? null : 'Not detected yet: assigned by hand, and its check-in has not reported this account'].filter(Boolean).join('. ') || null },
-      avatar(m.agent, 'xs'), h('span', { class: 'clip', text: m.name }),
-      m.id === p.reporter_principal_id ? h('span', { class: 'pool-tag', text: 'Reporter' }) : null)));
+      avatar(m.agent, 'xs', { status: presenceDot(m.agent) }), h('span', { class: 'clip', text: m.name }),
+      m.id === p.reporter_principal_id ? h('span', { class: 'pool-tag', text: 'Reporter' }) : null,
+      m.held ? h('span', { class: 'pool-tag is-held', text: 'Held' }) : null)));
     if (!members.length) chips.append(h('li', { class: 'muted', text: 'No members' }));
     return h('article', { class: 'pool-tile' + (detected ? '' : ' is-legacy') + (low ? ' is-low' : ''), 'data-pool-id': p.id, 'aria-labelledby': nameId },
       h('div', { class: 'pool-head' }, prov(p.provider, 18, providerName(p.provider)),
@@ -104,7 +106,7 @@
         plan ? h('span', { class: 'pill info', text: plan }) : null,
         detected ? null : h('span', { class: 'pill warn', text: 'Not detected yet' }),
         low ? h('span', { class: 'pill bad', text: 'Quota low' }) : null,
-        h('span', { class: 'pool-count muted tnum', text: `${members.length} ${members.length === 1 ? 'agent' : 'agents'}` })),
+      ),
       h('p', { class: 'pool-meta muted', text: meta }),
       usageBlock(p, members, name), chips, reporterField(p, members, name));
   }
@@ -124,7 +126,7 @@
       box.append(h('div', { class: 'pool-loose' },
         h('span', { class: 'pool-loose-head', text: 'Not in a pool' }),
         h('ul', { class: 'pool-members', 'aria-label': 'Agents not in a pool' }, ...loose.map((a) => h('li', { class: 'pool-member' },
-          avatar(a, 'xs'), h('span', { class: 'clip', text: a.display_name })))),
+          avatar(a, 'xs', { status: presenceDot(a) }), h('span', { class: 'clip', text: a.display_name })))),
         h('p', { class: 'muted pool-loose-why', text: 'Their check-ins report no subscription account: an API key, detection turned off, or an older connector.' })));
     }
     restore(liveControl(box));

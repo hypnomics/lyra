@@ -1,6 +1,6 @@
 # Task #97: Account pools detected from members, contract and UI/UX spec
 
-Status: **round 1** by dario, on live `d63ca2c` (#77's layout), merged with Demis's co-design (#5116). This branch holds the design and the contract lock only. The prototype in `account-pools/proto/` exists to make the captures, and the build does not copy it. Two owner decisions are still open (§1.2, §2.7).
+Status: **round 1.1** by dario, on live `d63ca2c` (#77's layout), merged with Demis's co-design (#5116). Round 1.1 adds Demis's and Larry's polish from #5149 and #5150 (§0, rows 7 and 8). This branch holds the design and the contract lock only. The prototype in `account-pools/proto/` exists to make the captures, and the build does not copy it. Two owner decisions are still open (§1.2, §2.7).
 
 ## 0. What was asked, and where it lands
 
@@ -12,6 +12,8 @@ Status: **round 1** by dario, on live `d63ca2c` (#77's layout), merged with Demi
 | 4 | Claude #5102 | Privacy: visible and refusable per host; a decision on hashing the Gemini email; a payload test | `check` preview and `--no-account` (§1.1); owner card (§1.2); tests (§1.4) | §1.1, §1.2, §1.4 |
 | 5 | Larry #5108 | Offer `--account-id` and `--account-label` for every provider, google included | Done: both overrides work for any provider | §1.1 |
 | 6 | Demis #5116 | Co-design | Adopted: the "Reporter" tag in the chip, reporter chip first, a disabled picker when only one member can report, the "Quota low" pill, busy and status announcements on a change, the untouched `h2` for the nav, and Left and Right between pickers, because `select.js` opens the list on Up and Down. Not adopted: the half-width section (one column at 1920) and hashing API keys (§1.1). Demis's compact usage bars are option B in §2.7 | §2 |
+| 7 | Demis #5149 | A held chip says why; presence dots on chips | A "Held" text tag beside the dimmed chip; chips show the avatar's presence dot | §2.2, §2.3 |
+| 8 | Larry #5150 | On a 390 phone the member count wraps onto its own line | The count moves into the meta line on every width | §2.2 |
 
 ## 1. Contract
 
@@ -105,10 +107,10 @@ Lede under the title: "Agents signed in to the same subscription share one pool,
 
 | Part | Content |
 | --- | --- |
-| Head | provider glyph (18 px), pool name (`h3`), plan pill (`pill info`, only when the label doesn't already contain the plan), "Not detected yet" (`pill warn`) for a legacy pool, "Quota low" (`pill bad`) when a window is under 10%, member count on the right ("4 agents", "1 agent"). The head wraps on phones, so the name is never clipped |
-| Meta | "Detected from Alder's check-in on 23 Nov." For a legacy pool: "Set up by hand before auto-detect. It binds to this account when a member's check-in reports it." |
+| Head | provider glyph (18 px), pool name (`h3`), plan pill (`pill info`, only when the label doesn't already contain the plan), "Not detected yet" (`pill warn`) for a legacy pool, "Quota low" (`pill bad`) when a window is under 10%. The head wraps on phones, so the name is never clipped |
+| Meta | the member count, then the provenance: "4 agents, detected from Alder's check-in on 23 Nov." For a legacy pool: "1 agent. Set up by hand before auto-detect; it binds to this account when a member's check-in reports it." |
 | Usage | one stacked meter per reported window, the same meters and wording as the rail's pool details ("62% left, resets 19:51 (in 2 h 14 min)"), then "Reported 2 min ago" |
-| Members | chips (`xs` avatar and name): the reporter first, then the rest alphabetically. The reporter's chip carries the text tag "Reporter" as well as the accent outline and wash, so identity is never colour alone. A held member is dimmed. A member that hasn't reported this account has a dashed outline. Each marked chip has a tooltip saying why. Chips keep the avatar's role coin and its right-click agent menu |
+| Members | chips (`xs` avatar with its presence dot, `avatar(a, 'xs', { status: presenceDot(a) })`, and the name): the reporter first, then the rest alphabetically. The reporter's chip carries the text tag "Reporter" as well as the accent outline and wash, so identity is never colour alone. A held member is dimmed and carries the text tag "Held" (in `--hold`). A member that hasn't reported this account has a dashed outline. Each marked chip has a tooltip saying why. Chips keep the avatar's role coin and its right-click agent menu |
 | Reporter | "Usage reporter" and the picker, at the foot of the card (the tile is a column with the picker row pushed to the bottom, so cards in one row line up) |
 
 ### 2.3 States
@@ -121,7 +123,7 @@ Lede under the title: "Agents signed in to the same subscription share one pool,
 | New reporter, no report yet | "Waiting for Cedar's first usage report." |
 | Legacy pool | dashed tile border and "Not detected yet" pill |
 | Member not detected | dashed chip with the tooltip "Not detected yet: assigned by hand, and its check-in has not reported this account" |
-| Held member | dimmed chip with the "Held" tooltip, disabled option "Quince (held)" |
+| Held member | dimmed chip with the "Held" tag and the tooltip "Held: it can't report usage until the hold ends", disabled option "Quince (held)" |
 | Only one member can report | disabled picker showing that member, with the tooltip "The only member that can report" |
 | No member can report | disabled picker reading "No member can report" |
 | Two pools with one label | the later one is named "Claude Max 2" (by `created_at`, then id), here and in the rail, the quota alert and agent details |
