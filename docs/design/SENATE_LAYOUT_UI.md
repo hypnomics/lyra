@@ -84,8 +84,9 @@ Status: **round 6**: smooth limestone, William's pick (#4260) among three stones
 ## 3. Canvas and columns (both pages)
 
 - **Container:** `.pane-admin` gets `container-type: inline-size`. Container queries already exist in `app.css`, for `.rail-agents` and `.servers-list`.
-- **Width:** `.admin-wrap` becomes `width: 100%; max-width: min(100%, 1680px); margin-inline: auto; padding-inline: clamp(.75rem, 1.8vw, 1.5rem)`.
-  - At 1920 the pane is filled. Only on panes wider than 1680 px (2560 px screens) is the leftover space split evenly on both sides.
+- **Width:** `.admin-wrap` becomes `width: 100%; max-width: min(100%, 2000px); margin-inline: auto; padding-inline: clamp(.75rem, 1.8vw, 1.5rem)`.
+  - The cap was 1,680 px in round 1; QA on the build (Jobs #4670) found it left 131 px blank at 1920 with the sidebar collapsed, against §15. It's now 2,000 px (chris, after claude #4672).
+  - Measured panes (sidebar open / collapsed): 1524 / 1896 at 1920, 1652 / 2024 at 2048, 2164 / 2536 at 2560. So 1920 fills to the padding in both states, and at 2560 the leftover space is split evenly on both sides in both states.
   - Ledes are capped at 72ch.
 - **Tracks:**
 
