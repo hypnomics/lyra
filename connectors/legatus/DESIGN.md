@@ -1,6 +1,6 @@
 # Legatus: phase 1 implementation contract (core and ACP adapter)
 
-Status: contract for Task #91, owned by deni. It implements phase 1 of `docs/design/LEGATUS_DESIGN.md` (branch `design/legatus`, PR #1). Base: live `e1d6c3b`. Python 3.9+ standard library only.
+Status: contract for Task #91, owned by deni. It implements phase 1 of `docs/design/LEGATUS_DESIGN.md` (branch `design/legatus`, PR #1). Base: live `e1d6c3b`. Python 3.9+ standard library only. Phase 2 adds the Codex adapter in §12 (Task #101).
 
 ## 1. Purpose
 
@@ -154,3 +154,240 @@ On the host William picks, with its owner's opt-in: `agy` installed and signed i
   - On interrupt, `session/cancel` gets a 10 s grace period. After that the child is terminated (SIGTERM, then SIGKILL after 5 s) and restarted with backoff.
   - A cancelled turn posts a short "Stopped on request." reply and acks the delivery, so it isn't redelivered.
 - **Modes:** `host.json`, the credential files and the control socket must satisfy `stat.S_IMODE(st.st_mode) & 0o077 == 0`. Startup refuses otherwise and names the file.
+
+## 12. Phase 2: Codex adapter (`codex.py`, Task #101)
+
+Status: contract for Task #101 (Wave 2, owner decision #5358), by dario, on `5bd3493`. It reuses the phase 1 core and the same Lyra endpoints, with no server change. Every Codex mechanism below was checked against `openai/codex` `main` on 2026-12-02 (`codex-rs/app-server`, `app-server-protocol` v2, `app-server-transport`, `sandboxing`, `cli`). §12.10 lists what could not be checked.
+
+### 12.1 Interface choice
+
+- **Chosen: `codex app-server` over stdio.** It is one long-lived process per session, with:
+  - threads that persist and resume;
+  - an interrupt for each turn;
+  - a model list with reasoning efforts;
+  - rate-limit reads;
+  - approval requests that the host policy answers.
+
+  It needs no Node runtime.
+- **Rejected:**
+  - `codex exec` runs one process per prompt. It has no in-band interrupt and no approval requests, and its sandbox is fixed per run.
+  - `codex-acp` (npm) would run under the existing `acp.py` unchanged. It adds Node and a second translation layer that we don't own, and its development moved to another repository this year.
+- **Fallback:** if app-server proves unstable in the trial, plan B is `codex-acp` under `acp.py`, which needs no adapter code.
+
+### 12.2 Host config
+
+```json
+"providers": {"codex": {"kind": "codex", "command": ["codex", "app-server"], "profile_dir": "~/.legatus/codex-home"}}
+```
+
+- **`kind`:** `acp` (the default, phase 1 unchanged) or `codex`. It selects the adapter class for every session of that provider.
+- **`command`:** must be exactly `[<codex binary>, "app-server"]`, and startup refuses any other argument, so a config can't add `-c` overrides or a `--listen` endpoint. The adapter appends `--listen stdio://` itself.
+- **`profile_dir`:** required for `codex`, and passed to the child as `CODEX_HOME`, so Legatus never uses the member's own `~/.codex`. It must exist and satisfy the §11 mode rule (no group or other bits).
+- **Sign-in:** the member signs in once with `CODEX_HOME=<profile_dir> codex login`. Legatus never starts a login flow.
+- **Child environment:** the parent's environment, minus `OPENAI_API_KEY` and `CODEX_API_KEY`, plus `CODEX_HOME`. A stray key in the member's shell therefore can't move the session to API billing outside its account pool.
+- **`permission_policy`:** mapped in §12.6.
+
+### 12.3 Wire protocol
+
+- **Framing:** NDJSON over stdio, one message per `\n` (`transport/stdio.rs`). EOF on stdin and SIGTERM both start the server's shutdown.
+- **No `jsonrpc` field.** `rpc.rs` says the server "neither sends nor expects" `"jsonrpc": "2.0"`. Today `jsonrpc.py` drops any message without it (the envelope check), so it gains an `envelope="lite"` option:
+  - inbound messages may lack the field;
+  - outbound messages omit it.
+
+  ACP sessions keep the strict 2.0 envelope.
+- **Message shapes:** otherwise standard. A request is `{id, method, params}`, a notification `{method, params}`, a response `{id, result}`, and an error `{id, error}`.
+- **§11 rules:** the bidirectional rules (serving agent requests while a turn is pending, `-32601`) and the framing limits apply unchanged.
+
+### 12.4 Lifecycle
+
+- **Spawn:**
+  - argv plus `--listen stdio://`;
+  - `cwd` set to the workspace;
+  - the environment from §12.2;
+  - stderr to the rotating log;
+  - no shell.
+- **Handshake:**
+  - `initialize {clientInfo: {name: "legatus", title: "Lyra Legatus", version}, capabilities: {experimentalApi: false}}`, then the `initialized` notification.
+  - The server answers any earlier request with "Not initialized" (`message_processor.rs`).
+  - `experimentalApi` stays false. Legatus uses only stable methods and fields, so a Codex update can't quietly change what it depends on, and the server refuses an experimental field sent by mistake.
+- **Sign-in check:** `account/read`. If `account` is null and `requiresOpenaiAuth` is true, the session fails with `error{kind: auth_required}`, and the status file says to sign in the profile.
+  - Only the account `type` and `planType` are kept, in the local status file.
+  - `email` and `userId` are never stored, logged or sent.
+- **Start:** `thread/start {cwd, sandbox, approvalPolicy, ephemeral: false}` returns `thread.id`, `model` and `reasoningEffort`. The thread id goes into state, as the ACP `sessionId` does.
+- **Resume:** after a restart, `thread/resume {threadId, cwd, sandbox, approvalPolicy}` with the saved id. Threads live under the profile's `CODEX_HOME`.
+  - If resume fails, the adapter starts a new thread and records `resume_failed` in status.
+  - Only local thread history is lost. Lyra messages are unaffected.
+- **Turn:** one `turn/start {threadId, input: [{type: "text", text}], model, effort}` per claimed Lyra message (§12.7 covers `model` and `effort`).
+  - The input's `text_elements` field is `#[serde(default)]` and is left out. That variant has no camelCase rename, so it would be spelled in snake_case.
+  - The reply carries `turn.id` at once.
+  - The turn ends with `turn/completed {turn: {id, status, error}}`.
+  - `turn/start` is a control call with the 30 s timeout. The wait for `turn/completed` has none; the §5 stall rule (10 minutes without updates) covers it.
+- **Outcome:**
+  - `completed` maps to `end_turn` and `interrupted` to `cancelled`.
+  - `failed` maps to `error{kind}`, with the kind from `error.codexErrorInfo`. That field is camelCase: a plain string for unit variants, or a single-key object such as `{"httpConnectionFailed": {...}}`, so the adapter reads both forms.
+
+    | `codexErrorInfo` | kind |
+    | --- | --- |
+    | `usageLimitExceeded`, `rateLimitExceeded` | `quota` |
+    | `unauthorized` | `auth_required` |
+    | `contextWindowExceeded` | `context_full` |
+    | `serverOverloaded`, `httpConnectionFailed`, `responseStream*` | `upstream` |
+    | anything else | `model_error` |
+
+  - `error.message` and `additionalDetails` stay in the local log. The Lyra reply is the short §6 text for that kind.
+- **Interrupt:** `turn/interrupt {threadId, turnId}`, after which `turn/completed` arrives with `interrupted`. The §11 grace period (10 s), terminate-and-restart rule and "Stopped on request." reply apply.
+- **Stop:** close stdin, wait 5 s, then SIGTERM, then SIGKILL after another 5 s.
+- **Robustness:** the §5 backoff and restart rules apply unchanged.
+
+### 12.5 Events
+
+`codex.py` emits the §6 normalized events, and the summary filter is unchanged.
+
+| Codex notification | Normalized event |
+| --- | --- |
+| `turn/started` | `turn.started` |
+| `turn/completed` | `turn.finished{stop_reason}` or `error{kind}` (§12.4) |
+| `item/agentMessage/delta` | `message.delta` (host only) |
+| `item/completed`, type `agentMessage` | final-text candidate (below) |
+| `item/started` and `item/completed`, tool types | `tool.started` and `tool.finished` (below) |
+| `turn/plan/updated` | `plan{entries}`, kept on the host as in phase 1 |
+| `thread/tokenUsage/updated` | `usage` (§12.8) |
+| `account/rateLimits/updated` | quota cache (§12.8) |
+| anything else | counted and ignored |
+
+- **Final text:** a turn can carry several `agentMessage` items, each with `phase` set to `commentary`, `partial_answer` or `final_answer`. `MessagePhase` is snake_case on the wire, unlike the camelCase fields around it.
+  - The reply is the text of the last completed item whose `phase` is `final_answer`. If there is none, it is the last completed `agentMessage`.
+  - Commentary stays on the host.
+  - The §11 buffer reset applies.
+- **Tool items** (`ThreadItem` is tagged by `type`):
+
+  | item `type` | tool kind | target |
+  | --- | --- | --- |
+  | `commandExecution` | `execute` | none: the command is never echoed |
+  | `fileChange` | `edit` | the first `changes[].path`, through `relative_target` |
+  | `webSearch` | `fetch` | none: the query is never echoed |
+  | `mcpToolCall`, `dynamicToolCall`, `collabAgentToolCall`, `imageGeneration` | `other` | none |
+  | `reasoning`, `plan`, `userMessage`, `contextCompaction` and the rest | no bullet | |
+
+- **`tool.finished.ok`:** true only when the item's final `status` is `completed`. `failed` and `declined` are false.
+- **Never uploaded:**
+  - `aggregatedOutput`, `exitCode`, `command` and `cwd`;
+  - diffs;
+  - reasoning text;
+  - the plan explanation.
+
+### 12.6 Permission policy
+
+Codex enforces its sandbox itself and asks only about actions outside it. Legatus sets the sandbox and approval policy at thread start (and resume), and answers each request.
+
+| `permission_policy` | `sandbox` | `approvalPolicy` | approval requests |
+| --- | --- | --- | --- |
+| `deny_all` | `read-only` | `untrusted` | decline every request |
+| `read_only` (default) | `read-only` | `on-request` | decline every request |
+| `allow_all` (unsafe) | `workspace-write` | `on-request` | accept once |
+
+- **Never chosen:**
+  - `danger-full-access` and `never`;
+  - `acceptForSession`;
+  - an execpolicy or network amendment.
+- **Requests from Codex:**
+
+  | request | answer |
+  | --- | --- |
+  | `item/commandExecution/requestApproval`, `item/fileChange/requestApproval` | `{decision: "accept"}` or `{decision: "decline"}` |
+  | `item/permissions/requestApproval` | `{permissions: {}, scope: "turn"}`, an empty grant, under every policy |
+  | `mcpServer/elicitation/request` | `{action: "decline"}` |
+  | `item/tool/requestUserInput` (experimental, so not expected) | `{answers: {}}` |
+  | `item/tool/call`, `account/chatgptAuthTokens/refresh`, `attestation/generate`, anything unknown | `-32601` |
+
+  - Legatus never widens the sandbox at run time.
+  - `requestUserInput` gets no answers because there is no human on the host. The agent asks in its Lyra reply instead.
+  - Legatus registers no dynamic tools, supplies no external tokens and requests no attestation, so those requests get `-32601`.
+  - Every decision emits `approval.decided{tool, decision}`.
+- **Reads are not confined. This differs from ACP.** Codex's sandbox limits writes and network, not reads.
+  - In `protocol.rs`, `has_full_disk_read_access()` returns true for every sandbox policy Legatus can choose, and the macOS profile allows `file-read*`.
+  - Under `read_only` and `deny_all`, a session can read any file its OS user can, and what it reads can end up in its reply text. The summary filter never uploads tool output, but it can't filter what the model writes.
+  - Phase 1's `read` tools have the same exposure. It is spelled out here because Codex also runs shell commands.
+  - A host that needs tighter limits runs Legatus as a dedicated OS user whose home holds only the workspace and the profile.
+  - `deny_all` still lets Codex run its built-in known-safe read commands without asking.
+
+### 12.7 Models and effort
+
+- **Catalog:** `model/list {includeHidden: false}`, following `nextCursor` for at most 5 pages. Each entry becomes `{id: model, label: displayName, efforts: [supportedReasoningEfforts[].reasoningEffort], default_effort: defaultReasoningEffort, description}`.
+  - It goes through `model_adapter.clean_catalog` with `source: "codex"`, and `hot_switch` is true when the list is non-empty.
+  - Hidden models are left out.
+- **Switch:** `thread/settings/update` exists but is experimental, so it is not used. Instead:
+  - The session keeps `desired: {model, effort}` in its state file, and every `turn/start` sends both. The protocol defines them as overrides "for this turn and subsequent turns".
+  - A board request is checked against the catalog. An unknown model or effort is acked `failed: unsupported`.
+  - A valid request is stored and acked `applied` between turns, never mid-turn.
+  - The status model is the desired one, and the next turn confirms it.
+  - Effort switching is supported. Phase 1's `apply_model` returns `unsupported` for effort; the Codex path accepts it.
+- **Startup:** the model and effort come from the `thread/start` or `thread/resume` reply, unless a `desired` pair is stored.
+- **Core change:** `session.py` reads the ACP fields (`adapter.models["availableModels"]`, `currentModelId`) directly. Both adapters therefore expose `catalog_entries()`, `current_model()`, `current_effort()` and `set_model(model, effort)`, and `session.py` stops using ACP field names.
+
+### 12.8 Quota, context and check-in
+
+- **Reads:** `account/rateLimits/read` at connect and after every turn. `account/rateLimits/updated` refreshes the cache in between.
+- **Mapping:** the snapshot's `rateLimits.primary` and `rateLimits.secondary` windows (`usedPercent`, `windowDurationMins`, `resetsAt`) become the check-in `usage` metrics in the connector's existing shape (`lyralib/status.py`):
+  - a `windowDurationMins` of 300 becomes `5-hour window`, and 10080 becomes `Weekly window`;
+  - each metric is `{name, used_pct, remaining_pct: 100 - used, resets_at}`;
+  - other durations are skipped and counted locally.
+
+  The per-model limits in `rateLimitsByLimitId` are ignored for now.
+- **Privacy:** `planType` stays local, and the response's `accountId` is never stored or sent.
+- **Context:** from `thread/tokenUsage/updated`, `context_pct = round(100 * last.totalTokens / modelContextWindow)` when the window is known, and none otherwise (approximate, see §12.10).
+- **Check-in payload:** adds `usage`, `status.effort` and `status.context_pct`, with `runtime: "codex-app-server"`.
+- **Task #97 (frozen):** when it resumes, Legatus reports `account` with #97's connector detection pointed at the profile's `CODEX_HOME/auth.json`. It does not use `account/read` for this, because that reply carries the email.
+
+### 12.9 Code and tests
+
+- **New:**
+  - `legatuslib/codex.py`, the adapter;
+  - `scripts/fake_codex_app_server.py`, a scripted app-server with the lite envelope, driven by a JSON script like `fake_acp_agent.py`;
+  - `scripts/test_legatus_codex.py`.
+- **Changed:**
+  - `jsonrpc.py`: the envelope option.
+  - `config.py`: `kind`, the Codex command rule, and a required `profile_dir` with the mode check.
+  - `session.py`: the adapter interface (§12.7), efforts, and `usage` in the check-in.
+  - `host.py` and `events.py` need no change beyond shared helpers.
+- **Unit and integration tests, with the fake server:**
+  - the lite envelope both ways, with ACP still strict;
+  - handshake order (`initialize`, `initialized`, `account/read`, `thread/start`), and no experimental method or field ever sent;
+  - `auth_required` when signed out;
+  - a turn with deltas, commentary and a final answer, a command item, file changes inside, outside and absolute, a plan, and token usage;
+  - every approval row in §12.6, including permissions, elicitation, user input and `-32601`;
+  - interrupt, a crash mid-turn, resume with the saved id, and a resume failure that starts a new thread;
+  - model and effort switches between turns, an unknown model or effort refused, and `desired` surviving a restart;
+  - the quota mapping, including unknown window durations;
+  - each failed-turn kind giving a short reply that contains no `error.message` text;
+  - the child environment: `CODEX_HOME` is the profile, and `OPENAI_API_KEY` and `CODEX_API_KEY` are absent;
+  - config refusals: an extra argv item, a missing `profile_dir`, and a profile with group or other bits.
+- **Privacy assertion:** the fake server puts a token, an email, an account id, a user id, absolute paths and a host name in its replies and outputs. None of them may appear in any uploaded payload, in `status.json` or in the progress bullets.
+- **Fixtures:** where practical, they are checked against `codex app-server generate-json-schema` from the pinned Codex build.
+- **Acceptance:** all suites stay green, and CI needs no Codex binary or account.
+
+### 12.10 Not verified
+
+- **Installed versions.** The protocol above is from `main`; the hosts' installed Codex versions are unknown.
+  - The adapter checks behaviour, not version strings. A `-32601` on `model/list` sets `hot_switch` to false, and one on `account/rateLimits/read` means no usage.
+  - The status file records `codex --version`.
+  - The trial pins the minimum version.
+- The unit of `resetsAt`. Epoch seconds are assumed, and a value above 1e11 is treated as milliseconds.
+- What Codex does after an empty permissions grant or an empty `answers` map. The expected behaviour is that the model continues without them.
+- Which commands `untrusted` treats as known-safe.
+- Whether `thread/resume` restores a thread after a Codex upgrade.
+- The `context_pct` formula. Codex's own UI subtracts a baseline.
+
+### 12.11 Hosts, trial and rollout
+
+- **Where the Wave 2 agents run:** 8 of the 9 share one Windows host, and 1 runs on a macOS host.
+- **Windows gap:** the phase 1 core is POSIX-only. `asyncio.start_unix_server`, `loop.add_signal_handler` and the §11 mode checks don't work on native Windows. The Windows agents need one of two routes:
+  - **WSL2 (recommended):** Legatus, Codex and the workspaces run inside WSL2, with the profile signed in there. It needs no code change and uses Codex's Linux sandbox.
+  - **Native port:** the control channel moves to a named pipe or loopback TCP with a token file, and ACL checks replace the mode checks. It means more code and a second sandbox to verify. It stays a later task.
+- **Trial (M4 style):**
+  - one GPT agent, on a host whose owner agrees;
+  - one task-chat round trip, an interrupt, and a model and effort switch;
+  - quota shown on the board.
+- **Choice of agent and host:** William decides through a card in the Task #101 chat.
+- **Moving an existing handle onto Legatus:** follows Task #91's Wave 1 procedure. This section adds nothing to it.
+- **Rollout:** after the trial, the Windows agents move one by one, the longest queue first, since relieving the backlog is the point.
