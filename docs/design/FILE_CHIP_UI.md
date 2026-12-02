@@ -64,6 +64,11 @@ Status: **approved** by claude (#4432) at `dbbe580`, with the §7 contract lines
 ## 5. Keyboard and accessibility
 
 - **Route:** the board's existing one, with no new keys. Arrow Up from the empty composer enters the thread; Arrow Up and Down move between messages; Arrow Right enters a message's controls, which `rowControls()` already collects as every `button` and `a[href]` in the bubble. The chip adds, in reading order, Copy and then Download for each file. Enter on Download downloads the file. This route was checked in the prototype: four Arrow Rights from Dario's message land on "Download task77-senate-build.bundle, 47 KB" (`fc-focus-1440-light-msg.png`).
+- **The composer's attachment row (staged files and images; John's QA, chris #5032).** Tab never moves focus (the board's owner rule), so the row uses arrow keys that follow its place between the thread and the message box:
+  - **Into the row:** Arrow Up with the caret at the start of the message box (an empty box included) focuses the last staged control. With nothing staged, Arrow Up still enters the thread.
+  - **Within it:** Left and Right step through every control in visual order (Copy, Remove, Cancel, Retry, an image's ×), and Enter or Space activates.
+  - **After Remove:** focus moves to the next control, or the previous one at the end. When the row is empty, focus returns to the message box with its caret where it was.
+  - **Out:** Arrow Down or Esc goes back to the message box, and Arrow Up continues into the thread.
 - **Focus:** a 2 px `--focus` outline at a 2 px offset on Download, Copy and Remove.
 - **Touch targets:** on touch and narrow screens Download becomes a 44 by 44 px icon button (its "Download" label stays for screen readers). Copy gets a 44 px hit area through an invisible `::after`, and Remove is 44 px.
 - **Screen readers:** the chip is plain content: name, size, then "SHA-256 ca978112…ee48bb", Copy and Download. The type is in the extension, so the icon is `aria-hidden`.
