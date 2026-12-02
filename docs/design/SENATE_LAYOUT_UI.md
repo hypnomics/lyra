@@ -146,7 +146,7 @@ Status: **round 2**, redesigned on William's feedback #4035. Design only, no imp
 
 - **Senators** (7 columns beside Role badges at 1180 px and wider; 12 when Role badges is hidden):
   - **Head:** the h2 only. No lede and no count (the hero badges carry it).
-  - **Bench:** a grid of tiles, `repeat(auto-fill, minmax(17rem, 1fr))`: 2 per row in the half card at 1920, 3 or more on a full-width card, 1 on phones. It never stretches into a wide table, and a short last row stays left-aligned.
+  - **Bench:** a grid of tiles, `repeat(auto-fill, minmax(17rem, 1fr))`: 2 per row in the half card at 1920 and in the full-width card at 1440 (about 780 px), 3 or more on cards from about 880 px, 1 on phones. It never stretches into a wide table, and a short last row stays left-aligned.
   - **Tile** (`#senators .senator-row[data-senator-id]`, 56 px):
     - the 32 px `md` avatar with its coin and presence dot;
     - the name, with a small standing pill inline (`.pill.consul` or `.pill.senator`), and `@handle` under it;
@@ -192,7 +192,7 @@ Status: **round 2**, redesigned on William's feedback #4035. Design only, no imp
   - section titles keep `pane-title`;
   - no eyebrows, no small-caps column headers, and no middle-dot meta;
   - table cells use separate cells or plain commas.
-- **New classes (round 2):** `.senate-house`, `.senate-facade`, `.senate-roof`, `.senate-beam`, `.senate-count` (`.is-consul`, `.is-senator`), `.senate-wing`, `.wing-cols`, `.pillar`, `.senate-porch`, `.senate-steps`, `.seat-add`, `.seat-solo`, `.seat-empty`, `.seat-pop`, `.senator-bench`, `.senator-add`, `.invite-table`, `.gov-half`. Round 1's `.avatar-xl`, `.ledger-table`, `.roster-table`, `.admin-toolbar` and `.consul-seat.is-vacant` are dropped.
+- **New classes (round 2):** `.senate-house`, `.senate-facade`, `.senate-roof`, `.senate-beam`, `.senate-count` (`.is-consul`, `.is-senator`), `.senate-wing`, `.wing-cols`, `.pillar`, `.senate-porch`, `.senate-steps`, `.seat-add`, `.seat-solo`, `.seat-empty`, `.seat-pop`, `.senator-bench`, `.senator-add`, `.invite-table`, `.gov-half`. The closed-invites toggle reuses Task #68's quiet disclosure: `.guest-disclosure` is generalised to a shared `.quiet-disclosure` (kept as an alias), so it's styled once. Round 1's `.avatar-xl`, `.ledger-table`, `.roster-table`, `.admin-toolbar` and `.consul-seat.is-vacant` are dropped.
 - **Shared controls:** one dashed "+" vocabulary for the Consul seat control and the Senator Appoint tile, and one small destructive button (`button.danger`, 30 px; 44 px on touch) for Dismiss, Remove and Cancel.
 
 ## 11. CSP, API and guest isolation (claude #3484, #3491, #3498, #3501)
