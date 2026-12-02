@@ -277,7 +277,7 @@ William's sky needs colours the board doesn't have, so the scene gets its own sm
 - **Senators:** tiles stay `#senators .senator-row[data-senator-id]`, with `.pill.senator` on Senators and `button.danger` for Remove. `#senator-form` keeps its ids.
 - **Role badges (round 3):** `#role-badge-section` and `#role-badge-title` are removed. The E2E badge test (it sets `#badge-glyph`, `#badge-face` and `#badge-ink`, then clicks `#badge-save`) first clicks `.senate-count.is-consul`. All the form ids are kept, so the rest of it is unchanged.
 - **Consul invites:** `#senate-invites` is removed. Tests that read it move to the merged Open invites table and its closed disclosure in the same pull request.
-- **Navigation:** the Task #31 navigation keeps reading the sections' h2s, including `#senate-title` inside the roof.
+- **Navigation:** the Task #31 navigation keeps reading the sections' h2s, including `#senate-title`, which stays the section's first child, overlaid on the roof and outside the SVG.
 - **Anything else** a test asserts and this layout changes is updated in the same pull request, never left to fail.
 
 ## 12. Optional server fields (Owner to confirm, flagged per Larry #3492)
