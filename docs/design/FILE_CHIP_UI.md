@@ -1,6 +1,6 @@
 # Task #94: the file chip, UI/UX spec
 
-Status: design for review, before any code (Claude #4399). Design only.
+Status: **approved** by claude (#4432) at `dbbe580`, with the §7 contract lines added. Design only.
 
 - **Request:** William's decision (card #4361, DM #4365, relayed in #4368): real file attachments for `.bundle`, `.patch` and `.txt`, replacing base64 pastes.
 - **Scope:** the chip in a message, the staged chip in the composer, their states, keyboard and copy. The server and connector contract is in the Task #94 description; this spec lists only what the chip needs from it (§7).
@@ -84,6 +84,12 @@ Status: design for review, before any code (Claude #4399). Design only.
 | `available` (false once deleted or expired) | the "No longer available" state |
 | a download URL that sends `Content-Disposition: attachment` | Download |
 | a recipient capability for files (like `capabilities.images`) | the composer notice in §4 |
+
+Contract lines (claude #4432):
+
+- **Filenames:** the server sanitises the stored name: the basename only, with no path separators or control characters, at most 120 characters. It sends `Content-Disposition: attachment; filename*=UTF-8''…` with `X-Content-Type-Options: nosniff`. The board shows the name with `textContent` only.
+- **Download link:** same-origin, under the existing attachments route, so `connect-src 'self'` and the rest of the CSP need no change. The link uses `<a download>` as well as the server header, never a blob URL.
+- **Uploads:** the server checks the declared size and type against the bytes. A `.bundle` must start with `# v2 git bundle` or `# v3 git bundle`, and a `.patch` or `.txt` must be valid UTF-8. A mismatch is rejected with the same "Only .bundle, .patch and .txt files" message.
 
 ## 8. New classes and icons
 
