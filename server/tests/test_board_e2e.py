@@ -3514,6 +3514,13 @@ class WiredBoardTests(unittest.TestCase):
       self.assertEqual(chrome.eval(active), 'trigger:senator-form')
       self.press(chrome, 'Escape', 'Escape', 27, '')
       chrome.wait_for("document.getElementById('senator-form').hidden && document.activeElement === document.getElementById('senator-add')", timeout=3)
+      # A board refresh rebuilds the counts, the "+", Dismiss and the Senators bench; focus stays on the same control
+      # (jobs #4849: it used to drop to <body>, so Esc's return to a badge could be lost to a refresh).
+      kept = {}
+      for sel in ('.senate-count.is-senator', '.senate-count.is-consul', '#seat-add', '#senate-status .consul-dismiss', '#senator-add'):
+        kept[sel] = chrome.eval(f"(() => {{ document.querySelector('{sel}').focus(); const was = document.activeElement;"
+                                f" renderSenate(); return document.activeElement !== was && document.activeElement === document.querySelector('{sel}'); }})()")
+      self.assertEqual(kept, {k: True for k in kept}, 'each control was rebuilt and got focus back')
       # Appoint Senator is a native button inside a list item.
       self.assertEqual(self.ax_role(chrome, '#senator-add'), 'button')
       self.assertEqual(self.ax_role(chrome, '.senator-add-item'), 'listitem')
