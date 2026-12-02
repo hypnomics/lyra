@@ -190,7 +190,7 @@ William's sky needs colours the board doesn't have, so the scene gets its own sm
 ### 4.4 Narrow panes
 
 - **Below 760 px:** the wings are hidden and the temple takes the full width.
-- **Below 560 px (phones):** the roof keeps a taller ratio (`170 / 720`), the porch columns slim to 12 px, and the plaques stack. Count badges are 32 px tall, and the popovers span the scene, 8 px from each side.
+- **Below 560 px (phones):** the roof keeps a taller ratio (`170 / 720`), the porch columns slim to 12 px, and the plaques stack. Count badges look 32 px tall but have a 44 px hit area (an invisible `::after`, `inset: -6px -5px`), with a 0.75rem gap between them on coarse pointers so the areas don't overlap (Jobs #4698). The popovers span the scene, 8 px from each side.
 
 ## 4a. Role badge editor (replaces the Role badges section)
 
@@ -208,6 +208,10 @@ William's sky needs colours the board doesn't have, so the scene gets its own sm
 - **No duplicate tooltip (William #4186):** the shared custom select (`select.js`) shows its value as a tooltip only when the visible label is truncated (`label.scrollWidth > label.clientWidth`), instead of always. This is a one-line, board-wide change, so a fully visible "Crown" no longer gets a "Crown" tooltip anywhere.
 - **Ids kept:** `#role-badge-form`, `#badge-role` (still in the form, hidden with its label), `#badge-glyph`, `#badge-colors` with `#badge-face`, `#badge-ink` and `#badge-rim`, `#badge-save`, `#badge-reset` and `#badge-feedback`. Drafts, save and reset behave exactly as today.
 - **Closing:** Esc or a second click on the same badge closes it, and focus returns to the badge that opened it (claude #4079). A pointer press outside also closes it. If the press lands on a focusable control, focus goes there; otherwise (plain content, where focus would fall to `body`) focus returns to the opener (john #4673). Switching from one badge to the other clears `aria-expanded` on the previous one, so at most one is `true`. Opening the other badge switches the editor to that role. While closed it's `hidden`, so its controls aren't in the tab order.
+- **Keyboard route (Jobs #4691, chris #4708).** William's Tab rule holds: Tab never moves focus, here included. The editor uses the board's dialog route, as the avatar dialog does:
+  - Arrow Up and Down step between the rows: glyph, colours, buttons. Left and Right move within a row (Face, Glyph, Edge; Reset, Save).
+  - On the glyph picker the arrows keep the picker's own meaning (they open and move its list). Committing a glyph moves focus to Face, and Arrow Up from the colour row returns to the picker.
+  - On coarse pointers, opening focuses the native `<select>` (select.js hides the custom trigger there), never the hidden trigger (Jobs #4698).
 - **One popover at a time:** the seat popover (§5) and the badge editor share the same open and close logic, so opening one closes the other.
 - **Without the avatar module** (no `MOD.av.setRoleBadges`): the counts render as plain non-interactive badges, and no editor is built.
 - **Board refreshes:** the counts are rebuilt with the seats, and an open editor stays open, re-anchored to the new badge for the same role.
@@ -233,7 +237,7 @@ William's sky needs colours the board doesn't have, so the scene gets its own sm
 - **The popover** (`#seat-pop`, `role="dialog"`, labelled by its title):
   - a 300 px card on `--raised` with `--shadow-float`, placed under the control and clamped inside the porch;
   - it holds the existing `#senate-form`, moved in with the same ids and handlers (the "Agent" select and "Appoint Consul");
-  - opening focuses the select. Esc and the control itself close it and return focus to the control. A pointer press outside closes it too, with the §4a focus rule: focus goes to the pressed control if it's focusable, and otherwise back to the control;
+  - opening focuses the agent picker (the native `<select>` on coarse pointers). Choosing an agent moves focus to "Appoint Consul", where Enter appoints and Arrow Up returns to the picker; Tab never moves focus (William's rule; Jobs #4691). Esc and the control itself close it and return focus to the control. A pointer press outside closes it too, with the §4a focus rule: focus goes to the pressed control if it's focusable, and otherwise back to the control;
   - it closes on its own once both seats are filled;
   - it lives outside `#senate-status`, so a board refresh that rebuilds the seats never removes the focused select.
 - **Text removed from view:** `#senate-lede` and `#senate-seats` become `.sr-only`. Their copy and ids are unchanged, so screen readers keep the seat line ("1 of 2 Consul seats filled.") and the tests keep passing.
@@ -278,7 +282,7 @@ William's sky needs colours the board doesn't have, so the scene gets its own sm
   - **Appoint:** the last tile is the shared seat control's Senator form, a dashed "+ Appoint Senator" tile (the §5 dashed rim and muted ink, with `--senator-line` on hover and while open). It opens the existing `#senator-form` (select and "Appoint Senator", same ids) as one more bench item right after the "+" tile, two tracks wide (`grid-column: span 2`).
     - It fills the last row's remaining tracks when two are free (4 a row at 1920), and otherwise wraps to start the next row.
     - On a bench of one or two tracks (phones, 1440, the half card at 1920) that is a full row; below a 640 px container it is always `grid-column: 1 / -1`.
-    - Opening focuses the select, and Esc closes it and returns focus to the tile.
+    - Opening focuses the select (the native `<select>` on coarse pointers). Choosing an agent moves focus to "Appoint Senator"; Arrow Up returns to the select. Esc closes it and returns focus to the tile.
   - **Search:** a filter field appears only above 12 members. There are no filter chips.
 - **Role badges:** removed in round 3; its editor is §4a. Senators now spans the full row, so the bench shows 3 or more tiles a row at 1440 and wider.
 - **Role info and charters:** the tier tabs stay. At 1180 px and wider, Info and Charter sit side by side (`1fr` and `1.6fr`), while the stale notice, actions and status span both columns. The preview toggle works as today.
