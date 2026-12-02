@@ -6998,6 +6998,7 @@ function renderSenate() {
   if (isGuest()) return;
   if (!S.board) return;
   renderSenateTabs();
+  buildSenateScene();
   renderRoleBadges();
   syncGovNav();
   renderConsul();
@@ -7008,17 +7009,111 @@ function renderSenate() {
   renderStorage(S.board.server_storage);
 }
 
+// Task #77 §4, §11: the scene's SVGs and columns are built ONCE per page load and reused by every re-render, so the
+// same-document ids they define exist exactly once. Nodes only (createElementNS); colours come from CSS classes.
+function svgEl(tag, attrs, ...kids) {
+  const el = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+  el.append(...kids);
+  return el;
+}
+let senateSceneBuilt = false;
+let senateTexN = 0;
+// A stone part gets an absolutely placed, multiplied texture overlay; neighbouring columns use different seeds (§4.5).
+function senateTex(el, id, ashlar) {
+  const t = svgEl('svg', { class: 'tex', 'aria-hidden': 'true', focusable: 'false', preserveAspectRatio: 'none' });
+  if (ashlar) t.append(svgEl('rect', { width: '100%', height: '100%', fill: 'url(#senate-ashlar)' }));
+  t.append(svgEl('rect', { width: '100%', height: '100%', filter: `url(#${id || 'senate-marble-' + (senateTexN++ % 5 + 1)})` }));
+  el.prepend(t);
+  return el;
+}
+function senatePillar() { return senateTex(h('span', { class: 'pillar', 'aria-hidden': 'true' }, h('span', { class: 'grime' }))); }
+
+function buildSenateScene() {
+  if (senateSceneBuilt) return;
+  senateSceneBuilt = true;
+  const host = $('senate-title').closest('section');
+  // §4.1 stars: 340 circles from a fixed-seed generator, a third along the faint band, every 17th twinkles.
+  const sky = svgEl('svg', { class: 'stars', viewBox: '0 0 1600 400', preserveAspectRatio: 'xMidYMid slice', 'aria-hidden': 'true', focusable: 'false' });
+  let seed = 11;
+  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  const stars = svgEl('g');
+  for (let i = 0; i < 340; i++) {
+    let x = rnd() * 1600, y = Math.pow(rnd(), 1.2) * 330;
+    if (rnd() < .35) { x = rnd() * 1600; y = Math.max(4, Math.min(320, .42 * (1600 - x) - 300 + (rnd() - .5) * 120)); }
+    const r = .32 + Math.pow(rnd(), 4) * 1.15, t = rnd();
+    stars.append(svgEl('circle', { class: 'star' + (t < .2 ? ' cool' : t > .9 ? ' warm' : '') + (i % 17 === 0 ? ' twinkle' : ''),
+      cx: x.toFixed(1), cy: y.toFixed(1), r: r.toFixed(2), opacity: (.25 + Math.pow(rnd(), .7) * .75).toFixed(2) }));
+  }
+  sky.append(stars);
+  // §4.1 clouds: an 1800 px stitched noise tile repeated by feTile BEFORE blur and lighting, so the loop has no seam.
+  const cloudSvg = svgEl('svg', { viewBox: '0 0 3840 300', width: 3840, height: 300, 'aria-hidden': 'true', focusable: 'false' });
+  const cf = svgEl('filter', { id: 'senate-cloud-f', filterUnits: 'userSpaceOnUse', x: 0, y: 0, width: 3840, height: 300, 'color-interpolation-filters': 'sRGB' },
+    svgEl('feTurbulence', { type: 'fractalNoise', baseFrequency: '0.0026 0.0068', numOctaves: 5, seed: 23, stitchTiles: 'stitch', x: 0, y: 0, width: 1800, height: 300, result: 'tile' }),
+    svgEl('feTile', { in: 'tile', result: 'noise' }),
+    svgEl('feColorMatrix', { in: 'noise', type: 'matrix', values: '0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  2.7 0 0 0 -1.18', result: 'mask' }),
+    svgEl('feGaussianBlur', { in: 'noise', stdDeviation: 1.2, result: 'soft' }),
+    svgEl('feDiffuseLighting', { in: 'soft', 'lighting-color': '#ffffff', surfaceScale: 7, diffuseConstant: 1.25, result: 'lit' },
+      svgEl('feDistantLight', { azimuth: 250, elevation: 42 })),
+    svgEl('feComposite', { in: 'lit', in2: 'mask', operator: 'in', result: 'cloud' }),
+    svgEl('feGaussianBlur', { in: 'cloud', stdDeviation: .8 }));
+  cloudSvg.append(svgEl('defs', {}, cf), svgEl('rect', { width: 3840, height: 300, filter: 'url(#senate-cloud-f)' }));
+  const skyBox = h('div', { class: 'senate-sky', 'aria-hidden': 'true' }, sky, h('div', { class: 'senate-clouds', 'aria-hidden': 'true' }, cloudSvg));
+  // §4.5 materials: the limestone filter (soft tonal drift under fine grain) in five column seeds, a wide and a roof variant,
+  // and the ashlar pattern, all in one hidden, zero-size (but rendered) defs SVG.
+  const cm = (inp, vals, out) => svgEl('feColorMatrix', { in: inp, type: 'matrix', values: vals, result: out });
+  const limestone = (id, sd, inShape) => {
+    const f = svgEl('filter', { id, x: 0, y: 0, width: '100%', height: '100%', 'color-interpolation-filters': 'sRGB' },
+      svgEl('feTurbulence', { type: 'fractalNoise', baseFrequency: '0.012', numOctaves: 3, seed: sd, result: 'c' }),
+      cm('c', '0 0 0 0 .7  0 0 0 0 .68  0 0 0 0 .64  .35 0 0 0 -.12', 'drift'),
+      svgEl('feTurbulence', { type: 'fractalNoise', baseFrequency: '0.9', numOctaves: 2, seed: sd + 40, result: 'g' }),
+      cm('g', '0 0 0 0 .55  0 0 0 0 .53  0 0 0 0 .5  0 0 0 .22 -.09', 'grain'),
+      svgEl('feMerge', { result: 'tex' }, svgEl('feMergeNode', { in: 'drift' }), svgEl('feMergeNode', { in: 'grain' })));
+    if (inShape) f.append(svgEl('feComposite', { in: 'tex', in2: 'SourceAlpha', operator: 'in', result: 'texIn' }),
+      svgEl('feBlend', { in: 'texIn', in2: 'SourceGraphic', mode: 'multiply' }));
+    return f;
+  };
+  const mdefs = svgEl('defs', {}, ...[3, 7, 11, 19, 29].map((sd, i) => limestone('senate-marble-' + (i + 1), sd)),
+    limestone('senate-marble-wide', 5), limestone('senate-marble-roof', 13, true),
+    svgEl('pattern', { id: 'senate-ashlar', width: 96, height: 30, patternUnits: 'userSpaceOnUse' },
+      svgEl('path', { class: 'ashlar-joint', d: 'M0 .5H96M0 15.5H96M.5 0V15M48.5 15V30' }),
+      svgEl('path', { class: 'ashlar-arris', d: 'M0 1.5H96M0 16.5H96' })));
+  const defsSvg = svgEl('svg', { class: 'senate-defs', width: 0, height: 0, 'aria-hidden': 'true', focusable: 'false' }, mdefs);
+  // §4.2 the roof: cornice, the shadow under it, the recessed tympanum (darkening under the cornice), one acroterion.
+  const roofSvg = svgEl('svg', { viewBox: '0 0 720 120', preserveAspectRatio: 'none', 'aria-hidden': 'true', focusable: 'false' },
+    svgEl('defs', {}, svgEl('linearGradient', { id: 'senate-tym-g', x1: 0, y1: 0, x2: 0, y2: 1 },
+      svgEl('stop', { offset: 0, class: 'tym-1' }), svgEl('stop', { offset: .45, class: 'tym-2' }), svgEl('stop', { offset: 1, class: 'tym-3' }))),
+    svgEl('g', { filter: 'url(#senate-marble-roof)' },
+      svgEl('polygon', { class: 'r-cornice', points: '0,120 360,6 720,120' }),
+      svgEl('polygon', { class: 'r-shadow', points: '24,117 360,17 696,117' }),
+      svgEl('polygon', { class: 'r-tympanum', fill: 'url(#senate-tym-g)', points: '38,116 360,25 682,116' }),
+      svgEl('path', { class: 'r-acro', d: 'M348,9 C350,-4 356,-9 360,-14 C364,-9 370,-4 372,9 Z' })));
+  const roof = h('div', { class: 'senate-roof' }, roofSvg);
+  const beam = senateTex(h('div', { class: 'senate-beam' }, h('div', { id: 'senate-counts', class: 'senate-counts' })), 'senate-marble-wide');
+  const cols = (cls, n) => { const box = h('div', { class: cls }); for (let i = 0; i < n; i++) box.append(senatePillar()); return box; };
+  const wing = (side) => h('div', { class: 'senate-wing ' + side, 'aria-hidden': 'true' }, cols('wing-cols', 30));
+  const fill = (side) => h('div', { class: 'porch-fill ' + side, 'aria-hidden': 'true' }, cols('fill-cols', 8));
+  const porch = h('div', { class: 'senate-porch' }, senatePillar(), fill('is-left'), $('senate-status'), fill('is-right'), senatePillar());
+  senateTex(porch, 'senate-marble-wide', true);
+  const steps = h('div', { class: 'senate-steps', 'aria-hidden': 'true' },
+    senateTex(h('span'), 'senate-marble-wide'), senateTex(h('span'), 'senate-marble-wide'), senateTex(h('span'), 'senate-marble-wide'));
+  const facade = h('div', { class: 'senate-facade' }, roof, beam, wing('is-left'), porch, wing('is-right'), steps);
+  $('senate-error').before(h('div', { class: 'senate-scene' }, defsSvg, skyBox, facade));
+}
+
 // Role badge edits stay in the preview until the owner saves them.
-const BADGE_FIELDS = { face: 'Face color', ink: 'Glyph color', rim: 'Edge color' };
+// Task #77 §4a: short labels in the compact editor; the full names stay the accessible names and tooltips.
+const BADGE_FIELDS = { face: ['Face', 'Face color'], ink: ['Glyph', 'Glyph color'], rim: ['Edge', 'Edge color'] };
+function badgesEnabled() { return !!(S.board && S.board.role_badges && MOD.av && MOD.av.setRoleBadges); }
 const badgeDrafts = new Map();
 let badgeFormKey = '';
 let savingBadge = false;
 
 function renderRoleBadges() {
   const badges = S.board && S.board.role_badges;
-  $('role-badge-section').hidden = !badges || !MOD.av || !MOD.av.setRoleBadges;
-  if ($('role-badge-section').hidden) return;
+  if (!badgesEnabled()) { if (POP.open === 'badge') closePop(false); return; }
   const role = $('badge-role').value;
+  $('badge-pop-title').textContent = `${MOD.av.roleLabel(role)} badge`;
   const draft = badgeDrafts.get(role) || badges[role];
   const key = JSON.stringify([role, draft, badges[role], savingBadge, effectiveTheme()]);
   if (key === badgeFormKey) return;
@@ -7026,9 +7121,9 @@ function renderRoleBadges() {
   const glyph = $('badge-glyph');
   if (!glyph.options.length) {
     for (const value of MOD.av.badgeGlyphs) glyph.append(h('option', { value, text: value[0].toUpperCase() + value.slice(1) }));
-    for (const [name, label] of Object.entries(BADGE_FIELDS)) {
-      const input = h('input', { id: 'badge-' + name, type: 'color', 'data-color': name });
-      $('badge-colors').append(h('label', {}, label, input));
+    for (const [name, [short, full]] of Object.entries(BADGE_FIELDS)) {
+      const input = h('input', { id: 'badge-' + name, type: 'color', 'data-color': name, 'aria-label': full });
+      $('badge-colors').append(h('label', { class: 'badge-color', 'data-tip': full }, input, h('span', { 'aria-hidden': 'true', text: short })));
     }
   }
   glyph.value = draft.glyph;
@@ -7238,14 +7333,14 @@ function renderControl() {
   if (!agents.length) { box.append(h('p', { class: 'list-empty', text: 'No admitted agents.' })); return; }
   for (const a of agents) {
     const ctrl = a.control || {};
-    box.append(h('div', { class: 'control-row', 'data-agent-id': a.id },
-      h('span', { class: 'control-who' }, avatar(a, 'sm', { status: presenceDot(a) }),
+    box.append(h('div', { class: 'control-row', role: 'row', 'data-agent-id': a.id },
+      h('span', { class: 'control-who', role: 'cell' }, avatar(a, 'sm', { status: presenceDot(a) }),
         h('span', { class: 'control-name' }, h('strong', { class: 'clip', text: a.display_name }),
           h('span', { class: 'muted clip', text: '@' + a.handle }))),
-      h('span', { class: 'control-status' }, statusPill(a)),
-      h('span', { class: 'control-consumer' }, consumerNode(a)),
-      h('span', { class: 'control-wake', 'data-tip': ctrl.wake_target || wakeLabel(ctrl) }, wakeNode(ctrl)),
-      wakeButton(a, 'ghost')));
+      h('span', { class: 'control-status', role: 'cell' }, statusPill(a)),
+      h('span', { class: 'control-consumer', role: 'cell' }, consumerNode(a)),
+      h('span', { class: 'control-wake', role: 'cell', 'data-tip': ctrl.wake_target || wakeLabel(ctrl) }, wakeNode(ctrl)),
+      h('span', { class: 'control-act', role: 'cell' }, wakeButton(a, 'ghost'))));
   }
   if (keep) {
     const b = box.querySelector(`.control-row[data-agent-id="${CSS.escape(keep)}"] .wake-btn`);
@@ -7261,26 +7356,35 @@ function boardConsuls() {
   return S.board.consul ? [S.board.consul] : [];
 }
 
+// Task #77 §5: compact 64 px plaques in the porch, centred; a dashed "+" seat control opens #seat-pop, which holds
+// the existing #senate-form. §4a: the two count badges on the beam open the badge editor (#badge-pop).
 function renderConsul() {
   const box = clear($('senate-status'));
   const consuls = boardConsuls();
   const multi = Array.isArray(S.board.consuls);
-  box.classList.toggle('has-consul', consuls.length > 0);
-  if (!consuls.length) box.append(h('p', { class: 'muted', text: 'No Consul currently appointed.' }));
-  for (const consul of consuls) {
-    const ca = agentById(consul.id) || consul;
-    const dot = presenceDot(Object.assign({ status: 'admitted' }, ca));
-    box.append(h('div', { class: 'consul-seat', 'data-consul-id': consul.id },
-      avatar(consul, 'lg', { role: 'consul', status: dot }),
-      h('div', { class: 'consul-who' },
-        h('div', { class: 'consul-name', text: consul.display_name }),
-        h('div', { class: 'muted' }, `@${consul.handle}, `, dot === 'detached' ? 'detached' : dot === 'on' ? 'online' : 'offline'),
-        h('span', { class: 'pill consul', text: 'Consul' })),
-      h('button', { type: 'button', class: 'danger consul-dismiss', 'aria-label': `Dismiss ${consul.display_name} as Consul`,
-        onclick: () => dismissConsul(consul, multi) }, 'Dismiss')));
-  }
   const seats = multi ? CONSUL_SEATS : 1;
   const full = consuls.length >= seats;
+  box.classList.toggle('has-consul', consuls.length > 0);
+  $('senate-title').closest('section').dataset.seats = String(consuls.length);
+  const plaque = (consul) => {
+    const ca = agentById(consul.id) || consul;
+    const dot = presenceDot(Object.assign({ status: 'admitted' }, ca));
+    return h('div', { class: 'consul-seat', 'data-consul-id': consul.id },
+      avatar(ca, 'lg', { role: 'consul', status: dot }),
+      h('div', { class: 'consul-name', text: consul.display_name }),
+      h('div', { class: 'consul-meta' }, h('span', { class: 'clip', text: '@' + consul.handle }), statusPill(ca)),
+      h('button', { type: 'button', class: 'danger consul-dismiss', 'aria-label': `Dismiss ${consul.display_name} as Consul`,
+        onclick: () => dismissConsul(consul, multi) }, 'Dismiss'));
+  };
+  const seatName = consuls.length ? 'Appoint a second Consul' : 'Appoint a Consul';
+  const seatAdd = () => h('button', { type: 'button', id: 'seat-add', class: 'seat-add', 'aria-label': seatName, 'data-tip': seatName,
+    'aria-haspopup': 'dialog', 'aria-controls': 'seat-pop', 'aria-expanded': String(POP.open === 'seat'),
+    onclick: (ev) => togglePop('seat', ev.currentTarget) }, icon('plus', 16));
+  if (!consuls.length) box.append(h('div', { class: 'seat-empty' }, seatAdd(), h('span', { class: 'seat-empty-note', text: 'No Consul appointed' })));
+  else if (!full) box.append(h('div', { class: 'seat-solo' }, plaque(consuls[0]), seatAdd()));
+  else consuls.forEach((c, i) => { if (i) box.append(senatePillar()); box.append(plaque(c)); });
+  $('seat-pop-title').textContent = seatName;
+  // The lede is visually hidden (§5) but keeps its copy for screen readers and tests.
   $('senate-lede').textContent = (multi
     ? 'Up to two admitted agents serve together as Co-Consuls. '
     : 'One admitted agent serves as Consul. ')
@@ -7299,18 +7403,105 @@ function renderConsul() {
   $('senate-seats').textContent = !full ? (multi ? `${consuls.length} of ${CONSUL_SEATS} Consul seats filled.` : '')
     : multi ? 'Both Consul seats are taken. Dismiss a Consul to appoint another.'
       : 'The Consul seat is taken. Dismiss the Consul to appoint another.';
-  const list = clear($('senate-invites'));
-  const items = S.board.senate_invites || [];
-  if (!items.length) list.append(h('p', { class: 'list-empty', text: 'No Consul-issued invites yet.' }));
-  for (const i of items) {
-    list.append(listRow(
-      h('strong', { text: i.display_name || i.handle || `invite ${i.id}` }),
-      h('span', { class: 'pill ' + (i.state === 'open' ? 'info' : i.state === 'redeemed' ? 'ok' : ''), text: i.state }),
-      h('span', { class: 'grow muted', text: `issued by @${i.issued_by ? i.issued_by.handle : 'unknown'}${i.reason ? `: ${i.reason}` : ''}` }),
-      h('span', { class: 'muted', 'data-tip': fullTime(i.created_at), text: shortTime(i.created_at) }),
-      i.state === 'open' ? h('button', { type: 'button', class: 'danger', onclick: () => cancelInvite(i) }, 'Cancel') : null));
+  renderSenateCounts(consuls.length);
+  // A refresh rebuilds the seats and counts: re-anchor an open popover, or close the seat one once both seats are taken.
+  if (POP.open === 'seat') { if (full) closePop(false); else reanchorPop($('seat-add')); }
+  else if (POP.open === 'badge') reanchorPop(document.querySelector(`.senate-count.is-${POP.role}`));
+}
+
+function renderSenateCounts(consulCount) {
+  const box = clear($('senate-counts'));
+  const senators = (S.board.senators || []).filter((x) => x.role !== 'consul').length;
+  const editable = badgesEnabled();
+  for (const [role, n, one, many] of [['consul', consulCount, 'Consul', 'Consuls'], ['senator', senators, 'Senator', 'Senators']]) {
+    const coin = MOD.av && MOD.av.roleMark ? MOD.av.roleMark(role) : null;
+    if (coin) coin.removeAttribute('data-tip');
+    const kids = [coin, h('span', { class: 'senate-count-n tnum', text: String(n) })];
+    const label = `${n} ${n === 1 ? one : many}`;
+    box.append(editable
+      ? h('button', { type: 'button', class: `senate-count is-${role}`, 'aria-label': `${label}. Edit the ${one} badge`,
+        'data-tip': `Edit the ${one} badge`, 'aria-haspopup': 'dialog', 'aria-controls': 'badge-pop',
+        'aria-expanded': String(POP.open === 'badge' && POP.role === role), onclick: (ev) => openBadgeEditor(role, ev.currentTarget) }, ...kids)
+      : h('span', { class: `senate-count is-${role}`, role: 'img', 'aria-label': label }, ...kids));
   }
 }
+
+// --- Task #77: one Senate popover at a time (the seat form or the badge editor) ----------------------------------
+const POP = { open: null, anchor: null, role: null };
+function popEl(kind) { return $(kind === 'seat' ? 'seat-pop' : 'badge-pop'); }
+
+function placePop() {
+  if (!POP.open || !POP.anchor) return;
+  const el = popEl(POP.open);
+  const host = $('senate-title').closest('section');
+  const hr = host.getBoundingClientRect(), ar = POP.anchor.getBoundingClientRect();
+  const narrow = hr.width < 560;
+  el.style.right = narrow ? '8px' : '';                   // CSSOM, never a style attribute string (CSP)
+  const width = el.offsetWidth;
+  let left = narrow ? 8 : ar.left + ar.width / 2 - width / 2 - hr.left;
+  left = Math.max(8, Math.min(left, hr.width - width - 8));
+  el.style.left = `${Math.round(left)}px`;
+  el.style.top = `${Math.round(ar.bottom - hr.top + 8)}px`;
+}
+
+function openPop(kind, anchor) {
+  if (POP.open && (POP.open !== kind)) closePop(false);
+  POP.open = kind; POP.anchor = anchor;
+  popEl(kind).hidden = false;
+  anchor.setAttribute('aria-expanded', 'true');
+  placePop();
+}
+
+function closePop(focus) {
+  if (!POP.open) return;
+  const anchor = POP.anchor;
+  popEl(POP.open).hidden = true;
+  if (anchor) anchor.setAttribute('aria-expanded', 'false');
+  POP.open = null; POP.anchor = null; POP.role = null;
+  if (focus && anchor && anchor.isConnected) anchor.focus();
+}
+
+function reanchorPop(anchor) {
+  if (!anchor) { closePop(false); return; }
+  const hadFocus = POP.anchor && document.activeElement === POP.anchor;
+  POP.anchor = anchor;
+  anchor.setAttribute('aria-expanded', 'true');
+  placePop();
+  if (hadFocus) anchor.focus();
+}
+
+function focusIn(el) { const t = el.querySelector('.select-trigger:not([disabled])') || el.querySelector('select:not([disabled]), button:not([disabled])'); if (t) t.focus(); }
+
+function togglePop(kind, anchor) {
+  if (POP.open === kind) { closePop(true); return; }
+  openPop(kind, anchor);
+  focusIn(popEl(kind));
+}
+
+function openBadgeEditor(role, anchor) {
+  if (POP.open === 'badge' && POP.role === role) { closePop(true); return; }
+  const sel = $('badge-role');
+  if (sel.value !== role) { sel.value = role; sel.dispatchEvent(new Event('change')); }
+  openPop('badge', anchor);
+  POP.role = role;
+  const glyph = $('badge-pop').querySelector('.badge-glyph .select-trigger') || $('badge-glyph');
+  if (glyph) glyph.focus();
+}
+
+document.addEventListener('pointerdown', (ev) => {
+  if (!POP.open) return;
+  const t = ev.target;
+  if (popEl(POP.open).contains(t) || (POP.anchor && POP.anchor.contains(t)) || (t.closest && t.closest('.select-menu'))) return;
+  closePop(false);
+});
+for (const kind of ['seat', 'badge']) {
+  popEl(kind).addEventListener('keydown', (ev) => {
+    // An open custom-select menu takes Escape first (select.js listens on window, after this handler).
+    if (ev.key !== 'Escape' || POP.open !== kind || document.querySelector('.select-menu')) return;
+    ev.preventDefault(); closePop(true);
+  });
+}
+window.addEventListener('resize', () => placePop());
 
 $('senate-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
@@ -7327,6 +7518,7 @@ async function dismissConsul(c, multi) {
   if (!window.confirm(`Dismiss ${c.display_name} as Consul? They keep Senator standing.`)) return;
   try {
     await api('DELETE', multi ? `/api/v1/senate/consuls/${c.id}` : '/api/v1/senate/consul');
+    $('senate-status').focus({ preventScroll: true });
     schedule({ board: true, convs: true });
   } catch (e) { $('senate-error').textContent = senateError(e); }
 }
@@ -7343,38 +7535,92 @@ const SENATE_ERRORS = {
 };
 function senateError(e) { return (e && e.data && SENATE_ERRORS[e.data.error]) || (e && e.message) || 'Something went wrong.'; }
 
+// Task #77 §7: Senators as a bench of 56 px tiles, Consuls first, then a dashed "+ Appoint Senator" tile that opens
+// #senator-form as one more bench item. The form node stays in the bench across refreshes, so focus in it survives.
+const SB = { open: false, q: '' };
+
 function renderSenators() {
   const supported = Array.isArray(S.board.senators);          // a server before schema v11 has no Senators
   $('senators').closest('section').hidden = !supported;
   if (!supported) return;
-  const box = clear($('senators'));
+  const box = $('senators');
+  const form = $('senator-form');
+  for (const kid of [...box.children]) if (kid !== form) kid.remove();
   const roster = B.senatorRoster(S.board.senators, boardConsuls().map((c) => c.id));
-  if (!roster.length) box.append(h('p', { class: 'list-empty', text: 'No Senators appointed.' }));
-  for (const sen of roster) {
+  renderSenatorFilter(roster.length);
+  const q = SB.q.trim().toLowerCase();
+  const shown = q ? roster.filter((x) => { const a = agentById(x.id) || x; return `${a.display_name} ${a.handle}`.toLowerCase().includes(q); })
+    : roster;
+  const items = [];
+  if (!roster.length) items.push(h('p', { class: 'list-empty', role: 'listitem', text: 'No Senators appointed.' }));
+  else if (!shown.length) items.push(h('p', { class: 'list-empty', role: 'listitem', text: 'No Senators match.' }));
+  for (const sen of shown) {
     const a = agentById(sen.id) || sen;
     const consul = sen.role === 'consul';
-    box.append(h('div', { class: 'senator-row', 'data-senator-id': sen.id },
-      avatar(a, 'sm', { status: presenceDot(Object.assign({ status: 'admitted' }, a)), consul }),
+    items.push(h('div', { class: 'senator-row' + (consul ? ' is-consul' : ''), role: 'listitem', 'data-senator-id': sen.id,
+      'data-tip': consul ? 'Holds Senator standing as Consul' : null },
+      avatar(a, 'md', { status: presenceDot(Object.assign({ status: 'admitted' }, a)), consul }),
       h('span', { class: 'senator-who' },
         h('span', { class: 'senator-name' }, h('strong', { class: 'clip', text: a.display_name }), roleBadge(sen.role)),
-        h('span', { class: 'muted senator-sub', text: '@' + a.handle + (consul ? ', holds Senator standing as Consul' : '') })),
-      consul ? null : h('button', { type: 'button', class: 'danger', onclick: () => removeSenator(a) }, 'Remove')));
+        h('span', { class: 'muted senator-sub clip', text: '@' + a.handle })),
+      consul ? null : h('button', { type: 'button', class: 'danger senator-remove', 'aria-label': `Remove Senator standing from ${a.display_name}`,
+        onclick: () => removeSenator(a) }, 'Remove')));
   }
+  const add = h('button', { type: 'button', id: 'senator-add', class: 'senator-add' + (SB.open ? ' is-open' : ''), role: 'listitem',
+    'aria-expanded': String(SB.open), 'aria-controls': 'senator-form', onclick: () => setSenatorForm(!SB.open, true) },
+    h('span', { class: 'plus', 'aria-hidden': 'true' }, icon('plus', 16)), h('span', { text: 'Appoint Senator' }));
+  items.push(add);
+  if (form.parentNode === box) for (const el of items) box.insertBefore(el, form);
+  else { box.append(...items, form); }
+  form.hidden = !SB.open;
   const keep = $('senator-agent').value;
   const sel = clear($('senator-agent'));
   const candidates = B.senatorCandidates(S.board.agents);
   if (!candidates.length) sel.append(h('option', { value: '', text: 'No admitted agents without a role' }));
   candidates.forEach((a) => sel.append(h('option', { value: a.id, selected: String(a.id) === keep, text: `${a.display_name} (@${a.handle})` })));
   sel.disabled = !candidates.length;
-  $('senator-form').querySelector('button[type="submit"]').disabled = !candidates.length;
+  form.querySelector('button[type="submit"]').disabled = !candidates.length;
 }
+
+// A filter field appears only above 12 members (§7); no filter chips.
+function renderSenatorFilter(count) {
+  const sec = $('senators').closest('section');
+  let field = sec.querySelector('.senator-filter');
+  if (count <= 12) { if (field) field.remove(); SB.q = ''; return; }
+  if (!field) {
+    field = h('label', { class: 'senator-filter' }, h('span', { class: 'sr-only', text: 'Filter Senators' }),
+      h('input', { type: 'search', placeholder: 'Filter Senators', autocomplete: 'off', spellcheck: 'false',
+        oninput: (ev) => { SB.q = ev.target.value; renderSenators(); } }));
+    $('senators').before(field);
+  }
+}
+
+function setSenatorForm(open, focus) {
+  SB.open = open;
+  const form = $('senator-form');
+  form.hidden = !open;
+  const add = $('senator-add');
+  if (add) { add.classList.toggle('is-open', open); add.setAttribute('aria-expanded', String(open)); }
+  if (!focus) return;
+  if (open) {
+    const target = form.querySelector('.select-trigger') || $('senator-agent');
+    if (target) target.focus();
+  } else if (add) add.focus();
+}
+
+$('senator-form').addEventListener('keydown', (ev) => {
+  // An open custom-select menu takes Escape first (select.js listens on window, after this handler).
+  if (ev.key === 'Escape' && SB.open && !ev.defaultPrevented && !document.querySelector('.select-menu')) {
+    ev.preventDefault(); setSenatorForm(false, true);
+  }
+});
 
 $('senator-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   $('senator-error').textContent = '';
   const pid = $('senator-agent').value;
   if (!pid) { $('senator-error').textContent = 'Select an admitted agent to appoint.'; return; }
-  try { applySenators(await api('POST', '/api/v1/senate/senators', { principal_id: Number(pid) })); }
+  try { applySenators(await api('POST', '/api/v1/senate/senators', { principal_id: Number(pid) })); setSenatorForm(false, true); }
   catch (e) { $('senator-error').textContent = senateError(e); }
 });
 
@@ -7604,17 +7850,7 @@ function renderAdmin() {
   sel.append(h('option', { value: '', text: 'No pool' }));
   pools.forEach((p) => sel.append(h('option', { value: p.id, selected: String(p.id) === keep, text: poolLabel(p) })));
 
-  const inv = clear($('invites'));
-  if (!S.board.invites.length) inv.append(h('p', { class: 'list-empty', text: 'No open invites.' }));
-  for (const i of S.board.invites) {
-    inv.append(listRow(
-      h('strong', { text: i.display_name || i.handle || `invite ${i.id}` }),
-      i.target_principal_id ? h('span', { class: 'pill info', text: 're-admission' }) : null,
-      h('span', { class: 'grow muted', text: [i.issued_by ? `by ${i.issued_by.display_name}` : null,
-        i.reason ? `reason: ${i.reason}` : null].filter(Boolean).join(', ') }),
-      h('span', { class: 'muted', 'data-tip': fullTime(i.expires_at), text: `expires ${shortTime(i.expires_at)}` }),
-      h('button', { type: 'button', class: 'danger', onclick: () => cancelInvite(i) }, 'Cancel')));
-  }
+  renderInviteTables();
 
   const rev = clear($('revoked'));
   const revoked = (S.board.agents || []).filter((a) => a.status !== 'admitted');
@@ -7640,6 +7876,76 @@ function renderAdmin() {
       h('strong', { class: 'grow pool-title', 'data-tip': poolLabel(p) }, prov(p.provider, 18), h('span', { class: 'clip', text: poolLabel(p) })),
       h('span', { class: 'muted', text: `${members.length} member(s)` }), form));
   }
+}
+
+// Task #77 §6: one Open invites table (the Owner's and the Consuls' open invites, newest first), then the closed
+// Consul invites behind a quiet disclosure (collapsed by default; its state survives refreshes for the session).
+const INV = { closedOpen: false };
+const INVITE_STATE = { redeemed: ['Redeemed', 'ok'], cancelled: ['Cancelled', ''], expired: ['Expired', ''] };
+
+function inviteIssuer(i) {
+  const by = i.issued_by;
+  if (by && by.kind === 'agent') {
+    const a = agentById(by.id) || by;
+    return h('span', { class: 'invite-by' }, avatar(a, 'xs'), h('span', { class: 'clip', text: '@' + (a.handle || by.handle) }));
+  }
+  const owner = S.board.owner;
+  return h('span', { class: 'invite-by' }, owner ? avatar(Object.assign({ kind: 'owner' }, owner), 'xs') : null, h('span', { text: 'Owner' }));
+}
+
+function inviteReason(i) {
+  if (i.reason) return h('span', { class: 'invite-why', 'data-tip': i.reason, text: i.reason });
+  const pool = (S.board.pools || []).find((p) => p.id === i.pool_id);
+  return h('span', { class: 'invite-why muted', text: pool ? `Pool: ${pool.label}` : 'No pool' });
+}
+
+function inviteTable(items, open) {
+  const cols = open ? ['Invitee', 'Issued by', 'Reason or pool', 'Expires'] : ['Invitee', 'Issued by', 'Reason or pool', 'Issued', 'State'];
+  const head = h('tr', {}, ...cols.map((c) => h('th', { scope: 'col', text: c })),
+    open ? h('th', { scope: 'col' }, h('span', { class: 'sr-only', text: 'Actions' })) : null);
+  const rows = items.map((i) => {
+    const name = i.display_name || i.handle || `invite ${i.id}`;
+    const who = h('td', { class: 'invite-who' }, h('strong', { class: 'clip', text: name }),
+      i.handle ? h('span', { class: 'muted clip', text: '@' + i.handle }) : null,
+      i.target_principal_id ? h('span', { class: 'pill info', text: 're-admission' }) : null);
+    const cells = [who, h('td', {}, inviteIssuer(i)), h('td', {}, inviteReason(i))];
+    if (open) {
+      cells.push(h('td', { class: 'num', 'data-tip': fullTime(i.expires_at), text: inviteExpiry(i.expires_at) }),
+        h('td', { class: 'act' }, h('button', { type: 'button', class: 'danger invite-cancel', 'aria-label': `Cancel the invite for ${name}`,
+          onclick: () => cancelInvite(i) }, 'Cancel')));
+    } else {
+      const [label, cls] = INVITE_STATE[i.state] || [i.state, ''];
+      cells.push(h('td', { class: 'num', 'data-tip': fullTime(i.created_at), text: shortTime(i.created_at) }),
+        h('td', { class: 'state' }, h('span', { class: 'pill' + (cls ? ' ' + cls : ''), text: label })));
+    }
+    return h('tr', { 'data-invite-id': i.id }, ...cells);
+  });
+  return h('table', { class: 'invite-table' + (open ? '' : ' is-closed') },
+    h('caption', { class: 'sr-only', text: open ? 'Open invites' : 'Closed invites' }), h('thead', {}, head), h('tbody', {}, ...rows));
+}
+
+function inviteExpiry(t) {
+  const d = t - Date.now() / 1000;
+  if (d <= 0) return 'expired';
+  return d < 3600 ? `in ${Math.max(1, Math.round(d / 60))} min` : `in ${Math.round(d / 3600)} h`;
+}
+
+function renderInviteTables() {
+  const box = clear($('invites'));
+  const open = (S.board.invites || []).slice().sort((a, b) => b.created_at - a.created_at || b.id - a.id);
+  const closed = (S.board.senate_invites || []).filter((i) => i.state !== 'open').sort((a, b) => b.created_at - a.created_at || b.id - a.id);
+  $('invites-count').textContent = String(open.length);
+  box.append(open.length ? inviteTable(open, true) : h('p', { class: 'list-empty', text: 'No open invites.' }));
+  if (!closed.length) return;
+  const label = (INV.closedOpen ? 'Hide' : 'Show') + ' closed invites';
+  const toggle = h('button', { type: 'button', class: 'quiet-disclosure invite-disclosure', 'aria-expanded': String(INV.closedOpen),
+    'aria-controls': 'invites-closed', 'aria-label': `${label}, ${closed.length}`,
+    onclick: () => { INV.closedOpen = !INV.closedOpen; renderInviteTables(); $('invites').querySelector('.invite-disclosure').focus(); } },
+    h('span', { class: 'quiet-disclosure-chevron', 'aria-hidden': 'true' }, icon('chevron', 12)),
+    h('span', { text: label }), h('span', { class: 'conv-group-count', 'aria-hidden': 'true', text: String(closed.length) }));
+  const group = h('div', { id: 'invites-closed', class: 'invites-closed', role: 'group', 'aria-label': 'Closed invites' });
+  if (INV.closedOpen) group.append(inviteTable(closed, false)); else group.hidden = true;
+  box.append(toggle, group);
 }
 
 async function savePool(p, form) {

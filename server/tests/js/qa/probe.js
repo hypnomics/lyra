@@ -354,7 +354,10 @@
         const chevron = getComputedStyle(button, '::after');
         ok(button.getAttribute('role') === 'combobox' && parseFloat(chevron.borderRightWidth) > 0 &&
           (!button.offsetWidth || chevron.transform !== 'none'), 'trigger chevron');
-        ok(button.getAttribute('aria-haspopup') === 'listbox' && button.dataset.tip === (el.selectedOptions[0]?.label || ''), 'native selection mirrored');
+        const lab = button.querySelector('.select-label');          // Task #77 §4a: a tooltip only while truncated
+        const cut = !!lab && lab.clientWidth > 0 && lab.scrollWidth > lab.clientWidth;
+        ok(button.getAttribute('aria-haspopup') === 'listbox' && lab.textContent === (el.selectedOptions[0]?.label || '') &&
+          (button.dataset.tip || '') === (cut ? lab.textContent : ''), 'native selection mirrored');
       });
       // The seeded cards are answered by now: measure a stand-in option with the board's own styles.
       const row = document.createElement('div');
@@ -1219,8 +1222,9 @@
       ok(!q('.pill.consul, .tag-consul', ctl), 'agent control: no inline pill');
       q('#senate-status').scrollIntoView({ block: 'center' });
       roleBadgeAt(q('#senate-status .consul-seat > .avatar'), 'consul', 'Senate Consul card');
-      ok(q('#senate-status .consul-name').textContent === 'Gem' && q('#senate-status .pill.consul').textContent === 'Consul',
-        'the Senate card names the Consul in text');
+      // Task #77 §5: the plaque has no Consul pill (the coin, the gold and the beam's count say it); its Dismiss names the role.
+      ok(q('#senate-status .consul-name').textContent === 'Gem' &&
+        q('#senate-status .consul-dismiss').getAttribute('aria-label') === 'Dismiss Gem as Consul', 'the Senate card names the Consul in text');
       await openRouteAudit();
       ok(qa('.proj-head .avatar-row .avatar').some((a) => a.getAttribute('aria-label') === 'Gem, Consul'), 'member avatars name the role');
       q('[data-tab="chats"]').click();

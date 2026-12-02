@@ -392,6 +392,7 @@ window.LyraGuestAdmin = (() => {
     const invite = section('Invite a guest', "Guests sign in at /guest. They see only the projects and tasks you share, can post and react in those chats, and can’t edit anything.");
     const invites = section('Open invites');
     const accounts = section('Guest accounts');
+    invite.classList.add('guest-invite'); invites.classList.add('guest-open'); accounts.classList.add('guest-accounts');   // Task #77 §9
     root().replaceChildren(invite, invites, accounts);
     status().replaceChildren();
     async function apply(b, method, suffix, body, success, issuedFor, after, conflictMessage) {
@@ -442,17 +443,28 @@ window.LyraGuestAdmin = (() => {
       apply(submit, 'POST', '/invites', body, '', { label: name.value || 'guest' });
     };
     const pending = data.invites.filter(i => !i.redeemed_at && !i.guest_id && i.expires_at * 1000 > Date.now());
-    for (const item of pending) {
-      const row = el('div', null, 'list-row'), details = el('div', null, 'grow');
-      row.dataset.inviteId = item.invite_id;
-      details.append(el('strong', item.label || 'Invitation'), el('div', accessSummary(item, projects), 'muted'));
-      const expiry = el('span', 'Expires in ' + plural(Math.max(1, Math.ceil((item.expires_at * 1000 - Date.now()) / 86400000)), 'day'), 'muted');
-      expiry.dataset.tip = new Date(item.expires_at * 1000).toLocaleString();
-      const cancel = button('Cancel', 'danger', () => {
-        if (window.confirm('Cancel this invite? The code will stop working.'))
-          apply(cancel, 'DELETE', '/invites/' + item.invite_id, undefined, 'Invitation cancelled.');
-      });
-      row.append(details, expiry, cancel); invites.append(row);
+    if (pending.length) {
+      // Task #77 §9: a compact table of Label, Access, Expires and Cancel.
+      const table = el('table', null, 'guest-invite-table'), head = el('tr'), body = el('tbody');
+      table.append(el('caption', 'Open guest invites', 'sr-only'));
+      for (const name of ['Label', 'Access', 'Expires']) { const th = el('th', name); th.scope = 'col'; head.append(th); }
+      const actions = el('th'); actions.scope = 'col'; actions.append(el('span', 'Actions', 'sr-only')); head.append(actions);
+      const thead = el('thead'); thead.append(head); table.append(thead, body);
+      for (const item of pending) {
+        const row = el('tr');
+        row.dataset.inviteId = item.invite_id;
+        const label = el('td', null, 'guest-invite-label'); label.append(el('strong', item.label || 'Invitation'));
+        const expiry = el('td', 'in ' + plural(Math.max(1, Math.ceil((item.expires_at * 1000 - Date.now()) / 86400000)), 'day'), 'num');
+        expiry.dataset.tip = new Date(item.expires_at * 1000).toLocaleString();
+        const cancel = button('Cancel', 'danger', () => {
+          if (window.confirm('Cancel this invite? The code will stop working.'))
+            apply(cancel, 'DELETE', '/invites/' + item.invite_id, undefined, 'Invitation cancelled.');
+        });
+        cancel.setAttribute('aria-label', 'Cancel the invite ' + (item.label || 'Invitation'));
+        const act = el('td', null, 'act'); act.append(cancel);
+        row.append(label, el('td', accessSummary(item, projects), 'muted'), expiry, act); body.append(row);
+      }
+      invites.append(table);
     }
     if (!pending.length) invites.append(el('p', 'No open invites.', 'muted'));
     const activeList = el('div');
@@ -462,18 +474,25 @@ window.LyraGuestAdmin = (() => {
     group.setAttribute('role', 'group');
     group.setAttribute('aria-label', 'Disabled accounts');
     let guests = data.guests;
-    const toggle = button('', 'guest-disclosure', () => {
+    const toggle = button('', 'guest-disclosure quiet-disclosure', () => {
       disabledExpanded = !disabledExpanded;
       renderAccounts();
     });
-    const chevron = el('span', null, 'guest-disclosure-chevron');
+    const chevron = el('span', null, 'guest-disclosure-chevron quiet-disclosure-chevron');
     chevron.setAttribute('aria-hidden', 'true');
     chevron.append(icon('chevron', 12));
     const toggleLabel = el('span'), count = el('span', null, 'conv-group-count');
     count.setAttribute('aria-hidden', 'true');
     toggle.setAttribute('aria-controls', group.id);
     toggle.append(chevron, toggleLabel, count);
-    accounts.append(activeList, empty);
+    const toolbar = el('div', null, 'guest-toolbar'), activePill = el('span', null, 'pill ok');
+    let filterQ = '';
+    const filter = el('input'); filter.type = 'search'; filter.placeholder = 'Filter guests'; filter.autocomplete = 'off';
+    filter.setAttribute('aria-label', 'Filter guests by username or shared scope');
+    filter.oninput = () => { filterQ = filter.value.trim().toLowerCase(); renderAccounts(); };
+    toolbar.append(activePill);
+    accounts.append(toolbar, activeList, empty);
+    const matches = g => !filterQ || (g.username + ' ' + accessSummary(g, projects)).toLowerCase().includes(filterQ);
 
     function guestRow(g) {
       const active = g.status === 'active';
@@ -535,8 +554,12 @@ window.LyraGuestAdmin = (() => {
     }
 
     function renderAccounts() {
-      const active = guests.filter(g => g.status === 'active');
-      const disabled = guests.filter(g => g.status === 'disabled')
+      const allActive = guests.filter(g => g.status === 'active');
+      activePill.textContent = allActive.length + ' active';
+      if (guests.length > 8) { if (!filter.isConnected) toolbar.append(filter); }
+      else if (filter.isConnected) { filter.remove(); filterQ = ''; filter.value = ''; }
+      const active = allActive.filter(matches);
+      const disabled = guests.filter(g => g.status === 'disabled' && matches(g))
         .sort((a, b) => (b.disabled_at ?? -Infinity) - (a.disabled_at ?? -Infinity));
       syncRows(activeList, active);
       empty.hidden = active.length > 0;
