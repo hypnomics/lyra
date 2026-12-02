@@ -205,7 +205,10 @@ William's sky needs colours the board doesn't have, so the scene gets its own sm
     - for Senators, Remove (`button.danger`, 30 px; 44 px on touch), named "Remove Senator standing from Cedar";
     - Consul tiles have a gold-mixed rim and no Remove, and their tooltip (`data-tip`) says "Holds Senator standing as Consul".
   - **Order:** Consuls first, then Senators alphabetically.
-  - **Appoint:** the last tile is the shared seat control's Senator form, a dashed "+ Appoint Senator" tile (the §5 dashed rim and muted ink, with `--senator-line` on hover and while open). It opens the existing `#senator-form` (select and "Appoint Senator", same ids) full width under the bench. Opening focuses the select, and Esc closes it and returns focus to the tile.
+  - **Appoint:** the last tile is the shared seat control's Senator form, a dashed "+ Appoint Senator" tile (the §5 dashed rim and muted ink, with `--senator-line` on hover and while open). It opens the existing `#senator-form` (select and "Appoint Senator", same ids) as one more bench item right after the "+" tile, two tracks wide (`grid-column: span 2`).
+    - It fills the last row's remaining tracks when two are free (4 a row at 1920), and otherwise wraps to start the next row.
+    - On a bench of one or two tracks (phones, 1440, the half card at 1920) that is a full row; below a 640 px container it is always `grid-column: 1 / -1`.
+    - Opening focuses the select, and Esc closes it and returns focus to the tile.
   - **Search:** a filter field appears only above 12 members. There are no filter chips.
 - **Role badges:** removed in round 3; its editor is §4a. Senators now spans the full row, so the bench shows 3 or more tiles a row at 1440 and wider.
 - **Role info and charters:** the tier tabs stay. At 1180 px and wider, Info and Charter sit side by side (`1fr` and `1.6fr`), while the stale notice, actions and status span both columns. The preview toggle works as today.
