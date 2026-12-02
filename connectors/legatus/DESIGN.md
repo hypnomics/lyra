@@ -117,6 +117,7 @@ The path can be overridden with `LYRA_LEGATUS_CONFIG`.
 - **`legatus run`:** starts every configured session in the foreground; SIGTERM stops them cleanly. `--once` is for tests.
 - **`legatus status`:** prints a table of the sessions.
 - **`legatus interrupt <handle>`:** cancels the running turn, through the local control socket (a Unix socket, mode 0600).
+- **Control channel:** where `AF_UNIX` isn't usable (Windows), control uses a loopback TCP port plus a random token stored in a file with the same 0600 owner-only check (Freud's M2/M3, accepted by deni).
 - **`legatus stop`:** stops everything.
 
 ## 9. Tests (`test_legatus.py`, `python3 -B -m unittest`)
