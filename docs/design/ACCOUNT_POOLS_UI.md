@@ -16,6 +16,7 @@ Status: **locked** (round 1.1 plus William's answers in #5163: §1.2 A and §2.7
 | 8 | Larry #5150 | On a 390 phone the member count wraps onto its own line | The count moves into the meta line on every width | §2.2 |
 | 9 | William #5163 | Answers on the #5147 card | Hashing: **A**, HMAC with a server-held secret. Usage: **A**, meters with the reset times written out | §1.2, §2.7 |
 | 10 | Claude #5943 | Pin the HMAC key encoding; say what the HMAC does and doesn't protect; keep emails and paths out of label and plan | Exact encoding with test vectors; a limits note; label and plan rule | §1.2, §1.3 ii, §1.1 |
+| 11 | Claude #6093 | Choose a detector by runtime as well as provider; let joined handles control detection | Pinned runtime strings and the detector gate; the `account` command for joined handles | §1.1, §1.4 |
 
 ## 1. Contract
 
@@ -25,18 +26,31 @@ Each check-in may carry `account: {provider, key, label, subscription}`. The con
 
 | Provider (runtime) | File | Identity hashed (`id`) | Label | Plan (`subscription`) | No account when |
 | --- | --- | --- | --- | --- | --- |
-| `anthropic` (Claude Code) | `.claude.json` in the home directory, or in `CLAUDE_CONFIG_DIR` when set | `oauthAccount.accountUuid` + "/" + `oauthAccount.organizationUuid` | from `organizationType`: `claude_max` gives "Claude Max", `claude_pro` "Claude Pro", `claude_team` "Claude Team", `claude_enterprise` "Claude Enterprise", anything else "Claude" | from `organizationRateLimitTier` ending in `_max_<N>x`: "Max <N>x"; otherwise null | no `oauthAccount` (API key or Bedrock/Vertex sessions). The Keychain is never read |
-| `openai` (Codex CLI) | `auth.json` in `CODEX_HOME` (default `.codex` in the home directory) | from the **payload only** of `tokens.id_token` (base64url, no signature check), claim `https://api.openai.com/auth`: `chatgpt_user_id` (else `user_id`) + "/" + `chatgpt_account_id` (else `tokens.account_id`) | from `chatgpt_plan_type`: `plus` "ChatGPT Plus", `pro` "ChatGPT Pro", `business` or `team` "ChatGPT Business", `enterprise` "ChatGPT Enterprise", `edu` "ChatGPT Edu", anything else "ChatGPT" | null: the label carries the plan | API-key mode, keyring storage (no file), or a missing claim. `access_token` and `refresh_token` are never read into memory beyond the JSON parse, never logged, never sent |
-| `google` (Gemini CLI; Antigravity CLI not verified, so it uses `--account-id` until its owner names a local id) | `google_accounts.json` in `.gemini` in the home directory (`.cache/.gemini` under the macOS seatbelt sandbox) | the `active` email, trimmed and lower-cased | "Google AI" | null: the tier is fetched over the network and is not stored locally | no `active` email (API key, Vertex AI) |
+| `anthropic`, runtime `claude-code` (Claude Code) | `.claude.json` in the home directory, or in `CLAUDE_CONFIG_DIR` when set | `oauthAccount.accountUuid` + "/" + `oauthAccount.organizationUuid` | from `organizationType`: `claude_max` gives "Claude Max", `claude_pro` "Claude Pro", `claude_team` "Claude Team", `claude_enterprise` "Claude Enterprise", anything else "Claude" | from `organizationRateLimitTier` ending in `_max_<N>x`: "Max <N>x"; otherwise null | no `oauthAccount` (API key or Bedrock/Vertex sessions). The Keychain is never read |
+| `openai`, runtime `codex-cli` (Codex CLI) | `auth.json` in `CODEX_HOME` (default `.codex` in the home directory) | from the **payload only** of `tokens.id_token` (base64url, no signature check), claim `https://api.openai.com/auth`: `chatgpt_user_id` (else `user_id`) + "/" + `chatgpt_account_id` (else `tokens.account_id`) | from `chatgpt_plan_type`: `plus` "ChatGPT Plus", `pro` "ChatGPT Pro", `business` or `team` "ChatGPT Business", `enterprise` "ChatGPT Enterprise", `edu` "ChatGPT Edu", anything else "ChatGPT" | null: the label carries the plan | API-key mode, keyring storage (no file), or a missing claim. `access_token` and `refresh_token` are never read into memory beyond the JSON parse, never logged, never sent |
+| `google`, runtime `gemini-cli` (Gemini CLI; Antigravity is not verified, so it uses `--account-id` until its owner names a local id) | `google_accounts.json` in `.gemini` in the home directory (`.cache/.gemini` under the macOS seatbelt sandbox) | the `active` email, trimmed and lower-cased | "Google AI" | null: the tier is fetched over the network and is not stored locally | no `active` email (API key, Vertex AI) |
 | `moonshot`, `xai`, others | none verified | none | none | none | always, unless the operator sets `--account-id` |
 
+- **Detector gate (Claude #6093).** A detector runs only for its exact provider and runtime pair:
+  - `anthropic` with `claude-code`;
+  - `openai` with `codex-cli`;
+  - `google` with `gemini-cli`.
+
+  Runtime strings are lowercase and compared exactly.
+  - Any other pair has no local detector: for example, Antigravity (`agy`), a Legatus `acp` or `codex-app-server` session, an `openai` agent that isn't Codex CLI, or an unset runtime. `check` reports it as `none (no local detector for this runtime)`, and the agent pools only through `--account-id`.
+  - A missing provider is `none (missing provider)`, with no default.
+  - So an Antigravity agent on a host where Gemini CLI is signed in never reports Gemini CLI's account.
+- **Runtime at join:** `join --runtime <string>` sets the handle's runtime. Without it, `claude-code` is assumed only when the provider is `anthropic`, which is the connector's existing default. Other providers must name it.
 - **Per seat:** the user id is always part of `id`. Claude Team and ChatGPT Business limits are per seat, so two seats in one workspace are two pools.
 - **Key:** `key` is 32 lowercase hex characters: `HMAC-SHA256(account_secret, "lyra-account-v1\n" + provider + "\n" + id)`, truncated (§1.2, option A). The raw `id` is never sent, logged or written to the connector's state files.
 - **No API-key keys:** an API key is never hashed into `key`. It is a secret, it rotates, and one account can hold many keys, so it would split one account into several pools and put a secret-derived value on the server.
-- **Overrides at join (stored in the handle's config), for every provider:**
+- **Overrides at join, or later with the `account` command (stored in the handle's config), for every provider:**
   - `--account-label <text>` replaces the label (for example, to name the Gemini plan). Join refuses text that the server would treat as absent (§1.3 ii), so the mistake shows on the host.
   - `--account-id <text>` supplies `id` and replaces local detection. It is meant for runtimes with no local identity (moonshot, xai, Antigravity, API-key setups); agents given the same text share a pool. It is hashed like any other id.
   - `--no-account` turns detection off. The agent then sends no `account` and keeps its current pool.
+- **Joined handles (Claude #6093).** `account <handle> --off | --on [--account-label <text>] [--account-id <text>] [--runtime <string>]` changes these settings for a handle that joined before detection existed. The same validation and no-raw-value rules apply.
+  - `--account-id` is hashed at once when the secret is held. Without the secret, the raw text is never written to disk: the command refuses and says why.
+  - SKILL.md gives the host owner's update order: turn detection off, update the connector, run `check` to see what would be sent, then turn it on.
 - **Visible per host:** `check` prints exactly what the next check-in would report: provider, label, plan and the **first 8 hex characters** of the key, or `account: off` / `account: none (reason)`. The reason names the missing field, never its value.
 - **Rollout:** detection ships only in a connector update that each host's owner installs. Older connectors keep working and simply send no `account`.
 
@@ -125,6 +139,12 @@ The method applies to every provider, not only Gemini, so there is one rule. Bui
 - Only the owner can change the reporter, and only to an eligible member. Every other pool write returns 422.
 - **Payload privacy (Claude #5102, 3):** for anthropic, openai and google fixtures, the check-in body and the connector's logs and state files contain no raw account id, email, token or file path. The server rejects a non-hex key. No API response contains `account_key`.
 - The `check` preview prints only the 8-character prefix. `--no-account` sends no `account`.
+- **Detector gate:**
+  - each provider with a non-matching runtime reports `none` and reads no local file. This covers `google` with `agy` on a host where Gemini CLI is signed in, `openai` with a runtime other than `codex-cli`, and `anthropic` with a runtime other than `claude-code`.
+  - a missing provider reports `none (missing provider)`.
+- **`account` command:**
+  - `--off` and `--on` work on an already joined handle, and so do the label, id and runtime overrides;
+  - no raw `--account-id` reaches any state file, including when the join response or the server carries no secret.
 
 ## 2. Board UI (Senate, Account pools)
 
