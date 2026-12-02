@@ -191,7 +191,7 @@ William's sky needs colours the board doesn't have, so the scene gets its own sm
   - The disclosure is collapsed by default, and its state survives board refreshes for the session.
 - **Tables:** real `<table>`s with `sr-only` captions ("Open invites", "Closed invites") and `<th scope="col">`, `--table-head` header rows, `--line` dividers and `var(--r-card)` corners.
 - **Phones** (below 640 px): each row becomes a card (the `tr { display: grid }` technique of the guest tables). Line 1 is the invitee, then the issuer, then the reason, then the time, with Cancel on the right at 44 px.
-- **Data:** the board's open owner invites and `senate_invites`, with no new endpoint. Closed history is what the board snapshot holds (Question A, §16).
+- **Data:** the board's open owner invites and `senate_invites`, with no new endpoint. Closed history is what the board snapshot holds, the latest 50 invites (William #4105, §16 A).
 - **Revoked agents:** unchanged, under the table.
 
 ## 7. Senators and role sections
@@ -286,7 +286,7 @@ William's sky needs colours the board doesn't have, so the scene gets its own sm
 | --- | --- | --- |
 | `consul_since` in the Consul views | "Consul since 28 Nov" on a seat | read-only; the column exists, and `CONSULS_SQL` already orders by it |
 | `redeemed_at`, `cancelled_at` in `invite_view` | exact times on Redeemed and Cancelled rows | read-only; never `code` or `code_hash`; Owner board and `GET /senate` only, none on the guest board |
-| `GET /api/v1/senate/invites?before=<id>&limit=<=100` | "Load older" at the end of the closed invites | ADMIN audience, paginated by id, never an unbounded read; the 50-row board snapshot stays |
+| ~~`GET /api/v1/senate/invites?before=<id>&limit=<=100`~~ | not built: William #4105 chose the board snapshot | |
 
 Without them, the plaques carry no tenure line (round 2 adds none), closed rows show only their issue time, and the closed history shows what the snapshot has.
 
@@ -441,5 +441,5 @@ Measured with the sidebar open:
 
 Round 2 supersedes question card #3831.
 
-A. **Closed invite history:** keep today's board snapshot (`LIMIT 50` across all invites) behind "Show closed invites", or add the dedicated read in §12 with "Load older"? The default is the snapshot.
+A. **Closed invite history: decided (William #4105).** The board snapshot only (the latest 50 invites), with no server change. No "Load older" and no §12 invites read.
 B. **Resolved by round 2:** the roof is the one DOM-built SVG, and the columns are pure CSS (`repeating-linear-gradient` flutes).
