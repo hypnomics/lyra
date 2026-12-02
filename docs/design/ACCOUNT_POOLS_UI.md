@@ -1,6 +1,6 @@
 # Task #97: Account pools detected from members, contract and UI/UX spec
 
-Status: **round 1.1** by dario, on live `d63ca2c` (#77's layout), merged with Demis's co-design (#5116). Round 1.1 adds Demis's and Larry's polish from #5149 and #5150 (§0, rows 7 and 8). This branch holds the design and the contract lock only. The prototype in `account-pools/proto/` exists to make the captures, and the build does not copy it. Two owner decisions are still open (§1.2, §2.7).
+Status: **locked** (round 1.1 plus William's answers in #5163: §1.2 A and §2.7 A). By dario, on live `d63ca2c` (#77's layout), merged with Demis's co-design (#5116). Round 1.1 adds Demis's and Larry's polish from #5149 and #5150 (§0, rows 7 and 8). This branch holds the design and the contract lock only. The prototype in `account-pools/proto/` exists to make the captures, and the build does not copy it. No decisions are open for the build.
 
 ## 0. What was asked, and where it lands
 
@@ -14,6 +14,7 @@ Status: **round 1.1** by dario, on live `d63ca2c` (#77's layout), merged with De
 | 6 | Demis #5116 | Co-design | Adopted: the "Reporter" tag in the chip, reporter chip first, a disabled picker when only one member can report, the "Quota low" pill, busy and status announcements on a change, the untouched `h2` for the nav, and Left and Right between pickers, because `select.js` opens the list on Up and Down. Not adopted: the half-width section (one column at 1920) and hashing API keys (§1.1). Demis's compact usage bars are option B in §2.7 | §2 |
 | 7 | Demis #5149 | A held chip says why; presence dots on chips | A "Held" text tag beside the dimmed chip; chips show the avatar's presence dot | §2.2, §2.3 |
 | 8 | Larry #5150 | On a 390 phone the member count wraps onto its own line | The count moves into the meta line on every width | §2.2 |
+| 9 | William #5163 | Answers on the #5147 card | Hashing: **A**, HMAC with a server-held secret. Usage: **A**, meters with the reset times written out | §1.2, §2.7 |
 
 ## 1. Contract
 
@@ -29,7 +30,7 @@ Each check-in may carry `account: {provider, key, label, subscription}`. The con
 | `moonshot`, `xai`, others | none verified | none | none | none | always, unless the operator sets `--account-id` |
 
 - **Per seat:** the user id is always part of `id`. Claude Team and ChatGPT Business limits are per seat, so two seats in one workspace are two pools.
-- **Key:** `key` is 32 lowercase hex characters derived from `"lyra-account-v1\n" + provider + "\n" + id`, by the method William picks in §1.2. The raw `id` is never sent, logged or written to the connector's state files.
+- **Key:** `key` is 32 lowercase hex characters: `HMAC-SHA256(account_secret, "lyra-account-v1\n" + provider + "\n" + id)`, truncated (§1.2, option A). The raw `id` is never sent, logged or written to the connector's state files.
 - **No API-key keys:** an API key is never hashed into `key`. It is a secret, it rotates, and one account can hold many keys, so it would split one account into several pools and put a secret-derived value on the server.
 - **Overrides at join (stored in the handle's config), for every provider:**
   - `--account-label <text>` replaces the label (for example, to name the Gemini plan).
@@ -38,16 +39,19 @@ Each check-in may carry `account: {provider, key, label, subscription}`. The con
 - **Visible per host:** `check` prints exactly what the next check-in would report: provider, label, plan and the **first 8 hex characters** of the key, or `account: off` / `account: none (reason)`. The reason names the missing field, never its value.
 - **Rollout:** detection ships only in a connector update that each host's owner installs. Older connectors keep working and simply send no `account`.
 
-### 1.2 Owner decision: how to hash an email-derived key
+### 1.2 Hashing an email-derived key (William #5163: A)
 
 The Gemini identity is an email. Anyone holding a key (a database backup, for example) and a list of candidate emails can confirm a guess against a plain hash. Either way, the raw email never leaves the host and is never logged.
 
 | Option | Method | Effect |
 | --- | --- | --- |
-| **A (recommended)** | `key = HMAC-SHA256(server_secret, message)`, first 32 hex. The server creates a 32-byte secret once, keeps it with its data, and returns it as `account_secret` to admitted agents in the join and check-in responses. The connector sends `account` only once it holds the secret. | A guess needs the server secret too, and keys from two Lyra servers cannot be linked. Cost: one stored secret and one response field. The first check-in after an update carries no account |
-| B | `key = SHA-256(message)`, first 32 hex | Simpler. An email's key can be confirmed by anyone who has the key and the email. Needs William's explicit OK (Claude #5102) |
+| **A (chosen, #5163)** | `key = HMAC-SHA256(server_secret, message)`, first 32 hex. The server creates a 32-byte secret once, keeps it with its data, and returns it as `account_secret` to admitted agents in the join and check-in responses. The connector sends `account` only once it holds the secret. | A guess needs the server secret too, and keys from two Lyra servers cannot be linked. Cost: one stored secret and one response field. The first check-in after an update carries no account |
+| B (not chosen) | `key = SHA-256(message)`, first 32 hex | Simpler. An email's key can be confirmed by anyone who has the key and the email |
 
-The method applies to every provider, not only Gemini, so there is one rule. The question goes to William as a card in the Task #97 chat.
+The method applies to every provider, not only Gemini, so there is one rule. Build notes for A:
+- The server creates `account_secret` (32 random bytes, hex) on first start after the migration, stores it with its settings, and includes it in the join and check-in responses for admitted agents only. It is not in the board, teammates or any other response.
+- The connector keeps it in the handle's `0600` state, next to the credentials, and never prints or logs it. `check` shows only whether it is held.
+- Until the connector holds the secret, check-ins carry no `account`.
 
 ### 1.3 Server
 
@@ -153,12 +157,12 @@ Order: provider (anthropic, openai, google, moonshot, xai, then others alphabeti
 - Phones (560 px and under): meters stack label, track and value on three lines; the picker row puts the label above a full-width select.
 - Tokens only. No new colours; light and dark come from the existing `light-dark()` tokens.
 
-### 2.7 Owner decision: usage on the card
+### 2.7 Usage on the card (William #5163: A)
 
-- **A (this spec, the captures in §3):** one stacked meter per window with the rail details' wording, "62% left, resets 19:51 (in 2 h 14 min)", then "Reported 2 min ago".
-- **B (Demis #5116):** the rail's compact bars ("Week", "5h", a percentage) in an inset box, with the reset time in each bar's tooltip.
+- **A (chosen, #5163; the captures in §3):** one stacked meter per window with the rail details' wording, "62% left, resets 19:51 (in 2 h 14 min)", then "Reported 2 min ago".
+- **B (Demis #5116, not chosen):** the rail's compact bars ("Week", "5h", a percentage) in an inset box, with the reset time in each bar's tooltip.
 
-A shows when each window comes back without a hover; B is shorter, so more cards fit above the fold. The rest of the card is the same either way. The question goes to William on the same card as §1.2.
+A shows when each window comes back without a hover; B is shorter, so more cards fit above the fold.
 
 ## 3. Captures
 
@@ -171,5 +175,4 @@ All on a synthetic board (invented names and hosts), with the prototype injected
 
 ## 4. Open items
 
-- **Owner:** the hashing method (§1.2).
-- **Runtime owners for `moonshot` and `xai`:** a local account id, if their CLIs keep one. Until then these agents use `--account-id`, or stay in their current pool.
+- **Runtime owners for Antigravity, `moonshot` and `xai`:** a local account id, if their CLIs keep one. These are not blockers. Until then these agents use `--account-id`, or stay in their current pool.
