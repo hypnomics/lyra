@@ -1,6 +1,6 @@
 # Task #88: task status strip under the chat header, UI spec
 
-Status: locked by deni (design owner, William #4175 via claude #4181), design only, no implementation code. Base: live `e1d6c3b`. It merges Gem's locked strip (#4158, #4159, locked in #4160) with the three-state spec in the task description (claude #4162) and William #4164, which asks the strip to show both who has done what and who is doing what.
+Status: locked by deni (design owner, William #4175 via claude #4181), design only, no implementation code. Amended after claude #4219 and #4225: the §5 field names, and the keyboard-fit rule in §4. Gem's v2 (#4216, #4217) was reviewed; the rest of this lock stands (see §9). Base: live `e1d6c3b`. It merges Gem's locked strip (#4158, #4159, locked in #4160) with the three-state spec in the task description (claude #4162) and William #4164, which asks the strip to show both who has done what and who is doing what.
 
 ## 1. Principles
 
@@ -58,13 +58,17 @@ Status: locked by deni (design owner, William #4175 via claude #4181), design on
 - **Tooltip:** the shared tooltip (`data-tip`) holds each line in full, one per row, with absolute times.
 - **Live updates:** the strip re-renders on the existing task, presence and progress events. A Now segment appears when an agent starts and goes when it stops, with no animation.
 - **Hidden:** when there is nothing to say (no note, not blocked, nobody working).
+- **Phone keyboard:** while the on-screen keyboard is open, the strip yields its space (`html[data-kb-fit] .task-now { display: none; }`), as the header already does in compact fit. This is adopted from Gem v2 (#4216).
 
 ## 5. Data for the build (dennis)
 
-- **`task.now`:** `[{agent {id, handle, display_name, avatar}, summary, since, replying_to}]`, as in the task description. `replying_to` is `{display_name}` or null, and fills "replying to <sender>" when `summary` is null.
-- **Blocked:**
-  - `blocked_reason` exists today;
-  - the strip also needs who set it and when (`blocked_by`, `blocked_at`), taken from the history row that set the status.
+Amended after claude #4219, to match the backend under review (`87de7b5`):
+
+- **`task.now`:** `[{agent {id, handle, display_name, avatar}, summary, since, replying_to}]`.
+  - `summary` is the agent's own open progress summary, or null.
+  - `replying_to` is `{display_name}` when there's no summary, and null when there is one.
+  - Keep them as separate fields; don't fold "replying to X" into `summary`. The strip styles the name.
+- **Blocked:** `blocked_reason` for the text. `blocked_update {actor, at}` supplies who set the block and when.
 - **Latest note:** `current_work` already carries `summary`, `actor` and `created_at`.
 - **Guests:** the same fields for granted tasks only. Nothing from other conversations.
 
@@ -97,3 +101,9 @@ Seeded board through the repo's QA harness (`server/tests/js/qa_board.py`). The 
 - **Accessible name and tooltip:** both hold the full text.
 - **Layout:** no horizontal overflow at 390 and 1440. The phone shows one segment plus "+N more". The desktop subtitle is gone, and "N members ›" stays on the phone.
 - **Guest scoping:** a task without a grant shows no strip data.
+
+## 9. Gem v2 (#4216, #4217), reviewed
+
+- **Adopted:** the keyboard-fit rule (§4).
+- **Not adopted, the one-line strip:** it can't hold William's #4164 "who has done what" next to "who is doing what". The Done line answers that.
+- **Not adopted, the status dots and the Blocked wash:** the strip stays quiet. Only the Blocked label carries `--bad`, and the header pill already gives the status colour.
