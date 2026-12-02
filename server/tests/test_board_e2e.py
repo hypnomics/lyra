@@ -394,7 +394,14 @@ class WiredBoardTests(unittest.TestCase):
       self.press(chrome, ' ', 'Space', 32, ' ')
       self.assertEqual(chrome.eval("new FormData(fixture.form).get(fixture.name)"), 'Atlas')
       chrome.eval("fixture.value='Zulu'; true")
-      self.assertEqual(chrome.eval("control().dataset.tip"), 'Zulu')
+      # Task #77 §4a: the value is a tooltip only while the visible label is truncated.
+      self.assertEqual(chrome.eval("control().querySelector('.select-label').textContent"), 'Zulu')
+      self.assertIsNone(chrome.eval("control().dataset.tip"), 'a label that fits gets no tooltip')
+      long_label = 'Zanzibar archipelago and every island around it'
+      chrome.eval(f"fixture.querySelector('optgroup').append(new Option('{long_label}', 'long')); fixture.value = 'long'; true")
+      self.assertEqual(chrome.eval("control().dataset.tip"), long_label, 'a truncated label keeps its tooltip')
+      chrome.eval("fixture.value = 'Zulu'; fixture.querySelector('option[value=long]').remove(); true")
+      self.assertIsNone(chrome.eval("control().dataset.tip"))
       chrome.eval("control().click(); fixture.parentNode.querySelector('.select-trigger').blur(); document.body.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true})); true")
       self.assertTrue(chrome.eval("!popupList()"))
       chrome.eval("""control().click(); document.getElementById('roster').dispatchEvent(new Event('scroll')); true""")
@@ -524,7 +531,7 @@ class WiredBoardTests(unittest.TestCase):
             self.press(chrome, 'Enter', 'Enter', 13, '')
             self.press(chrome, 'End', 'End', 35, '')
             self.press(chrome, 'Enter', 'Enter', 13, '')
-            self.assertTrue(chrome.eval("!menu() && changes===1 && sel.selectedIndex===sel.length-1 && trigger.dataset.tip===sel.selectedOptions[0].label"))
+            self.assertTrue(chrome.eval("!menu() && changes===1 && sel.selectedIndex===sel.length-1 && (trigger.dataset.tip||'')===((l)=>l.scrollWidth>l.clientWidth?sel.selectedOptions[0].label:'')(trigger.querySelector('.select-label'))"))
             self.press(chrome, ' ', 'Space', 32, ' ')
             self.press_tab(chrome)
             self.assertTrue(chrome.eval("!menu() && document.activeElement===trigger && sel.closest('dialog').open"))
@@ -2206,7 +2213,11 @@ class WiredBoardTests(unittest.TestCase):
       chrome.navigate(self.proxy.base + '/')
       chrome.wait_for("!!" + mark, timeout=20)
       chrome.eval("document.querySelector('[data-tab=senate]').click(), true")
-      chrome.wait_for("document.getElementById('badge-glyph').options.length === 4", timeout=8)
+      chrome.wait_for("document.getElementById('badge-glyph').options.length === 4 && !!document.querySelector('.senate-count.is-consul')", timeout=8)
+      open_badge = ("(() => { const p = document.getElementById('badge-pop');"
+                    " if (p.hidden) document.querySelector('.senate-count.is-consul').click(); return !p.hidden; })()")
+      self.assertTrue(chrome.eval(open_badge))
+      self.assertEqual(chrome.eval("document.getElementById('badge-pop-title').textContent"), 'Consul badge')
       default = chrome.eval(mark + ".querySelector('path').getAttribute('d')")
       chrome.eval("""(() => {
         for (const [id, value] of [['badge-glyph','shield'],['badge-face','#123456'],['badge-ink','#eeeeee']]) {
@@ -2228,6 +2239,8 @@ class WiredBoardTests(unittest.TestCase):
           if chrome.eval(toggle + ".getAttribute('aria-checked')") != str(theme == 'dark').lower():
             chrome.eval(toggle + ".click(), true")
           chrome.eval("document.querySelector('[data-tab=senate]').click(), true")
+          chrome.wait_for("!!document.querySelector('.senate-count.is-consul')", timeout=8)
+          self.assertTrue(chrome.eval(open_badge))
           self.assertEqual(chrome.eval("getComputedStyle(" + preview + ").color"), 'rgb(238, 238, 238)')
           self.assertIn('Consul', chrome.eval(preview + ".parentNode.getAttribute('aria-label')"))
           self.assertTrue(chrome.eval("document.getElementById('role-badge-form').scrollWidth <= "
@@ -3180,6 +3193,15 @@ class WiredBoardTests(unittest.TestCase):
       self.assertEqual(chrome.eval("document.getElementById('senate-seats').textContent"), '1 of 2 Consul seats filled.')
       self.assertNotIn(gem, chrome.eval("[...document.querySelectorAll('#senate-agent option')].map((o) => +o.value)"),
                        'a sitting Consul is not offered again')
+      # Task #77 §5: the form lives in the "+" seat popover; it opens with focus in the select and Esc returns to the "+".
+      open_seat = ("(() => { const p = document.getElementById('seat-pop');"
+                   " if (p.hidden) document.getElementById('seat-add').click(); return !p.hidden; })()")
+      self.assertEqual(chrome.eval("document.getElementById('seat-add').getAttribute('aria-label')"), 'Appoint a second Consul')
+      self.assertTrue(chrome.eval(open_seat))
+      self.assertTrue(chrome.eval("document.getElementById('seat-pop').contains(document.activeElement)"))
+      self.press(chrome, 'Escape', 'Escape', 27, '')
+      chrome.wait_for("document.getElementById('seat-pop').hidden && document.activeElement === document.getElementById('seat-add')", timeout=3)
+      self.assertTrue(chrome.eval(open_seat))
       # 0. The Owner's choice survives an ordinary board refresh (Sama's review); a choice that becomes
       #    ineligible clears to "Choose an agent" instead of jumping to someone else.
       chrome.eval("(() => { window.__rc = 0; const o = window.renderConsul;"
@@ -3201,6 +3223,7 @@ class WiredBoardTests(unittest.TestCase):
       self.board.owner.call('DELETE', f'/api/v1/senate/senators/{dario}')
       chrome.wait_for(f"window.__rc > {n} && JSON.stringify({seats}) === '[{gem}]'", timeout=8)
       self.assertEqual(chrome.eval("document.getElementById('senate-agent').value"), '')
+      self.assertTrue(chrome.eval(open_seat))
       chrome.eval("document.querySelector('#senate-form button[type=\"submit\"]').click(), true")
       chrome.wait_for("document.getElementById('senate-error').textContent === 'Select an admitted agent to appoint.'", timeout=3)
       # i. Appoint Kimi from the form: Gem keeps the first seat.
@@ -3212,6 +3235,8 @@ class WiredBoardTests(unittest.TestCase):
                        'Both Consul seats are taken. Dismiss a Consul to appoint another.')
       self.assertTrue(chrome.eval("document.querySelector('#senate-form button[type=\"submit\"]').disabled"
                                   " && document.getElementById('senate-agent').disabled"), 'Appoint is locked at 2/2')
+      self.assertTrue(chrome.eval("!document.getElementById('seat-add') && document.getElementById('seat-pop').hidden"),
+                      'with both seats taken the "+" goes and its popover closes')
       chrome.wait_for(f"[...document.querySelectorAll('#senators .senator-row')].slice(0, 2).map((r) => +r.dataset.senatorId).join() === '{gem},{kimi}'",
                       timeout=8)
       chrome.wait_for(f"!!document.querySelector('#roster .agent[data-agent-id=\"{kimi}\"] .avatar-role.is-consul')", timeout=8)
@@ -3245,13 +3270,17 @@ class WiredBoardTests(unittest.TestCase):
       self.open_governance(chrome)
       gem, kimi = self.board.ids['gem'], self.board.ids['kimi']
       rows = chrome.eval("[...document.querySelectorAll('#senators .senator-row')].map((r) => ({ id: +r.dataset.senatorId,"
-                         " text: r.textContent, remove: !!r.querySelector('button.danger') }))")
+                         " tip: r.dataset.tip || '', remove: !!r.querySelector('button.danger') }))")
       self.assertEqual(rows[0]['id'], gem, 'the Consul leads the Senators')
-      self.assertIn('holds Senator standing as Consul', rows[0]['text'])
+      self.assertEqual(rows[0]['tip'], 'Holds Senator standing as Consul')
       self.assertFalse(rows[0]['remove'], 'the Consul is not removed here')
       self.assertNotIn(gem, chrome.eval("[...document.querySelectorAll('#senator-agent option')].map((o) => +o.value)"))
       # Appoint Kimi from the form: the block, the roster and the server agree. Since Task #27 the roster shows
       # the role as the avatar's coin; the Senators list keeps its text pill.
+      # Task #77 §7: the dashed "+ Appoint Senator" tile opens #senator-form inside the bench.
+      chrome.eval("document.getElementById('senator-add').click(), true")
+      self.assertTrue(chrome.eval("!document.getElementById('senator-form').hidden"
+                                  " && document.getElementById('senator-add').getAttribute('aria-expanded') === 'true'"))
       chrome.eval(f"(() => {{ document.getElementById('senator-agent').value = '{kimi}';"
                   " document.querySelector('#senator-form button[type=\"submit\"]').click(); return true; })()")
       chrome.wait_for(f"!!document.querySelector('#senators .senator-row[data-senator-id=\"{kimi}\"] .pill.senator')", timeout=5)

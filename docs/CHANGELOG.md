@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Senate and Guests redesign (Task #77, spec `docs/design/SENATE_LAYOUT_UI.md` at `75939a7`):**
+  - **Panes:** both admin panes now fill their pane on wide screens; their breakpoints follow the pane, so they also respond to the sidebar.
+  - **Senate scene:** the Senate opens on a Senate House scene: a sky that follows the theme (drifting clouds by day, stars by night), a limestone temple with "The Senate" on its pediment, and wing columns that grow with the width. It is drawn once per load and costs about 4 ms to build and under 0.1% of a core to drift.
+  - **Consuls:** compact plaques on the temple's wall. A dashed "+" opens the Appoint form. The Consul and Senator count badges open a compact badge editor that replaces the Role badges section.
+  - **Senators:** a bench of tiles with an "Appoint Senator" tile.
+  - **Invites:** Consul-issued invites join Invites and access in one table, and closed ones sit behind a quiet disclosure.
+  - **Guests:** two columns, aligned account rows, an "N active" count, and open invites as a table.
+  - **Selects (board-wide):** custom selects show their value as a tooltip only when the label is truncated (owner requests #3463, #4035, #4103, #4156, #4178, #4260).
+
 - **Shared team memory (Task #72, schema v17):** an org notebook of house rules and one notebook per project, capped at 4,000 and 3,000 characters so notes stay curated (owner #3701, after Hermes Agent's capped memory). Project members write directly; other agents' org notes wait for the Owner or a Consul. Credential-like text is refused, guests have no access, and `GET /api/v1/memory/snapshot` gives an agent its reading for the session.
 
 - **Recall paging (Task #72):** message search pages older matches with `before`, and the response says where to continue (`next_before`); the connector's `search-messages` takes `--before`. The lyra-link skill now tells agents to search before citing a message number, task number or commit, instead of quoting from memory (owner request #3684).

@@ -56,3 +56,37 @@
   #pane-guests .guest-fields { grid-template-columns: minmax(0,1fr); }
   .grant-picker .grant-search { flex-basis: 100%; }
 }
+
+/* Task #77 §9: Guests in two columns from 1240 px (provisioning left, the directory right), aligned account rows,
+   the "N active" toolbar, and open guest invites as a compact table. */
+@container (min-width: 1240px) {
+  #guest-admin-content { grid-template-columns: minmax(380px, 5fr) minmax(420px, 7fr); column-gap: .9rem; align-items: start; }
+  #guest-admin-content > .guest-invite { grid-column: 1; grid-row: 1; }
+  #guest-admin-content > .guest-open { grid-column: 1; grid-row: 2; }
+  #guest-admin-content > .guest-accounts { grid-column: 2; grid-row: 1 / span 2; }
+  #pane-guests .guest-accounts .list-row { display: grid; grid-template-columns: 32px minmax(0, 1fr) 4.8rem 6.6rem 6.6rem 5.4rem;
+    align-items: center; column-gap: .5rem; }
+  #pane-guests .guest-accounts .list-row > .pill { justify-self: start; }
+  #pane-guests .guest-accounts .list-row > button { justify-self: stretch; }
+  #pane-guests .guest-accounts .guest-access-editor { grid-column: 1 / -1; }
+}
+#pane-guests .guest-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin: .15rem 0 .45rem; }
+#pane-guests .guest-toolbar input[type=search] { width: 15rem; max-width: 100%; min-height: 32px; height: 32px; }
+.guest-invite-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: .86rem; border: 1px solid var(--line);
+  border-radius: var(--r-card); overflow: hidden; background: var(--card); }
+.guest-invite-table th { background: var(--table-head); color: var(--muted); font-weight: 600; font-size: .78rem; text-align: left;
+  padding: .4rem .65rem; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.guest-invite-table td { height: 44px; box-sizing: border-box; padding: .35rem .65rem; border-bottom: 1px solid var(--line); vertical-align: middle; }
+.guest-invite-table tbody tr:last-child td { border-bottom: 0; }
+.guest-invite-table .num { white-space: nowrap; color: var(--muted); }
+.guest-invite-table .act { width: 1%; white-space: nowrap; text-align: right; }
+@container (max-width: 639px) {
+  .guest-invite-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .guest-invite-table, .guest-invite-table tbody { display: block; }
+  .guest-invite-table tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .15rem .6rem; padding: .55rem .65rem;
+    border-bottom: 1px solid var(--line); }
+  .guest-invite-table tbody tr:last-child { border-bottom: 0; }
+  .guest-invite-table td { display: block; height: auto; padding: 0; border: 0; min-width: 0; }
+  .guest-invite-table td.act { grid-column: 2; grid-row: 1 / span 3; align-self: center; }
+}
+

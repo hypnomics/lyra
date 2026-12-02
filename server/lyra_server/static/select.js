@@ -16,11 +16,19 @@
     ).join(' ').trim() || sel.dataset.tip;
   }
 
+  // Task #77 §4a: the value is a tooltip only while the visible label is truncated, so a fully shown "Crown" gets no
+  // "Crown" tooltip. Measured again just before a tooltip could show (pointerover and focusin on the button itself).
+  function syncTip(c) {
+    const { button, label } = c;
+    if (label.clientWidth && label.scrollWidth > label.clientWidth) button.dataset.tip = label.textContent;
+    else delete button.dataset.tip;
+  }
+
   function sync(c) {
     const { sel, button, label } = c;
     const text = textOf(sel.selectedOptions[0]);
     if (label.textContent !== text) label.textContent = text;
-    button.dataset.tip = text;
+    syncTip(c);
     button.disabled = sel.matches(':disabled');
     button.setAttribute('aria-label', fieldName(sel) || text);
     for (const attr of ['aria-labelledby', 'aria-describedby', 'aria-invalid']) {
@@ -81,6 +89,7 @@
     sel.addEventListener('click', ev => {
       if (!coarse.matches) { ev.preventDefault(); button.focus(); if (!popup || popup.c !== c) open(c); }
     });
+    for (const type of ['pointerover', 'focusin']) button.addEventListener(type, () => syncTip(c));
     button.addEventListener('click', () => {
       if (popup?.c === c) close(true);
       else open(c);
