@@ -100,6 +100,25 @@ class FilterTests(IsolatedHome, unittest.TestCase):
     self.assertEqual(normalize({'sessionUpdate': 'future', 'secret': 1}, self.workspace), [])
     self.assertEqual(normalize({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'image'}}, self.workspace), [])
 
+  def test_progress_omits_targets_containing_local_identities(self):
+    cases = [
+      ('dir/draft-qa-user.txt', 'active:read'),
+      ('qa-node.log', 'active:read'),
+      ('logs/QA-NODE.Example.TEST.log', 'active:read'),
+      ('archived-QA-USER/notes.md', 'active:read'),
+      ('docs/qa-guide.md', 'active:read docs/qa-guide.md'),
+    ]
+    with patch.dict(os.environ, {'USER': 'qa-user', 'USERNAME': 'qa'}), \
+         patch('legatuslib.events.socket.gethostname', return_value='Qa-Node.example.test'):
+      for path, expected in cases:
+        with self.subTest(path=path):
+          summary = Summary()
+          call = {'sessionUpdate': 'tool_call', 'toolCallId': 'x', 'kind': 'read',
+                  'locations': [{'path': path}]}
+          for event in normalize(call, self.workspace):
+            summary.consume(event)
+          self.assertEqual(summary.progress()['bullets'], [{'state': 'active', 'text': expected}])
+
   def test_non_path_targets_only_report_kind(self):
     cases = [('execute', 'echo private'), ('fetch', 'https://machine/private'),
              ('search', 'find /home/private'), ('search', 'private search terms')]
@@ -289,6 +308,40 @@ sys.stdin.buffer.read()
     self.assertEqual(sum(m.get('method') == 'initialize' for m in trace), 2)
     self.assertEqual([m['params']['prompt'][0]['text'] for m in trace
                       if m.get('method') == 'session/prompt'], ['first', 'fresh'])
+
+  async def test_pending_cancel_write_uses_turn_deadline(self):
+    client = await self.start({'steps': [
+      {'update': {'sessionUpdate': 'plan', 'entries': []}}, {'wait_cancel': True}]})
+    client.CANCEL_GRACE = client.TERMINATE_GRACE = .1
+    conn = client.connection
+    turn = asyncio.create_task(client.prompt('first'))
+    try:
+      async def wait_for_plan():
+        while not any(e['kind'] == 'plan' for e in self.events):
+          await asyncio.sleep(.01)
+      await asyncio.wait_for(wait_for_plan(), 4)
+      # The transport write can complete only after escalation starts.
+      terminated = asyncio.Event()
+      async def pending_write(method, params):
+        self.assertEqual(method, 'session/cancel')
+        await terminated.wait()
+
+      terminate = conn.terminate
+      async def terminate_child(grace):
+        terminated.set()
+        await terminate(grace)
+
+      with patch.object(conn, 'notify', side_effect=pending_write) as write, \
+           patch.object(conn, 'terminate', side_effect=terminate_child) as stop:
+        await asyncio.wait_for(client.cancel(), 4)
+        write.assert_awaited_once()
+        stop.assert_awaited_once_with(client.TERMINATE_GRACE)
+      self.assertEqual(await asyncio.wait_for(turn, 4), {'stopReason': 'cancelled'})
+      self.assertEqual(self.events[-2], {'kind': 'message.final', 'text': 'Stopped on request.'})
+    finally:
+      if not turn.done():
+        turn.cancel()
+      await asyncio.gather(turn, return_exceptions=True)
 
   async def test_forced_cancel_recovers_without_replaying(self):
     client = await self.start({'ignore_cancel': True, 'ignore_term': True, 'steps': [

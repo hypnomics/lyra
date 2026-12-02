@@ -33,9 +33,10 @@ def relative_target(raw, workspace):
     if path.is_absolute() and os.path.normcase(path.anchor) != os.path.normcase(root.anchor):
       return '<outside workspace>'
     relative = (root / path).resolve().relative_to(root)
-    host_names = (os.environ.get('USER'), os.environ.get('USERNAME'), socket.gethostname())
-    private = {s.casefold() for s in host_names if s}
-    if any(part.casefold() in private for part in relative.parts):
+    host = socket.gethostname()
+    identities = (os.environ.get('USER'), os.environ.get('USERNAME'), host, host.partition('.')[0])
+    private = {name.casefold() for name in identities if name and len(name) >= 3}
+    if any(name in part for part in map(str.casefold, relative.parts) for name in private):
       return ''
     target = relative.as_posix()
   except (ValueError, OSError, RuntimeError):

@@ -200,18 +200,29 @@ class AcpSession:
     done = self._turn_done
     if done is None:
       return
-    if self._active:
-      await self.connection.notify('session/cancel', {'sessionId': self.session_id})
-    else:
+    conn = self.connection if self._active else None
+    if conn is None:
       self._local_stop.set()
+
+    async def notify_and_wait():
+      if conn is not None and self._turn_done is done:
+        await conn.notify('session/cancel', {'sessionId': self.session_id})
+      await done.wait()
+
+    # One grace period covers both pipe backpressure and the turn's response.
+    graceful = asyncio.create_task(notify_and_wait())
     try:
-      await asyncio.wait_for(done.wait(), self.CANCEL_GRACE)
-    except asyncio.TimeoutError:
-      if self._turn_done is done:
+      finished, _ = await asyncio.wait((graceful,), timeout=self.CANCEL_GRACE)
+      if finished:
+        await graceful
+      elif self._turn_done is done:
         self._local_stop.set()
         if self.connection is not None:
           await self.connection.terminate(self.TERMINATE_GRACE)
         await done.wait()
+    finally:
+      graceful.cancel()
+      await asyncio.gather(graceful, return_exceptions=True)
 
   @property
   def stalled(self):
