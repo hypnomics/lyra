@@ -254,8 +254,11 @@ class Session:
                 except LyraError as exc:
                     if exc.status != 409:
                         raise
-                    store.ledger_set(self.handle, mid, state="superseded")
-                    continue
+                    if exc.code == "stale_lease":
+                        store.ledger_set(self.handle, mid, state="superseded")
+                        continue
+                    if exc.code not in ("message_final", "lease_closed"):
+                        raise
             if state in ("handing", "handed"):
                 rec = store.ledger_set(self.handle, mid, state="reply_pending",
                                        reply="The host restarted before the turn could finish.")

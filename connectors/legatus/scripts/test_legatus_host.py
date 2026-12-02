@@ -122,6 +122,10 @@ class Loopback(Isolated, fixture.ServerCase):
         _, page = self.owner_client.call("GET", f"/api/v1/conversations/{msg['conversation_id']}/messages")
         return [m["body"] for m in page["messages"] if (m.get("reply_to") or {}).get("id") == msg["id"]]
 
+    def prompt_count(self):
+        entries = self.trace.read_text(encoding="utf-8").splitlines()
+        return sum(json.loads(line).get("method") == "session/prompt" for line in entries)
+
     def wait_for(self, predicate, timeout=15):
         end = time.monotonic()+timeout
         while time.monotonic()<end:
@@ -139,6 +143,92 @@ class Loopback(Isolated, fixture.ServerCase):
         self.cli("run", "--once")
         self.assertEqual(self.answers(msg), ["The host restarted before the turn could finish."])
         self.assertEqual(store.ledger_get(self.h, msg["id"])["state"], "acked")
+
+    def test_exhausted_handing_lease_posts_one_notice_after_ack_outage(self):
+        msg = self.send("last attempt, ack unavailable")
+        mid = msg["id"]
+        for attempt in range(1, self.settings.max_attempts):
+            self.assertEqual(self.claim(self.agent_client)["attempt"], attempt)
+            self.clock.advance(self.settings.lease_sec + 1)
+
+        outage = fixture.web.ApiError(503, "unavailable", "ack not accepted")
+        with patch.object(self.app, "ack", side_effect=outage) as ack:
+            self.assertNotEqual(self.cli("run", "--once", check=False).returncode, 0)
+        ack.assert_called_once()
+        record = store.ledger_get(self.h, mid)
+        self.assertEqual((record["state"], record["lease_id"]), ("handing", ack.call_args.args[1]))
+        self.assertEqual(self.app.message_view(mid)["attempts"], self.settings.max_attempts)
+        self.clock.advance(self.settings.lease_sec + 1)
+        self.assertIsNone(self.claim(self.agent_client)["message"])
+        final = self.app.message_view(mid)
+        self.assertEqual((final["state"], final["state_reason"]), ("failed", "delivery attempts exhausted"))
+        self.assertEqual(self.answers(msg), [])
+
+        for _ in range(2):
+            self.cli("run", "--once")
+            self.assertEqual(self.answers(msg), ["The host restarted before the turn could finish."])
+            self.assertEqual(store.ledger_get(self.h, mid)["state"], "acked")
+        self.assertEqual(self.prompt_count(), 0)
+
+    def test_stale_handing_lease_yields_to_the_active_attempt(self):
+        msg = self.send("newer attempt still active")
+        mid = msg["id"]
+        old = self.claim(self.agent_client)
+        store.ledger_set(self.h, mid, state="handing", lease_id=old["lease_id"])
+        self.clock.advance(self.settings.lease_sec + 1)
+
+        async def verify():
+            restarting = self.session()
+            active = self.session()
+            claim = active.client.claim
+
+            def claim_during_restart(**kwargs):
+                newer = claim(**kwargs)
+                self.assertEqual((newer["message"]["id"], newer["attempt"]), (mid, 2))
+                self.assertNotEqual(newer["lease_id"], old["lease_id"])
+                # Recover the old ledger while the new lease is outstanding.
+                restarting.recover()
+                self.assertEqual(store.ledger_get(self.h, mid)["state"], "superseded")
+                self.assertEqual(self.answers(msg), [])
+                return newer
+
+            await active.connect()
+            try:
+                with patch.object(active.client, "claim", side_effect=claim_during_restart):
+                    self.assertTrue(await active.step(once=True))
+            finally:
+                await active.adapter.close()
+
+        asyncio.run(verify())
+        self.cli("run", "--once")
+        self.assertEqual(self.answers(msg), ["hello world"])
+        self.assertEqual(self.prompt_count(), 1)
+        self.assertEqual(store.ledger_get(self.h, mid)["state"], "acked")
+        self.assertEqual(self.app.message_view(mid)["attempts"], 2)
+
+    def test_closed_handing_lease_records_permanent_notice_failure(self):
+        msg = self.send("closed lease")
+        mid = msg["id"]
+        lease = self.claim(self.agent_client)["lease_id"]
+        status, _ = self.agent_client.call("POST", f"/api/v1/deliveries/{lease}/failed", {})
+        self.assertEqual(status, 200)
+        store.ledger_set(self.h, mid, state="handing", lease_id=lease)
+
+        conflict = fixture.web.ApiError(409, "unknown_conflict", "retry recovery later")
+        with patch.object(self.app, "ack", side_effect=conflict):
+            self.assertNotEqual(self.cli("run", "--once", check=False).returncode, 0)
+        self.assertEqual(store.ledger_get(self.h, mid)["state"], "handing")
+        self.assertEqual(self.answers(msg), [])
+
+        rejected = fixture.web.ApiError(404, "no_message", "cannot reply")
+        with patch.object(self.app, "reply", side_effect=rejected) as reply:
+            self.assertNotEqual(self.cli("run", "--once", check=False).returncode, 0)
+            self.cli("run", "--once")
+        reply.assert_called_once()
+        self.assertEqual(reply.call_args.args[2], "The host restarted before the turn could finish.")
+        record = store.ledger_get(self.h, mid)
+        self.assertEqual((record["state"], record["reply_error"]), ("reply_failed", "no_message"))
+        self.assertEqual(self.prompt_count(), 0)
 
     def test_last_lease_survives_post_claim_checkin_failure(self):
         msg = self.send("last delivery attempt")
@@ -174,8 +264,7 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual(self.answers(msg), ["The host restarted before the turn could finish."])
         self.assertEqual(self.app.message_view(mid)["state"], "delivered")
         self.assertEqual(store.ledger_get(self.h, mid)["state"], "acked")
-        trace = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines()]
-        self.assertFalse(any(entry.get("method") == "session/prompt" for entry in trace))
+        self.assertEqual(self.prompt_count(), 0)
 
     def test_transient_post_claim_checkin_retries_same_lease(self):
         msg = self.send("transient check-in failure")
@@ -203,8 +292,7 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual(self.app.message_view(mid)["attempts"], 1)
         self.assertEqual(store.ledger_get(self.h, mid)["state"], "acked")
         self.assertEqual(self.answers(msg), ["hello world"])
-        trace = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(sum(entry.get("method") == "session/prompt" for entry in trace), 1)
+        self.assertEqual(self.prompt_count(), 1)
 
     def test_roundtrip_once_and_recovery(self):
         msg = self.send("one")
