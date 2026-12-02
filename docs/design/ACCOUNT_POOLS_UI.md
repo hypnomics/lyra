@@ -16,6 +16,7 @@ Status: **locked** (round 1.1 plus William's answers in #5163: §1.2 A and §2.7
 | 8 | Larry #5150 | On a 390 phone the member count wraps onto its own line | The count moves into the meta line on every width | §2.2 |
 | 9 | William #5163 | Answers on the #5147 card | Hashing: **A**, HMAC with a server-held secret. Usage: **A**, meters with the reset times written out | §1.2, §2.7 |
 | 10 | Claude #5943 | Pin the HMAC key encoding; say what the HMAC does and doesn't protect; keep emails and paths out of label and plan | Exact encoding with test vectors; a limits note; label and plan rule | §1.2, §1.3 ii, §1.1 |
+| 12 | Claude #6204 | A legacy account label can hold an email; the Task #45 privacy test must survive the removed controls | Account label never shown and not in the browser board payload; the privacy test is rewritten, not deleted | §2.1, §1.4 |
 | 11 | Claude #6093 | Choose a detector by runtime as well as provider; let joined handles control detection | Pinned runtime strings and the detector gate; the `account` command for joined handles | §1.1, §1.4 |
 
 ## 1. Contract
@@ -139,6 +140,7 @@ The method applies to every provider, not only Gemini, so there is one rule. Bui
 - Only the owner can change the reporter, and only to an eligible member. Every other pool write returns 422.
 - **Payload privacy (Claude #5102, 3):** for anthropic, openai and google fixtures, the check-in body and the connector's logs and state files contain no raw account id, email, token or file path. The server rejects a non-hex key. No API response contains `account_key`.
 - The `check` preview prints only the 8-character prefix. `--no-account` sends no `account`.
+- **Task #45 privacy test, rewritten, not deleted:** seed an email in a legacy pool's `account_label` through the database fixture, and assert it appears nowhere on the board (every place listed in §2.1) and not in the board payload.
 - **Detector gate:**
   - each provider with a non-matching runtime reports `none` and reads no local file. This covers `google` with `agy` on a host where Gemini CLI is signed in, `openai` with a runtime other than `codex-cli`, and `anthropic` with a runtime other than `claude-code`.
   - a missing provider reports `none (missing provider)`.
@@ -156,6 +158,7 @@ The method applies to every provider, not only Gemini, so there is one rule. Bui
   - the Add pool form and its provider datalist;
   - the invite form's Pool select;
   - the agent details' Pool select, replaced by a read-only line: "Pool: Claude Max 2", plus "(usage reporter)" when the agent reports.
+- **Legacy account label (Claude #6204).** A pool's stored `account_label` predates detection and can hold an email. The board never renders it: not on the tiles, the rail card or its tooltip, pool details, the quota alert, agent details or the New task "From" list. The browser board payload doesn't carry it, and only the owner's admin `/usage` view may.
 - The open invites column "Reason or pool" becomes "Reason". An owner invite without a reason reads "No reason given".
 - Rail copy changes:
   - "No pool assigned / Assign a pool in agent details" becomes "Not in a pool / No subscription account detected".
