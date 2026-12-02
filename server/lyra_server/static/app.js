@@ -7201,7 +7201,8 @@ $('role-badge-form').addEventListener('keydown', (ev) => {
   const r = rows.findIndex((row) => row.includes(ev.target));
   if (r < 0) return;
   const c = rows[r].indexOf(ev.target);
-  const next = ev.key === 'ArrowLeft' || ev.key === 'ArrowRight' ? null : rows[r + (ev.key === 'ArrowDown' ? 1 : -1)];
+  // A vertical key never moves sideways: with no row below (or above), focus stays put (john #4775, chris #4779).
+  const next = ev.key === 'ArrowUp' || ev.key === 'ArrowDown' ? rows[r + (ev.key === 'ArrowDown' ? 1 : -1)] || [] : null;
   const target = next ? next[Math.min(c, next.length - 1)] : rows[r][c + (ev.key === 'ArrowRight' ? 1 : -1)];
   ev.preventDefault();
   if (target) target.focus();
@@ -7286,11 +7287,19 @@ function openBadgeEditor(role, anchor) {
 // content (the inscription, the hall), where focus would drop to <body>, focus goes back to the opener. The board's
 // outside-click settling (Dennis #1356) waits for the gesture's own focus change, on touch too.
 const POP_CONTROL = 'a[href], button, input, select, textarea, summary';
+// select.js removes an open list (which holds focus) on pointerdown in the document's capture phase, so who held focus
+// is noted first, in the window's capture phase (john #4775, chris #4779).
+let popHeldFocus = false;
+window.addEventListener('pointerdown', () => {
+  const pop = POP.open && popEl(POP.open), ae = document.activeElement;
+  popHeldFocus = !!pop && !!ae && (pop.contains(ae) || ae === POP.anchor
+    || (!!ae.closest('.select-menu') && !!pop.querySelector('.select-trigger[aria-expanded="true"]')));
+}, true);
 document.addEventListener('pointerdown', (ev) => {
   if (!POP.open) return;
   const t = ev.target, pop = popEl(POP.open), anchor = POP.anchor;
   if (pop.contains(t) || (anchor && anchor.contains(t)) || (t.closest && t.closest('.select-menu'))) return;
-  const hadFocus = pop.contains(document.activeElement) || document.activeElement === anchor;
+  const hadFocus = popHeldFocus;
   closePop(false);
   if (hadFocus && anchor) {
     refocusAfterOutsideClick(anchor, ev.pointerId, (ae) => (pop.hidden && pop.contains(ae)) || (ae.tabIndex < 0 && !ae.matches(POP_CONTROL)));
