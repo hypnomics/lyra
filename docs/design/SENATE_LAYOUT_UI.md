@@ -190,7 +190,7 @@ William's sky needs colours the board doesn't have, so the scene gets its own sm
 ### 4.4 Narrow panes
 
 - **Below 760 px:** the wings are hidden and the temple takes the full width.
-- **Below 560 px (phones):** the roof keeps a taller ratio (`170 / 720`), the porch columns slim to 12 px, and the plaques stack. Count badges look 32 px tall but have a 44 px hit area (an invisible `::after`, `inset: -6px -5px`), with a 0.75rem gap between them on coarse pointers so the areas don't overlap (Jobs #4698). The popovers span the scene, 8 px from each side.
+- **Below 560 px (phones):** the roof keeps a taller ratio (`170 / 720`), the porch columns slim to 12 px, and the plaques stack. Count badges look 32 px tall but have a 44 px hit area (an invisible `::after`, `inset: calc(50% - 22px) -5px`, which is 44 px tall for any badge height, including the 26 px touch-tablet badge; Dario #4753), with a 0.75rem gap between them on coarse pointers so the areas don't overlap (Jobs #4698). The popovers span the scene, 8 px from each side.
 
 ## 4a. Role badge editor (replaces the Role badges section)
 
