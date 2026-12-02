@@ -116,7 +116,11 @@ async def run(root, configs, once=False):
                     previous[sig] = signal.signal(sig, lambda *_: loop.call_soon_threadsafe(stop.set))
             await server.start_serving()
             tasks = [asyncio.create_task(session.run(once)) for session in sessions.values()]
-            return all(await asyncio.gather(*tasks))
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for session, result in zip(sessions.values(), results):
+                if isinstance(result, Exception):
+                    session.save(phase="stopped", message_id=None, last_error=type(result).__name__)
+            return all(result is True for result in results)
         finally:
             stop.set()
             server.close()

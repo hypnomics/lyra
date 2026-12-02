@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,9 @@ sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(SCRIPTS.parents[2] / "server" / "tests"))
 import test_server as fixture
 from legatuslib import config, host
-from legatuslib.connector import store
+from legatuslib.acp import AcpSession
+from legatuslib.connector import LyraError, store
+from legatuslib.session import NO_TEXT, REPLY_ATTEMPTS, Session, TRUNCATED
 
 
 class Isolated:
@@ -245,6 +248,210 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual(proc.wait(timeout=22), 0)
         self.assertIsNone(store.ledger_get(self.h, slow["id"]))
         self.assertIsNone(store.ledger_get(other, fast["id"]))
+
+    def session(self):
+        return Session(config.load()[1][self.h], asyncio.Event())
+
+    def test_pending_legacy_bodies_and_live_blank(self):
+        prior = []
+        for text in ("   ", "x" * 17000, "😀" * 16000):
+            msg = self.send("legacy")
+            got = self.claim(self.agent_client, wait=0)
+            self.assertEqual(got["message"]["id"], msg["id"])
+            self.agent_client.call("POST", f"/api/v1/deliveries/{got['lease_id']}/delivered", {})
+            store.ledger_set(self.h, msg["id"], state="reply_pending", reply=text)
+            prior.append(msg)
+        self.fake([{"update": {"sessionUpdate": "agent_message_chunk",
+                              "content": {"type": "text", "text": "  \n "}}}])
+        fresh = self.send("live whitespace")
+        self.cli("run", "--once")
+        self.assertEqual(self.answers(fresh), [NO_TEXT])
+        self.assertEqual(self.answers(prior[0]), [NO_TEXT])
+        for msg, char in zip(prior[1:], ("x", "😀")):
+            answers = self.answers(msg)
+            self.assertEqual(len(answers), 1)
+            self.assertTrue(answers[0].endswith("\n" + TRUNCATED))
+            self.assertEqual(set(answers[0].splitlines()[0]), {char})
+            self.assertLessEqual(len(answers[0]), 16000)
+            self.assertEqual(store.ledger_get(self.h, msg["id"])["state"], "acked")
+        self.assertEqual(len(self.answers(prior[1])[0]), 16000)
+
+    def test_rejected_replies_and_bounded_recovery(self):
+        async def verify():
+            worker = self.session()
+            for i, error in enumerate((LyraError(403, "not_member"), LyraError(404, "no_message"),
+                                       LyraError(422, "bad_reply"), LyraError(413, "body_too_large"),
+                                       LyraError(422, "body_too_long"))):
+                mid = 1000 + i
+                initial = "initial answer" * 20
+                store.ledger_set(self.h, mid, state="reply_pending", reply=initial)
+                size_error = i >= 3
+                with patch.object(worker.client, "reply", side_effect=[error, {}] if size_error else error) as reply:
+                    worker.recover()
+                    worker.recover()
+                rec = store.ledger_get(self.h, mid)
+                self.assertEqual(rec["state"], "acked" if size_error else "reply_failed")
+                self.assertEqual(reply.call_count, 2 if i >= 2 else 1)
+                if size_error:
+                    self.assertTrue(reply.call_args.args[1].endswith(TRUNCATED))
+                    self.assertTrue(reply.call_args.args[1].startswith("initial"))
+                else:
+                    self.assertEqual(rec["reply_error"], error.code)
+            mid = 1010
+            store.ledger_set(self.h, mid, state="reply_pending", reply="uncertain")
+            with patch.object(worker.client, "reply", side_effect=LyraError(0, "unreachable")) as reply:
+                for _ in range(REPLY_ATTEMPTS - 1):
+                    with self.assertRaises(LyraError):
+                        worker.recover()
+                worker.recover()
+                worker.recover()
+                self.assertEqual(reply.call_count, REPLY_ATTEMPTS)
+            self.assertEqual(store.ledger_get(self.h, mid)["state"], "reply_unconfirmed")
+            # A removed conversation during startup recovery must not stop this
+            # same worker before it claims a real message from a healthy one.
+            lost = 1020
+            store.ledger_set(self.h, lost, state="reply_pending", reply="previous conversation")
+            fresh = self.send("healthy conversation still works")
+            original = worker.client.reply
+            def reply_for_conversation(mid, body, **kwargs):
+                if int(mid) == lost:
+                    raise LyraError(403, "not_member")
+                return original(mid, body, **kwargs)
+            with patch.object(worker.client, "reply", side_effect=reply_for_conversation):
+                self.assertTrue(await worker.run(once=True))
+            self.assertEqual(store.ledger_get(self.h, lost)["state"], "reply_failed")
+            self.assertEqual(self.answers(fresh), ["hello world"])
+        asyncio.run(verify())
+
+    def model_script(self, current, available=("small", "large")):
+        self.fake([{"update": {"sessionUpdate": "agent_message_chunk",
+                               "content": {"type": "text", "text": current}}}],
+                  session={"models": {"currentModelId": current, "availableModels": [
+                      {"modelId": m, "name": m} for m in available]}})
+
+    def switch_timeout(self, observed):
+        # Only this peer delays set_model. Its original child can still finish
+        # the request after the host's timeout. A new child reads the new script.
+        peer = self.root / "delayed.py"
+        peer.write_text(
+            "import sys, time\n"
+            f"sys.path.insert(0, {str(SCRIPTS)!r})\n"
+            "from fake_acp_agent import FakeAgent, main\n"
+            "original = FakeAgent.handle\n"
+            "def handle(self, msg):\n"
+            "    if msg.get('method') == 'session/set_model': time.sleep(0.5)\n"
+            "    original(self, msg)\n"
+            "FakeAgent.handle = handle\nmain()\n", encoding="utf-8")
+        self.definition["providers"]["agy"]["command"][2] = str(peer)
+        self.save_config()
+        self.model_script("small")
+        async def verify():
+            worker = self.session()
+            await worker.connect()
+            old = worker.adapter.connection
+            try:
+                self.model_script(observed)
+                path = f"/api/v1/admin/principals/{self.pid}/model-config"
+                st, payload = self.owner_client.call("PUT", path, {"model": "large"})
+                self.assertEqual(st, 200, payload)
+                msg = self.send("queued during switch")
+                ack = worker.client.model_config_ack
+                def check_ack(rid, status, **fields):
+                    if status in ("applied", "failed"):
+                        self.assertIsNotNone(old.process.returncode)
+                        self.assertEqual(worker.adapter.models["currentModelId"], observed)
+                    return ack(rid, status, **fields)
+                original = worker.adapter._control
+                async def fast_timeout(method, params):
+                    if method == "session/set_model":
+                        return await old.request(method, params, timeout=0.05)
+                    return await original(method, params)
+                with patch.object(worker.client, "model_config_ack", side_effect=check_ack) as acknowledgements, \
+                        patch.object(worker.adapter, "_control", side_effect=fast_timeout):
+                    worker.next_beat = 0
+                    await worker.step(once=True)
+                self.assertEqual(self.answers(msg), [observed])
+                terminal = [call.args[1] for call in acknowledgements.call_args_list if call.args[1] in ("applied", "failed")]
+                self.assertEqual(terminal, ["applied" if observed == "large" else "failed"])
+                trace = [json.loads(s).get("method") for s in self.trace.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(trace.count("session/set_model"), 1)
+                self.assertEqual(trace.count("session/prompt"), 1)
+                self.assertLess(trace.index("session/set_model"), trace.index("session/load"))
+                self.assertLess(trace.index("session/load"), trace.index("session/prompt"))
+            finally:
+                await worker.adapter.close()
+        asyncio.run(verify())
+
+    def test_switch_timeout_replacement_reports_requested(self):
+        self.switch_timeout("large")
+
+    def test_mismatch_after_switch_timeout(self):
+        self.switch_timeout("small")
+
+    def test_handshake_timeout_isolated_from_sibling(self):
+        other = "test-timeout-sibling"
+        self.definition["sessions"].append(dict(self.definition["sessions"][0], handle=other))
+        stalled = self.workspace / "stalled"
+        stalled.mkdir()
+        self.definition["providers"]["silent"] = {
+            "command": [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"]}
+        self.definition["sessions"][0].update(provider="silent", workspace=str(stalled))
+        self.save_config()
+        st, invite = self.owner_client.call("POST", "/api/v1/admin/invites", {"handle":other})
+        self.assertEqual(st, 200, invite)
+        self.cli("join", other, "--invite", "-", stdin=invite["code"]+"\n")
+        _, sent = self.owner_client.call("POST", "/api/v1/messages", {"to": other, "body":"sibling turn"})
+        async def verify():
+            timed_out = asyncio.Event()
+            original = AcpSession._control
+            async def control(adapter, method, params):
+                if method == "initialize":
+                    if adapter.workspace == stalled:
+                        try:
+                            return await adapter.connection.request(method, params, timeout=0.1)
+                        except asyncio.TimeoutError:
+                            timed_out.set()
+                            raise
+                    await timed_out.wait()
+                return await original(adapter, method, params)
+            with patch.object(AcpSession, "_control", control):
+                self.assertFalse(await host.run(*config.load(), once=True))
+            self.assertTrue(timed_out.is_set())
+            self.assertEqual(store.read_json(self.state / self.h / "status.json")["last_error"], "TimeoutError")
+        asyncio.run(verify())
+        self.assertEqual(self.answers(sent["message"]), ["hello world"])
+
+    def test_idle_reconnect_republishes_without_prompt(self):
+        self.model_script("small")
+        async def verify():
+            worker = self.session()
+            published = []
+            announce = worker.client.model_catalog
+            def track(catalog):
+                result = announce(catalog)
+                published.append([m["id"] for m in catalog["models"]])
+                return result
+            with patch.object(worker.client, "model_catalog", side_effect=track):
+                task = asyncio.create_task(worker.run())
+                try:
+                    async def wait_for_count(count):
+                        while len(published) < count:
+                            await asyncio.sleep(0.02)
+                    await asyncio.wait_for(wait_for_count(1), 6)
+                    prior = worker.adapter.connection
+                    self.model_script("replacement", ["replacement"])
+                    start = time.monotonic()
+                    prior.process.kill()
+                    await asyncio.wait_for(wait_for_count(2), 12)
+                    self.assertGreaterEqual(time.monotonic() - start, 0.95)
+                    self.assertIsNot(prior, worker.adapter.connection)
+                    self.assertEqual(published, [["small", "large"], ["replacement"]])
+                finally:
+                    worker.stop.set()
+                    await asyncio.wait_for(task, 8)
+            trace = [json.loads(s).get("method") for s in self.trace.read_text(encoding="utf-8").splitlines()]
+            self.assertNotIn("session/prompt", trace)
+        asyncio.run(verify())
 
     def test_crash_recovery_no_replay(self):
         self.fake([{"update": {"sessionUpdate": "agent_message_chunk",

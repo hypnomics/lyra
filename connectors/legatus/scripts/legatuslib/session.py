@@ -12,6 +12,33 @@ from .events import Summary
 from .jsonrpc import RpcError, TransportError
 
 
+# Lyra defaults. Both the message and its JSON request envelope have limits.
+MAX_MESSAGE_CHARS = 16000
+MAX_BODY_BYTES = 65536
+REPLY_ATTEMPTS = 5
+NO_TEXT = "The turn produced no text."
+TRUNCATED = "(truncated)"
+
+
+def fit_reply(body, key, limit=MAX_MESSAGE_CHARS):
+    if not body or not body.strip():
+        return NO_TEXT
+    # Client.reply uses the default JSON ASCII escaping, including surrogate pairs.
+    envelope = {"body": "", "mode": None, "client_msg_id": key, "attachment_ids": []}
+    budget = MAX_BODY_BYTES - len(json.dumps(envelope))
+    if len(body) <= limit and len(json.dumps(body)) - 2 <= budget:
+        return body
+    suffix = "\n" + TRUNCATED
+    lo, hi = 0, min(len(body), max(0, limit - len(suffix)))
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(json.dumps(body[:mid] + suffix)) - 2 <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    return body[:lo] + suffix if lo else TRUNCATED
+
+
 def join(cfg, invite):
     if not invite:
         raise ValueError("expected an invite on stdin")
@@ -65,6 +92,7 @@ class Session:
         self.summary = Summary()
         self.turn_active = False
         self.catalog_connection = None
+        self.awaiting_reconciliation = False
         self.next_beat = 0
         self.models = None
         self.saved_id = None
@@ -99,21 +127,44 @@ class Session:
 
     def switch(self, cfg, model, effort, **kwargs):
         # ModelControl calls this on a worker thread while the claim loop awaits its ack.
-        try:
-            if effort is not None:
-                raise TransportError("unsupported")
-            future = asyncio.run_coroutine_threadsafe(self.adapter.set_model(model), self.loop)
-            future.result()
-            return dict(ok=True, model=model, effort=None, error=None)
-        except (RpcError, TransportError, asyncio.TimeoutError, OSError) as exc:
-            return dict(ok=False, model=None, effort=None, error=getattr(exc, "kind", "model_switch_failed"))
+        return asyncio.run_coroutine_threadsafe(self.apply_model(model, effort), self.loop).result()
 
-    async def connect(self):
+    async def apply_model(self, model, effort):
+        if effort is not None:
+            return dict(ok=False, error="unsupported")
+        try:
+            await self.adapter.set_model(model)
+        except (asyncio.TimeoutError, TimeoutError):
+            # The old child can still complete this RPC. Close and reap it before
+            # trusting another model report. The claim loop is awaiting this result.
+            await self.adapter.close()
+            failures = 0
+            while await self.retry_delay(failures):
+                try:
+                    await self.open_adapter()
+                except (RpcError, TransportError, asyncio.TimeoutError, TimeoutError, OSError):
+                    await self.adapter.close()
+                    failures += 1
+                    continue
+                actual = self.adapter.models.get("currentModelId")
+                if actual == model:
+                    return dict(ok=True, model=actual)
+                return dict(ok=False, error="model_switch_timeout: replacement did not report the requested model")
+            # Leave ModelControl's applying record for the next healthy startup.
+            raise TransportError("model_reconciliation_stopped")
+        except (RpcError, TransportError, OSError) as exc:
+            return dict(ok=False, error=getattr(exc, "kind", "model_switch_failed"))
+        return dict(ok=True, model=model)
+
+    async def open_adapter(self):
         previous = store.read_json(self.state_path) or {}
         resume = previous.get("id") if previous.get("identity") == self.identity else None
         await self.adapter.open(self.cfg["argv"], log_path=self.directory / "agent.stderr.log",
                                 profile_dir=self.cfg["profile_dir"], resume_id=resume)
         self.persist_session()
+
+    async def connect(self):
+        await self.open_adapter()
         self.models = model_adapter.ModelControl(self.handle, {}, discover=self.catalog, apply=self.switch)
         await asyncio.to_thread(self.client.model_catalog, self.models.pending)
         self.models.sent, self.models.pending = self.models.pending, None
@@ -134,7 +185,12 @@ class Session:
                                         "status": status})
         answer = await asyncio.to_thread(self.client.checkin, payload)
         await asyncio.to_thread(self.models.after_checkin, self.client, answer, busy, "model_catalog" in payload, status)
-        model = self.adapter.models.get("currentModelId") if live else None
+        request = (answer.get("model_control") or {}).get("request") or {}
+        # After a host restart the shared model controller may still be settling
+        # an applying record. Give it a fresh idle check-in before claiming work.
+        prior = self.models.ledger().get(request.get("request_id"), {}) if request else {}
+        self.awaiting_reconciliation = prior.get("status") == "applying"
+        model = self.adapter.models.get("currentModelId") if self.adapter.connection else None
         if model != self.status["model"]:
             self.save(model=model)
         self.next_beat = time.monotonic() + max(1, min(10, answer.get("checkin_interval_sec", 10)))
@@ -147,15 +203,41 @@ class Session:
 
     def deliver(self, mid, record):
         key = f"legatus-{self.handle}-{mid}"
-        try:
-            self.client.reply(mid, record["reply"], client_msg_id=key)
-        except LyraError as exc:
-            if exc.status != 413 or exc.code != "body_too_long":
-                raise
-            note = "The response exceeded the Lyra message limit."
-            store.ledger_set(self.handle, mid, state="reply_pending", reply=note)
-            self.client.reply(mid, note, client_msg_id=key)
-        store.ledger_set(self.handle, mid, state="acked", reply=None)
+        body = fit_reply(record["reply"], key)
+        attempts = record.get("reply_attempts", 0)
+        fallback_used = record.get("reply_fallback", False)
+        while attempts < REPLY_ATTEMPTS:
+            attempts += 1
+            store.ledger_set(self.handle, mid, state="reply_pending", reply=body,
+                             reply_attempts=attempts, reply_fallback=fallback_used)
+            try:
+                self.client.reply(mid, body, client_msg_id=key)
+            except LyraError as exc:
+                if exc.status == 401 or (exc.status == 403 and exc.code != "not_member"):
+                    store.ledger_set(self.handle, mid, reply_attempts=attempts - 1)
+                    raise
+                may_repair = exc.status == 413 or (exc.status == 422 and not fallback_used)
+                if may_repair and attempts < REPLY_ATTEMPTS:
+                    # Some deployments enforce a smaller limit or use 422 for size.
+                    if exc.status == 413 or exc.code in ("body_too_long", "body_too_large", "message_too_long"):
+                        fallback = fit_reply(body, key, len(body) // 2) if attempts < REPLY_ATTEMPTS - 1 else TRUNCATED
+                    else:
+                        fallback = NO_TEXT if exc.code == "empty_body" else "The server could not accept the response."
+                    if fallback != body:
+                        body = fallback
+                        fallback_used = True
+                        continue
+                if 400 <= exc.status < 500 and exc.status not in (408, 429):
+                    store.ledger_set(self.handle, mid, state="reply_failed", reply=None,
+                                     reply_status=exc.status, reply_error=exc.code)
+                    return
+                if attempts < REPLY_ATTEMPTS:
+                    raise
+                break
+            store.ledger_set(self.handle, mid, state="acked", reply=None)
+            return
+        # A lost response can mean the server accepted the idempotent reply.
+        store.ledger_set(self.handle, mid, state="reply_unconfirmed", reply_error="retry_limit")
 
     def recover(self):
         path = store.ledger_path(self.handle)
@@ -230,8 +312,16 @@ class Session:
             await asyncio.gather(task, return_exceptions=True)
 
     async def step(self, once):
-        if time.monotonic() >= self.next_beat:
-            await self.beat(False)
+        while True:
+            conn = self.adapter.connection
+            if conn is None or conn.closed:
+                raise TransportError("agent_exited")
+            if time.monotonic() >= self.next_beat or conn is not self.catalog_connection or self.awaiting_reconciliation:
+                await self.beat(False)
+            if not self.awaiting_reconciliation:
+                break
+            if not await self.retry_delay(0):
+                return False
         got = await asyncio.to_thread(self.client.claim, wait=0 if once else 2)
         if not got.get("message"):
             return False
@@ -251,6 +341,13 @@ class Session:
         await self.beat(False)
         return True
 
+    async def retry_delay(self, failures):
+        try:
+            await asyncio.wait_for(self.stop.wait(), timeout=(1, 2, 4, 30)[min(failures, 3)])
+        except (asyncio.TimeoutError, TimeoutError):
+            return True
+        return False
+
     async def run(self, once=False):
         failures = 0
         try:
@@ -264,15 +361,14 @@ class Session:
                             failures = 0
                         if once:
                             return not handled or self.status["last_error"] is None
-                except (RpcError, TransportError, LyraError, OSError, ValueError, KeyError) as exc:
+                except (RpcError, TransportError, LyraError, asyncio.TimeoutError, TimeoutError,
+                        OSError, ValueError, KeyError) as exc:
                     self.save(phase="offline", last_error=getattr(exc, "kind", type(exc).__name__), message_id=None)
                     if once or isinstance(exc, LyraError) and exc.status in (401, 403):
                         return False
                 finally:
                     await self.adapter.close()
-                try:
-                    await asyncio.wait_for(self.stop.wait(), timeout=(1, 2, 4, 30)[min(failures, 3)])
-                except asyncio.TimeoutError:
+                if await self.retry_delay(failures):
                     failures += 1
         finally:
             self.save(phase="stopped", message_id=None)
