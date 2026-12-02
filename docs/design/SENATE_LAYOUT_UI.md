@@ -410,7 +410,7 @@ Measured with the sidebar open:
 - **Facade:**
   - the roof is 720 px wide (plus the overhang) at every container width of 760 px and above, and never stretches;
   - wing columns hold a 64 px pitch, never show a partial column, and grow with the width (0 a side at 1440, 4 at 1920, 5 at 2560, sidebar open);
-  - the inscription sits inside the roof, and the two count badges sit directly under it with correct numbers and accessible names;
+  - the inscription sits on the tympanum (overlaid, outside the SVG), and the two count badges sit directly under it with correct numbers and accessible names;
   - no open-invite count anywhere in the hero.
 - **Seats:**
   - plaques are 64 px tall; two sit side by side under the roof on desktop and stack on phones;
