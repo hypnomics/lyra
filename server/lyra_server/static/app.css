@@ -1903,8 +1903,9 @@ button.senate-count:hover, .senate-count[aria-expanded="true"] { box-shadow: 0 0
 .pillar::before { top: 0; height: 9px; background: linear-gradient(var(--marble), var(--marble-2)); border-radius: 2px 2px 7px 7px; }
 .pillar::after { bottom: 0; height: 7px; background: var(--marble-2); border-radius: 3px 3px 0 0; z-index: 1; }
 .senate-wing { position: relative; min-width: 0; overflow: hidden; }
-.senate-wing > .wing-cols { position: absolute; inset: 0; display: grid; grid-template-columns: repeat(auto-fill, 64px);
-  grid-auto-rows: 100%; padding-inline-start: 23px; }
+/* Flexible tracks (chris #4583): with §3's side padding a fixed 64 px pitch left a 70 px beam end past the last column. */
+.senate-wing > .wing-cols { position: absolute; inset: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(56px, 1fr));
+  justify-items: center; grid-auto-rows: 100%; padding-inline-start: 23px; }
 .senate-wing.is-left { grid-area: wl; } .senate-wing.is-left > .wing-cols { direction: rtl; }
 .senate-wing.is-right { grid-area: wr; }
 .senate-porch { grid-area: porch; position: relative; display: flex; align-items: stretch; gap: .75rem; min-height: 112px;
