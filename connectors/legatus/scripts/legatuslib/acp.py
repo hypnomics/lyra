@@ -1,0 +1,214 @@
+"""One ACP v1 session. The host persists its id and supplies each new turn."""
+
+import asyncio
+from collections import Counter
+from pathlib import Path
+import time
+
+from .events import normalize
+from .jsonrpc import Connection, RpcError, TransportError
+from .policy import decide
+
+
+STOP_REASONS = {'end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled'}
+KNOWN_UPDATES = {'agent_message_chunk', 'tool_call', 'tool_call_update', 'plan', 'usage_update'}
+
+
+class AcpSession:
+  CANCEL_GRACE = 10
+  TERMINATE_GRACE = 5
+
+  def __init__(self, workspace, on_event, policy='read_only', control_timeout=30):
+    self.workspace = Path(workspace).resolve()
+    self.on_event = on_event
+    if policy not in ('read_only', 'deny_all', 'allow_all'):
+      raise ValueError('unknown permission policy')
+    self.policy = policy
+    self.control_timeout = control_timeout
+    self.connection = None
+    self.session_id = None
+    self.capabilities = {}
+    self.auth_methods = []
+    self.models = {}
+    self.modes = {}
+    self.unknown_updates = Counter()
+    self.last_update = None
+    self._chunks = None
+    self._usage = {}
+    self._launch = None
+    self._failures = 0
+    self._active = False
+    self._turn_done = None
+    self._force_stop = False
+
+  async def open(self, argv, *, log_path, profile_dir=None, resume_id=None):
+    if self.connection is not None:
+      raise RuntimeError('session already open')
+    if not isinstance(argv, (list, tuple)) or not argv or not all(isinstance(arg, str) for arg in argv):
+      raise ValueError('command must be a nonempty argv')
+    command = list(argv)
+    if profile_dir is not None:
+      command += ['--gemini-dir', str(Path(profile_dir).expanduser())]
+    self._launch = (command, log_path)
+    try:
+      return await self._connect(resume_id)
+    except BaseException:
+      self._launch = None
+      raise
+
+  async def _connect(self, resume_id):
+    if self._launch is None:
+      raise TransportError('session_closed')
+    command, log_path = self._launch
+    self.connection = await Connection.open(command, self.workspace, log_path, self._notification, self._request)
+    try:
+      init = await self._control('initialize', {
+        'protocolVersion': 1, 'clientCapabilities': {
+          'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False}})
+      if init.get('protocolVersion') != 1:
+        raise TransportError('unsupported_protocol')
+      self.capabilities = init.get('agentCapabilities') or {}
+      self.auth_methods = init.get('authMethods') or []
+      params = {'cwd': str(self.workspace), 'mcpServers': []}
+      if resume_id is not None and self.capabilities.get('loadSession') is True:
+        info = await self._control('session/load', dict(params, sessionId=resume_id))
+        self.session_id = resume_id
+      else:
+        info = await self._control('session/new', params)
+        self.session_id = info['sessionId']
+      if not isinstance(self.session_id, str) or not self.session_id:
+        raise TransportError('protocol_error')
+      self.models = info.get('models') or {}
+      self.modes = info.get('modes') or {}
+      return self.session_id
+    except BaseException:
+      await self._disconnect()
+      raise
+
+  async def _control(self, method, params):
+    return await self.connection.request(method, params, timeout=self.control_timeout)
+
+  @property
+  def can_set_model(self):
+    return bool(self.models.get('availableModels'))
+
+  async def set_model(self, model_id):
+    if not self.can_set_model:
+      raise TransportError('unsupported')
+    if self._chunks is not None:
+      raise RuntimeError('model switching requires an idle session')
+    await self._control('session/set_model', {'sessionId': self.session_id, 'modelId': model_id})
+    self.models['currentModelId'] = model_id
+
+  def _request(self, method, params):
+    if method != 'session/request_permission':
+      raise RpcError(-32601)
+    if not self._active or params.get('sessionId') != self.session_id:
+      return {'outcome': {'outcome': 'cancelled'}}
+    call = params.get('toolCall', {})
+    reply = decide(call, params.get('options'), self.policy)
+    kind = call.get('kind') if isinstance(call, dict) else None
+    self.on_event({'kind': 'approval.decided', 'tool': kind, 'decision': reply['outcome']})
+    return reply
+
+  def _notification(self, method, params):
+    if method != 'session/update' or not self.session_id or params.get('sessionId') != self.session_id:
+      return
+    update = params.get('update')
+    if not isinstance(update, dict):
+      return
+    kind = update.get('sessionUpdate')
+    if not isinstance(kind, str):
+      return
+    if kind not in KNOWN_UPDATES:
+      self.unknown_updates[kind] += 1
+      return
+    if not self._active:
+      return  # History replayed during session/load belongs to an earlier turn.
+    self.last_update = time.monotonic()
+    for event in normalize(update, self.workspace):
+      if event['kind'] == 'message.delta':
+        self._chunks.append(event['text'])
+      if event['kind'] == 'usage':
+        self._usage = event['usage']
+      self.on_event(event)
+
+  def _finish(self, reason):
+    if reason == 'refusal':
+      reply = 'The agent declined this request.'
+    elif reason == 'cancelled':
+      reply = 'Stopped on request.'
+    else:
+      reply = ''.join(self._chunks)
+    self.on_event({'kind': 'message.final', 'text': reply})
+    self.on_event({'kind': 'turn.finished', 'stop_reason': reason, 'usage': self._usage})
+
+  async def prompt(self, text):
+    if self._launch is None or self._turn_done is not None:
+      raise RuntimeError('prompt requires an open idle session')
+    done = self._turn_done = asyncio.Event()
+    self._chunks = []
+    self._usage = {}
+    self._force_stop = False
+    try:
+      # Recover before a *new* turn. A prompt that may have run is never replayed.
+      if self.connection is None or self.connection.closed:
+        resume = self.session_id
+        await self._disconnect()
+        delay = min(30, 2 ** min(self._failures, 5))
+        self._failures += 1
+        await asyncio.sleep(delay)
+        await self._connect(resume)
+      self._active = True
+      self.last_update = time.monotonic()
+      self.on_event({'kind': 'turn.started'})
+      result = await self.connection.request('session/prompt', {
+        'sessionId': self.session_id, 'prompt': [{'type': 'text', 'text': text}]}, timeout=None)
+      reason = result.get('stopReason') if isinstance(result, dict) else None
+      if reason not in STOP_REASONS:
+        raise TransportError('protocol_error')
+      self._finish(reason)
+      self._failures = 0
+      return result
+    except (RpcError, TransportError, OSError, asyncio.TimeoutError) as exc:
+      if self._force_stop:
+        self._finish('cancelled')
+        return {'stopReason': 'cancelled'}
+      self.on_event({'kind': 'error', 'error_kind': getattr(exc, 'kind', 'rpc_error')})
+      raise
+    except asyncio.CancelledError:
+      # A locally abandoned request cannot safely share the next turn's stream.
+      await self._disconnect()
+      raise
+    finally:
+      self._active = False
+      self._chunks = None
+      self._turn_done = None
+      done.set()
+
+  async def cancel(self):
+    if not self._active:
+      return
+    done, conn = self._turn_done, self.connection
+    await conn.notify('session/cancel', {'sessionId': self.session_id})
+    try:
+      await asyncio.wait_for(done.wait(), self.CANCEL_GRACE)
+    except asyncio.TimeoutError:
+      if self._turn_done is done:
+        self._force_stop = True
+        await conn.terminate(self.TERMINATE_GRACE)
+        await done.wait()
+
+  @property
+  def stalled(self):
+    return self._active and time.monotonic() - self.last_update >= 600
+
+  async def _disconnect(self):
+    if self.connection is not None:
+      await self.connection.close()
+    self.connection = None
+
+  async def close(self):
+    self._launch = None
+    await self._disconnect()
+    self.session_id = None

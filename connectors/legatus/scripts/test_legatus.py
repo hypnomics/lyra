@@ -1,0 +1,328 @@
+"""M1 contract tests. All configuration and subprocesses live in a temporary home."""
+
+import asyncio
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from legatuslib.acp import AcpSession
+from legatuslib.events import Summary, normalize, relative_target
+from legatuslib.jsonrpc import Connection, RpcError, TransportError
+from legatuslib.policy import decide
+
+
+OPTIONS = [{'kind': kind, 'optionId': 'id-' + kind} for kind in
+           ('allow_always', 'reject_always', 'reject_once', 'allow_once')]
+FAKE = Path(__file__).resolve().with_name('fake_acp_agent.py')
+
+
+class IsolatedHome:
+  def setUp(self):
+    super().setUp()
+    temp = tempfile.TemporaryDirectory()
+    self.addCleanup(temp.cleanup)
+    self.home = Path(temp.name).resolve()
+    self.workspace = self.home / 'workspace'
+    self.workspace.mkdir()
+    env = patch.dict(os.environ, {
+      'HOME': str(self.home), 'USERPROFILE': str(self.home),
+      'XDG_CONFIG_HOME': str(self.home / 'config'), 'APPDATA': str(self.home / 'config'),
+      'LYRA_LEGATUS_STATE_DIR': str(self.home / 'state'),
+      'LYRA_LEGATUS_CONFIG': str(self.home / 'config' / 'host.json')})
+    env.start()
+    self.addCleanup(env.stop)
+
+
+class FilterTests(IsolatedHome, unittest.TestCase):
+  def test_permission_table(self):
+    for policy in ('deny_all', 'read_only', 'allow_all'):
+      for kind in ('read', 'search', 'think', 'edit', 'execute', 'fetch', 'future', None):
+        with self.subTest(policy=policy, kind=kind):
+          allow = policy == 'allow_all' or (policy == 'read_only' and kind in ('read', 'search', 'think'))
+          reply = decide({'kind': kind}, OPTIONS, policy)
+          self.assertEqual(reply['outcome'], {'outcome': 'selected',
+                           'optionId': 'id-' + ('allow_once' if allow else 'reject_once')})
+
+  def test_permission_options_fail_closed(self):
+    self.assertEqual(decide({'kind': 'read'}, OPTIONS[:2]), {'outcome': {'outcome': 'cancelled'}})
+    self.assertEqual(decide({'kind': 'read'}, OPTIONS[:3])['outcome']['optionId'], 'id-reject_once')
+    self.assertEqual(decide({'kind': 'edit'}, [OPTIONS[-1]])['outcome']['outcome'], 'cancelled')
+    self.assertEqual(decide({}, None)['outcome']['outcome'], 'cancelled')
+    with self.assertRaises(ValueError):
+      decide({'kind': 'read'}, OPTIONS, 'read-only-typo')
+
+  def test_targets(self):
+    for raw in ('src/book.py', str(self.workspace / 'src' / 'book.py')):
+      self.assertEqual(relative_target(raw, self.workspace), 'src/book.py')
+    for raw in ('../private', str(self.home / 'outside.txt')):
+      self.assertEqual(relative_target(raw, self.workspace), '<outside workspace>')
+    self.assertFalse(relative_target('https://user@machine/private', self.workspace))
+    self.assertFalse(relative_target('one\ntwo', self.workspace))
+    self.assertFalse(relative_target('user@host:private', self.workspace))
+    with patch.dict(os.environ, {'USER': 'example-user'}):
+      self.assertFalse(relative_target('dir/example-user/file', self.workspace))
+    self.assertEqual(relative_target('x' * 90, self.workspace), 'x' * 79 + '…')
+
+  def test_symlink_escape(self):
+    link = self.workspace / 'linked'
+    try:
+      link.symlink_to(self.home, target_is_directory=True)
+    except (OSError, NotImplementedError):
+      self.skipTest('symlink creation unavailable')
+    self.assertEqual(relative_target('linked/outside', self.workspace), '<outside workspace>')
+
+  def test_normalization_and_privacy(self):
+    now = [0]
+    summary = Summary(clock=lambda: now[0])
+    call = {'sessionUpdate': 'tool_call', 'toolCallId': 'A', 'kind': 'read',
+            'title': 'raw-secret', 'locations': [{'path': str(self.workspace / 'note.md')}],
+            'rawInput': 'raw-secret', 'rawOutput': 'raw-secret', 'content': ['raw-secret']}
+    start, = normalize(call, self.workspace)
+    summary.consume(start)
+    self.assertEqual(summary.progress()['bullets'], [{'state': 'active', 'text': 'active:read note.md'}])
+    for upd in ({'sessionUpdate': 'plan', 'entries': [{'content': 'raw-secret'}]},
+                {'sessionUpdate': 'usage_update', 'used': 6, 'size': 100, 'noise': 'raw-secret'},
+                {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'raw-secret'}},
+                {'sessionUpdate': 'tool_call_update', 'toolCallId': 'A', 'status': 'failed', 'rawOutput': 'raw-secret'}):
+      event, = normalize(upd, self.workspace)
+      summary.consume(event)
+    self.assertIsNone(summary.reply)
+    now[0] = 2.999
+    self.assertIsNone(summary.progress())
+    now[0] = 3
+    self.assertEqual(summary.progress(), {'phase': 'working', 'bullets': [
+      {'state': 'done', 'text': 'failed:read note.md'}]})
+    self.assertIsNone(summary.progress())
+    self.assertEqual(normalize({'sessionUpdate': 'future', 'secret': 1}, self.workspace), [])
+    self.assertEqual(normalize({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'image'}}, self.workspace), [])
+
+  def test_non_path_targets_only_report_kind(self):
+    cases = [('execute', 'echo private'), ('fetch', 'https://machine/private'),
+             ('search', 'find /home/private'), ('search', 'private search terms')]
+    for kind, value in cases:
+      call = {'sessionUpdate': 'tool_call', 'toolCallId': 'x', 'kind': kind,
+              'title': value, 'locations': [{'path': value}]}
+      with self.subTest(kind=kind, value=value):
+        summary = Summary()
+        for event in normalize(call, self.workspace):
+          summary.consume(event)
+        self.assertEqual(summary.progress()['bullets'][0]['text'], 'active:' + kind)
+
+  def test_summary_limits_and_safe_replies(self):
+    s = Summary()
+    for i in range(20):
+      for e in normalize({'sessionUpdate': 'tool_call', 'toolCallId': str(i), 'kind': 'edit',
+                          'status': 'completed'}, self.workspace):
+        s.consume(e)
+    bullets = s.progress()['bullets']
+    self.assertEqual(len(bullets), 12)
+    self.assertEqual(bullets[-1]['text'], 'done:edit')
+    s.consume({'kind': 'message.final', 'text': 'answer'})
+    self.assertEqual(s.reply, 'answer')
+    s.consume({'kind': 'turn.finished', 'stop_reason': 'refusal'})
+    self.assertIn('declined', s.reply)
+    s.consume({'kind': 'error', 'error_kind': 'raw-secret'})
+    self.assertNotIn('raw-secret', s.reply)
+
+
+class AdapterTests(IsolatedHome, unittest.IsolatedAsyncioTestCase):
+  async def start(self, script, *, resume=None, policy='read_only'):
+    self.events = []
+    self.trace = self.home / 'trace.jsonl'
+    self.log = self.home / 'state' / 'child.log'
+    spec = self.home / 'script.json'
+    spec.write_text(json.dumps(script), encoding='utf-8')
+    client = AcpSession(self.workspace, self.events.append, policy=policy)
+    argv = [sys.executable, '-B', str(FAKE), '--script', str(spec), '--trace', str(self.trace)]
+    self.addAsyncCleanup(client.close)
+    await client.open(argv, log_path=self.log, profile_dir=self.home / 'unused-profile', resume_id=resume)
+    self.assertFalse((self.home / 'unused-profile').exists())
+    return client
+
+  def messages(self):
+    return [json.loads(line) for line in self.trace.read_text(encoding='utf-8').splitlines()]
+
+  async def test_session_turn_permissions_and_model(self):
+    text = lambda s: {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': s}}
+    steps = [{'update': text('Hi '), 'split': True},
+             {'update': {'sessionUpdate': 'tool_call', 'toolCallId': 't', 'kind': 'read',
+                         'title': 'private output', 'locations': [{'path': str(self.workspace / 'doc')}]}},
+             {'permission': {'toolCall': {'kind': 'read'}, 'options': OPTIONS}},
+             {'permission': {'toolCall': {'kind': 'edit'}, 'options': OPTIONS}},
+             {'update': {'sessionUpdate': 'tool_call_update', 'toolCallId': 't', 'status': 'completed',
+                         'rawOutput': 'private output'}},
+             {'update': {'sessionUpdate': 'plan', 'entries': [{'content': 'private output'}]}},
+             {'update': {'sessionUpdate': 'usage_update', 'used': 2, 'size': 100}},
+             {'update': {'sessionUpdate': 'future_kind'}}, {'update': text('世界')}, {'stop': 'end_turn'}]
+    client = await self.start({'authMethods': [{'id': 'login'}], 'steps': steps,
+                               'session': {'models': {'availableModels': [{'modelId': 'm'}]},
+                                           'modes': {'currentModeId': 'ask'}}})
+    self.assertEqual(client.auth_methods, [{'id': 'login'}])
+    self.assertEqual(client.modes['currentModeId'], 'ask')
+    self.assertEqual((await client.prompt('question'))['stopReason'], 'end_turn')
+    self.assertEqual(client.unknown_updates['future_kind'], 1)
+    self.assertEqual(self.events[-1], {'kind': 'turn.finished', 'stop_reason': 'end_turn', 'usage': {'used': 2, 'size': 100}})
+    self.assertEqual(self.events[-2], {'kind': 'message.final', 'text': 'Hi 世界'})
+    await client.set_model('m')
+    msgs = self.messages()
+    self.assertEqual(msgs[0]['params'], {'protocolVersion': 1, 'clientCapabilities': {
+      'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False}})
+    self.assertEqual(msgs[1]['params'], {'cwd': str(self.workspace), 'mcpServers': []})
+    self.assertEqual([m['result']['outcome']['optionId'] for m in msgs if 'result' in m],
+                     ['id-allow_once', 'id-reject_once'])
+    self.assertEqual(msgs[-1]['params'], {'sessionId': 'fake-session', 'modelId': 'm'})
+    summary = Summary()
+    for event in self.events:
+      summary.consume(event)
+    self.assertEqual(summary.reply, 'Hi 世界')
+    self.assertNotIn('private output', json.dumps(summary.progress()))
+
+  async def test_resume_and_unsupported_model(self):
+    client = await self.start({}, resume='saved-session')
+    self.assertEqual(client.session_id, 'saved-session')
+    self.assertEqual(self.messages()[1]['method'], 'session/load')
+    self.assertFalse(client.can_set_model)
+    with self.assertRaisesRegex(TransportError, 'unsupported'):
+      await client.set_model('m')
+
+  async def test_resume_without_load_capability(self):
+    client = await self.start({'agentCapabilities': {}}, resume='old')
+    self.assertEqual(client.session_id, 'fake-session')
+    self.assertEqual(self.messages()[1]['method'], 'session/new')
+
+  async def test_cancel_and_stall(self):
+    client = await self.start({'steps': [{'update': {'sessionUpdate': 'plan', 'entries': []}}, {'wait_cancel': True}]})
+    turn = asyncio.create_task(client.prompt('slow'))
+    try:
+      async def wait_started():
+        while not any(e['kind'] == 'plan' for e in self.events):
+          await asyncio.sleep(.01)
+      await asyncio.wait_for(wait_started(), 4)
+      client.last_update -= 601
+      self.assertTrue(client.stalled)
+      await client.cancel()
+      self.assertEqual((await asyncio.wait_for(turn, 4))['stopReason'], 'cancelled')
+      self.assertFalse(client.stalled)
+    finally:
+      if not turn.done():
+        turn.cancel()
+        await asyncio.gather(turn, return_exceptions=True)
+
+  async def test_refusal_and_crash(self):
+    client = await self.start({'steps': [{'update': {'sessionUpdate': 'agent_message_chunk',
+                               'content': {'type': 'text', 'text': 'do not forward'}}}, {'stop': 'refusal'}]})
+    await client.prompt('question')
+    self.assertNotIn('do not forward', self.events[-2]['text'])
+    await client.close()
+    client = await self.start({'steps': [{'crash': True}]})
+    with self.assertRaisesRegex(TransportError, 'agent_exited'):
+      await asyncio.wait_for(client.prompt('crash'), 4)
+    self.assertEqual(self.events[-1], {'kind': 'error', 'error_kind': 'agent_exited'})
+
+  async def test_child_crash_discards_partial_text_and_rotates_private_stderr(self):
+    partial = {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'lost'}}
+    client = await self.start({'steps': [{'update': partial}, {'stderr': 'x' * (1100 * 1024)}, {'crash': True}]})
+    with self.assertRaisesRegex(TransportError, 'agent_exited'):
+      await asyncio.wait_for(client.prompt('first'), 6)
+    (self.home / 'script.json').write_text(json.dumps({'steps': []}), encoding='utf-8')
+    await asyncio.wait_for(client.prompt('new'), 6)
+    self.assertEqual(self.events[-2], {'kind': 'message.final', 'text': ''})
+    self.assertTrue(self.log.with_suffix('.log.1').exists())
+    if os.name == 'posix':
+      self.assertEqual(self.log.stat().st_mode & 0o077, 0)
+
+  async def test_rpc_error(self):
+    client = await self.start({})
+    with self.assertRaises(RpcError) as ctx:
+      await client.connection.request('unknown', {})
+    self.assertEqual(ctx.exception.code, -32601)
+    self.assertEqual((await client.prompt('again'))['stopReason'], 'end_turn')
+
+  async def test_malformed_oversized_and_unknown_request_during_prompt(self):
+    peer = """import json,sys
+read=lambda:json.loads(sys.stdin.buffer.readline())
+def send(m):print(json.dumps(dict(jsonrpc='2.0',**m)),flush=True)
+p=read()
+out=sys.stdout.buffer
+out.write(b'\\n{broken secret}\\n'+b'x'*(8*1024*1024+1)+b'\\n');out.flush()
+send({'id':p['id'],'method':'future/request','params':{}})
+answer=read()
+send({'id':p['id'],'result':answer['error']['code']})
+sys.stdin.buffer.read()
+"""
+    def reject(method, params):
+      raise RpcError(-32601)
+    with self.assertLogs('legatuslib.jsonrpc', level='WARNING') as log:
+      conn = await Connection.open([sys.executable, '-B', '-c', peer], self.workspace,
+                                   self.home / 'log', lambda m, p: None, reject)
+      self.addAsyncCleanup(conn.close)
+      self.assertEqual(await conn.request('session/prompt', {}, timeout=10), -32601)
+    self.assertTrue(any('oversized' in line for line in log.output))
+    self.assertTrue(any('malformed' in line for line in log.output))
+    self.assertNotIn('secret', str(log.output))
+
+  async def test_forced_cancel_recovers_without_replaying(self):
+    client = await self.start({'ignore_cancel': True, 'ignore_term': True, 'steps': [
+      {'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'aborted-secret'}}},
+      {'wait_cancel': True}]})
+    client.CANCEL_GRACE = client.TERMINATE_GRACE = .1
+    turn = asyncio.create_task(client.prompt('first'))
+    async def wait_for_chunk():
+      while not any(e['kind'] == 'message.delta' for e in self.events):
+        await asyncio.sleep(.01)
+    await asyncio.wait_for(wait_for_chunk(), 4)
+    await asyncio.wait_for(client.cancel(), 4)
+    self.assertEqual((await turn)['stopReason'], 'cancelled')
+    self.assertEqual(self.events[-2], {'kind': 'message.final', 'text': 'Stopped on request.'})
+    self.assertFalse(client.stalled)
+    (self.home / 'script.json').write_text(json.dumps({'steps': [{'update': {
+      'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'fresh'}}}]}), encoding='utf-8')
+    await asyncio.wait_for(client.prompt('second'), 5)
+    self.assertEqual(self.events[-2], {'kind': 'message.final', 'text': 'fresh'})
+    self.assertEqual([m['params']['prompt'][0]['text'] for m in self.messages()
+                      if m.get('method') == 'session/prompt'], ['first', 'second'])
+    self.assertIn('session/load', [m.get('method') for m in self.messages()])
+
+  async def test_cancelled_turn_never_publishes_partial_text(self):
+    client = await self.start({'steps': [
+      {'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'unfinished'}}},
+      {'stop': 'cancelled'}]})
+    await client.prompt('first')
+    self.assertEqual(self.events[-2], {'kind': 'message.final', 'text': 'Stopped on request.'})
+
+  async def test_wrong_protocol(self):
+    with self.assertRaisesRegex(TransportError, 'unsupported_protocol'):
+      await self.start({'protocolVersion': 2})
+
+  async def test_framing_correlated_ids_late_reply_and_timeout(self):
+    # Deliberately split a notification across writes, then return responses out of order.
+    peer = """import sys,json,time
+read=lambda:json.loads(sys.stdin.buffer.readline())
+a,b=read(),read()
+line=b'{"jsonrpc":"2.0","method":"test","params":{}}'
+sys.stdout.buffer.write(line[:7]);sys.stdout.buffer.flush();time.sleep(.03)
+sys.stdout.buffer.write(line[7:]+bytes([10]));sys.stdout.buffer.flush()
+for req in (b,a):
+ print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':req['method']}),flush=True)
+late=read();time.sleep(.15)
+print(json.dumps({'jsonrpc':'2.0','id':late['id'],'result':'too late'}),flush=True)
+last=read();print(json.dumps({'jsonrpc':'2.0','id':last['id'],'result':'alive'}),flush=True)
+sys.stdin.buffer.read()
+"""
+    notes = []
+    conn = await Connection.open([sys.executable, '-B', '-c', peer], self.workspace, self.home / 'log',
+                                 lambda m, p: notes.append(m), lambda m, p: {})
+    self.addAsyncCleanup(conn.close)
+    self.assertEqual(await asyncio.gather(conn.request('first', {}), conn.request('second', {})), ['first', 'second'])
+    self.assertEqual(notes, ['test'])
+    with self.assertRaises(asyncio.TimeoutError):
+      await conn.request('timeout', {}, timeout=.03)
+    self.assertEqual(await conn.request('last', {}), 'alive')
+
+
+if __name__ == '__main__':
+  unittest.main()
