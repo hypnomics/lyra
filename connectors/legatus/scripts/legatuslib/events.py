@@ -21,7 +21,8 @@ TOOL_KINDS = frozenset(('read', 'edit', 'delete', 'move', 'search', 'execute',
 
 def _local_identities():
   host = socket.gethostname()
-  names = [os.environ.get('USER'), os.environ.get('USERNAME'), host, host.partition('.')[0]]
+  names = [os.environ.get(key) for key in ('USER', 'USERNAME', 'LOGNAME')]
+  names.extend((host, host.partition('.')[0], Path.home().name))
   try:
     names.append(getpass.getuser())
   except (ImportError, KeyError, OSError):
@@ -31,7 +32,78 @@ def _local_identities():
       names.append(pwd.getpwuid(os.getuid()).pw_name)
     except (KeyError, OSError):
       pass
-  return {name.casefold() for name in names if name and len(name) >= 3}
+  return {name.casefold() for name in names if name}
+
+
+class OutboundText:
+  """Render agent-authored prose without local absolute paths or machine identities."""
+
+  def __init__(self, workspace):
+    self.root = Path(workspace).resolve()
+    # A known root may contain whitespace even when the agent did not quote it.
+    roots = {str(self.root), str(Path(workspace).absolute()), str(Path.home())}
+    prefixes = [re.escape(p) for p in sorted(roots, key=len, reverse=True) if len(p) > 1]
+    start = r"(?:file://|~(?:[\w.-]+)?[/\\]|[A-Za-z]:[/\\]|\\\\|/)"
+    word = r"""[^\s"'`<>()\[\]{},;!?]"""
+    base = '|'.join(prefixes + [start])
+    self.paths = re.compile(
+      rf"""(?P<quote>["'`])(?P<quoted>{start}[^\r\n]*?)(?P=quote)"""
+      rf"""|(?P<url>\b(?:https?|ftp)://{word}+)"""
+      rf"""|(?<![A-Za-z0-9_./\\])(?P<bare>(?:{base}){word}*(?:[ \t]+(?![/~]|[A-Za-z]:|\\){word}+[/\\]{word}*|[ \t]+[\w.-]+\.[\w.-]+)*)""", re.IGNORECASE if os.name == 'nt' else 0)
+    self._names = None
+
+  def _path(self, raw):
+    if raw.lower().startswith('file://'):
+      from urllib.parse import unquote, urlsplit
+      try:
+        uri = urlsplit(raw)
+      except ValueError:
+        return '<outside workspace>'
+      if uri.netloc and uri.netloc.lower() != 'localhost':
+        return '<outside workspace>'
+      raw = unquote(uri.path)
+      if os.name == 'nt' and re.match(r'^/[A-Za-z]:/', raw):
+        raw = raw[1:]
+    if raw.startswith('~') or not Path(raw).is_absolute():
+      return '<outside workspace>'
+    try:
+      relative = Path(raw).resolve().relative_to(self.root)
+    except (ValueError, OSError, RuntimeError):
+      return '<outside workspace>'
+    return relative.as_posix() if relative.parts else '<workspace>'
+
+  def clean(self, text, *, partial=False):
+    if not text:
+      return ''
+    if self._names is None:
+      self._names = sorted(_local_identities(), key=len, reverse=True)
+    if partial:
+      # The last token can be half a path or account name. Wait for its delimiter before publishing it.
+      # Also hold prefixes of multiword identities when a chunk ends at an internal space.
+      text = re.sub(r'\S+$', '', text)
+      folded = text.casefold()
+      for name in self._names:
+        for space in re.finditer(r'\s+', name):
+          if folded.endswith(name[:space.end()]):
+            text = text[:-space.end()]
+            folded = text.casefold()
+
+    def replace(match):
+      if match['url']:
+        return match['url']
+      if match['quote']:
+        return match['quote'] + self._path(match['quoted']) + match['quote']
+      raw = match['bare']
+      path = raw.rstrip('.:')
+      return self._path(path or raw) + raw[len(path or raw):]
+
+    text = self.paths.sub(replace, text)
+    for name in self._names:
+      pattern = re.escape(name)
+      if len(name) < 3:
+        pattern = r'(?<!\w)' + pattern + r'(?!\w)'
+      text = re.sub(pattern, '<redacted>', text, flags=re.IGNORECASE)
+    return text
 
 
 def relative_target(raw, workspace):
@@ -55,7 +127,8 @@ def relative_target(raw, workspace):
       return '<outside workspace>'
     relative = (root / path).resolve().relative_to(root)
     private = _local_identities()
-    if any(name in part for part in map(str.casefold, relative.parts) for name in private):
+    if any((name in part if len(name) >= 3 else name == part)
+           for part in map(str.casefold, relative.parts) for name in private):
       return ''
     target = relative.as_posix()
   except (ValueError, OSError, RuntimeError):
@@ -82,12 +155,8 @@ def normalize(update, workspace):
       locations = update.get('locations')
       first = locations[0] if isinstance(locations, list) and locations else {}
       target = ''
-      if tool in ('read', 'edit', 'delete', 'move', 'search') and isinstance(first, dict):
-        raw = first.get('path')
-        if isinstance(raw, str):
-          ambiguous = tool == 'search' and not Path(raw).is_absolute() and any(c.isspace() for c in raw)
-          if not ambiguous:
-            target = relative_target(raw, workspace)
+      if tool in ('read', 'edit', 'delete', 'move') and isinstance(first, dict):
+        target = relative_target(first.get('path'), workspace)
       # Free-form titles may contain shell commands, paths or output.
       events.append({'kind': 'tool.started', 'id': ident, 'name': tool, 'tool_kind': tool, 'target': target})
     if update.get('status') in ('completed', 'failed'):
@@ -102,48 +171,103 @@ def normalize(update, workspace):
   return []
 
 
+def _bounded(text, units, *, tail=False):
+  """Lyra's web client budgets UTF-16 units. Never cut a surrogate pair."""
+  data = text.encode('utf-16-le', errors='replace')
+  window = data[-2 * units:] if tail else data[:2 * units]
+  return window.decode('utf-16-le', errors='ignore')
+
+
 class Summary:
   """Per-turn filter. Only progress() and reply are intended for transmission."""
 
-  def __init__(self, clock=time.monotonic):
+  def __init__(self, clock=time.monotonic, *, workspace=None):
     self.clock = clock
+    self.text = OutboundText(workspace if workspace is not None else Path.cwd())
+    self._reset()
+
+  def _reset(self):
     self.tools = OrderedDict()
-    self.reply = None
-    self._last = None
+    self.plan = []
+    self.chunks = []
+    self.reply = self._last = self._sent = None
     self._dirty = False
+
+  def _tool(self, ident, status, label):
+    if not isinstance(ident, str) or not ident:
+      return
+    self.tools[ident] = (status, label)
+    self.tools.move_to_end(ident)
+    if len(self.tools) > 12:
+      self.tools.popitem(last=False)
+    self._dirty = True
 
   def consume(self, event):
     kind = event['kind']
     if kind == 'turn.started':
-      self.tools.clear()
-      self.reply = self._last = None
-      self._dirty = False
+      self._reset()
+    elif kind == 'plan':
+      states = {'pending': 'pending', 'in_progress': 'active', 'completed': 'done'}
+      self.plan = []
+      for entry in event['entries']:
+        if not isinstance(entry, dict) or not isinstance(entry.get('content'), str):
+          continue
+        status = entry.get('status')
+        if not isinstance(status, str) or status not in states:
+          continue
+        line = self.text.clean(entry['content']).strip()
+        if line:
+          self.plan.append({'state': states[status], 'text': _bounded(line, 200)})
+          if len(self.plan) == 4:
+            break
+      self._dirty = True
+    elif kind == 'message.delta':
+      self.chunks.append(event['text'])
+      self._dirty = True
     elif kind == 'tool.started':
       tool = event['tool_kind']
       name = tool if tool in TOOL_KINDS else 'other'
-      self.tools[event['id']] = ('active', (name + ' ' + event['target']).strip())
-      self.tools.move_to_end(event['id'])
-      if len(self.tools) > 12:
-        self.tools.popitem(last=False)
-      self._dirty = True
+      if self.tools.get(event['id'], (None,))[0] != 'denied':
+        self._tool(event['id'], 'active', (name + ' ' + event['target']).strip())
+    elif kind == 'approval.decided' and event.get('denied'):
+      tool = event.get('tool')
+      name = tool if isinstance(tool, str) and tool in TOOL_KINDS else 'other'
+      policy = event['policy']
+      _, label = self.tools.get(event['id'], (None, name))
+      self._tool(event['id'], 'denied', label + ' (denied by ' + policy + ')')
     elif kind == 'tool.finished' and event['id'] in self.tools:
-      _, label = self.tools[event['id']]
-      self.tools[event['id']] = ('done' if event['ok'] else 'failed', label)
-      self._dirty = True
+      state, label = self.tools[event['id']]
+      if state != 'denied':
+        self._tool(event['id'], 'done' if event['ok'] else 'failed', label)
     elif kind == 'message.final':
-      self.reply = event['text']
+      self.reply = self.text.clean(event['text'])
     elif kind == 'error':
+      self._reset()
       self.reply = 'The agent could not complete this turn.'
-    elif kind == 'turn.finished' and event['stop_reason'] == 'refusal':
-      self.reply = 'The agent declined this request.'
+    elif kind == 'turn.finished' and event['stop_reason'] in ('refusal', 'cancelled'):
+      self._reset()
+      self.reply = ('Stopped on request.' if event['stop_reason'] == 'cancelled'
+                    else 'The agent declined this request.')
 
   def progress(self):
     now = self.clock()
     if not self._dirty or (self._last is not None and now - self._last < 3):
       return None
     self._dirty = False
-    self._last = now
-    # Lyra has no failed bullet state. Preserve failure in the text.
-    return {'phase': 'working', 'bullets': [
-      {'state': 'active' if status == 'active' else 'done', 'text': status + ':' + label}
-      for status, label in self.tools.values()]}
+    # Filter across ACP chunk boundaries before clipping. A cropped path can look relative.
+    snippet = _bounded(self.text.clean(''.join(self.chunks), partial=True).strip(), 300, tail=True)
+    payload = {'phase': 'working', 'bullets': list(self.plan)}
+    tail = ''
+    if snippet:
+      payload['summary'] = _bounded(snippet, 200)
+      tail = snippet[len(payload['summary']):]
+    slots = 12 - len(self.plan) - bool(tail)
+    for status, label in list(self.tools.values())[-slots:]:
+      payload['bullets'].append({'state': 'active' if status == 'active' else 'done',
+                                'text': _bounded(status + ':' + label, 200)})
+    if tail:
+      payload['bullets'].append({'state': 'active', 'text': tail})
+    if payload == self._sent or (not self._sent and not snippet and not payload['bullets']):
+      return None
+    self._last, self._sent = now, payload
+    return payload

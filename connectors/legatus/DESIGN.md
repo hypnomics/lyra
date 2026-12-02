@@ -88,15 +88,14 @@ The path can be overridden with `LYRA_LEGATUS_CONFIG`.
 
 - **Normalized kinds:**
   - `turn.started` and `turn.finished{stop_reason, usage}`;
-  - `message.delta{text}` (host-only) and `message.final{text}`;
+  - visible agent-authored `message.delta{text}` and `message.final{text}`;
   - `tool.started{id, name, kind, target}` and `tool.finished{id, ok}`;
   - `plan{entries}`;
-  - `approval.decided{tool, decision}`;
+  - `approval.decided{id, tool, denied, policy}`;
   - `error{kind}`.
-- **Upstream** (the only content that leaves the host):
-  - progress `working` with up to 12 bullets of the form `done:<name> <target>`, `active:<name> <target>` or `failed:<name> <target>`, rate-limited to at most one PUT every 3 s;
-  - the reply body = `message.final` text;
-  - on `refusal` or `error`, a short reply saying what happened, with no raw output.
+- Working progress uses the existing progress endpoint at most once every three seconds. The summary and an optional continuation bullet show the latest 300 UTF-16 units of visible agent prose. Progress includes up to four plan entries and the most recent tool calls (one bullet per call), up to twelve bullets total. A denial or failure ends the tool bullet with the outcome visible.
+- Filter all agent prose before sending progress or a final reply, including recovery from older delivery ledgers. Workspace paths resolve to relative names, the workspace root becomes `<workspace>`, and outside paths and local identities are redacted. Pending streaming tokens are held until their boundaries are known.
+- On cancellation, refusal or error, discard buffered text and send a fixed outcome.
 - **Targets:**
   - a file path is shown relative to the workspace;
   - anything outside the workspace becomes `<outside workspace>`;

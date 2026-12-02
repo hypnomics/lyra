@@ -7,7 +7,7 @@ import time
 
 from .events import normalize
 from .jsonrpc import Connection, RpcError, TransportError
-from .policy import decide
+from .policy import permission_choice
 
 
 STOP_REASONS = {'end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled'}
@@ -106,9 +106,12 @@ class AcpSession:
     if not self._active or params.get('sessionId') != self.session_id:
       return {'outcome': {'outcome': 'cancelled'}}
     call = params.get('toolCall', {})
-    reply = decide(call, params.get('options'), self.policy)
+    reply, granted = permission_choice(call, params.get('options'), self.policy)
     kind = call.get('kind') if isinstance(call, dict) else None
-    self.on_event({'kind': 'approval.decided', 'tool': kind, 'decision': reply['outcome']})
+    ident = call.get('toolCallId') if isinstance(call, dict) else None
+    if isinstance(ident, str) and ident:
+      self.on_event({'kind': 'approval.decided', 'id': ident, 'tool': kind,
+                     'denied': not granted, 'policy': self.policy})
     return reply
 
   def _notification(self, method, params):

@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from legatuslib.acp import AcpSession
-from legatuslib.events import Summary, normalize, relative_target
+from legatuslib.events import OutboundText, Summary, normalize, relative_target
 from legatuslib.jsonrpc import Connection, RpcError, TransportError
 from legatuslib.policy import decide
 
@@ -159,6 +159,84 @@ class FilterTests(IsolatedHome, unittest.TestCase):
         for event in normalize(call, self.workspace):
           summary.consume(event)
         self.assertEqual(summary.progress()['bullets'][0]['text'], 'active:' + kind)
+
+  def test_outbound_prose_paths_and_local_names(self):
+    root = self.workspace / 'project folder'
+    root.mkdir()
+    render = OutboundText(root).clean
+    self.assertEqual(render(f'Read `{root}/src/first file.py` in {root}.'),
+                     'Read `src/first file.py` in <workspace>.')
+    self.assertEqual(render(f'查阅{root}/source.md'), '查阅source.md')
+    self.assertEqual(render((root / 'src' / 'first file.py').as_uri()), 'src/first file.py')
+    for outside in (str(self.home / 'somewhere'), '/outside/personal notes/file.md',
+                    '~/private/key', r'Z:\Other Dir\Private.md', r'\\Remote\Share\Notes.md',
+                    'file://internal/share/private', str(root / '..' / 'outside')):
+      with self.subTest(outside=outside):
+        self.assertEqual(render('Check ' + outside + ' now.'), 'Check <outside workspace> now.')
+    self.assertEqual(render('qa / QA-USER on qa-node.Example.Test.'),
+                     '<redacted> <outside workspace> <redacted> on <redacted>.')
+    self.assertEqual(render('https://example.com/docs/guide'), 'https://example.com/docs/guide')
+    try:
+      (root / 'alias').symlink_to(self.home, target_is_directory=True)
+    except (OSError, NotImplementedError):
+      return
+    self.assertEqual(render(str(root / 'alias' / 'report.md')), '<outside workspace>')
+
+  def test_stream_filters_before_truncation_and_resets_on_terminal_events(self):
+    clock = [0]
+    summary = Summary(clock=lambda: clock[0], workspace=self.workspace)
+    chunk = lambda s: summary.consume({'kind': 'message.delta', 'text': s})
+    chunk('Reviewing qa-no')
+    self.assertEqual(summary.progress()['summary'], 'Reviewing')
+    chunk('de.example.test ' + str(self.workspace) + '/src/right.md and /outside/' + 'x'*460)
+    clock[0] = 3
+    view = summary.progress()['summary']
+    self.assertIn('<redacted>', view)
+    self.assertIn('src/right.md', view)
+    self.assertNotIn('qa-no', view.lower())
+    chunk('/secret.txt verified. ')
+    clock[0] = 6
+    view = summary.progress()['summary']
+    self.assertIn('<outside workspace>', view)
+    self.assertNotIn('secret', view)
+    for terminal in ({'kind': 'turn.started'}, {'kind': 'error', 'error_kind': 'agent_exited'},
+                     {'kind': 'turn.finished', 'stop_reason': 'cancelled'}):
+      chunk('previous-turn ')
+      summary.consume(terminal)
+      self.assertIsNone(summary.progress())
+      chunk('fresh ')
+      self.assertEqual(summary.progress()['summary'], 'fresh')
+
+  def test_bounded_live_view_retains_plan_recent_tools_and_visible_text(self):
+    clock = [0]
+    summary = Summary(clock=lambda: clock[0], workspace=self.workspace)
+    def update(**update):
+      for event in normalize(update, self.workspace):
+        summary.consume(event)
+    update(sessionUpdate='plan', entries=[
+      {'status': state, 'content': f'Inspect {self.workspace}/p{i}.md QA-NODE ' + '😀'*180,
+       'extra': 'HIDDEN'} for i, state in enumerate(('completed','in_progress','pending')*4)])
+    for i in range(14):
+      update(sessionUpdate='tool_call', toolCallId=str(i), kind='search',
+             locations=[{'path':'HIDDEN'}], rawOutput='HIDDEN', title='HIDDEN')
+    update(sessionUpdate='agent_thought_chunk', content={'type':'text','text':'HIDDEN'})
+    update(sessionUpdate='agent_message_chunk', content={'type':'text','text':'😀'*90+'z'*120+' '})
+    packet = summary.progress()
+    units = lambda t: len(t.encode('utf-16-le')) // 2
+    self.assertEqual(packet['phase'], 'working')
+    self.assertEqual(len(packet['bullets']), 12)
+    self.assertEqual([b['state'] for b in packet['bullets'][:4]], ['done','active','pending','done'])
+    self.assertIn('p0.md <redacted>', packet['bullets'][0]['text'])
+    self.assertEqual([b['text'] for b in packet['bullets'][4:-1]], ['active:search']*7)
+    self.assertEqual(units(packet['summary'] + packet['bullets'][-1]['text']),300)
+    self.assertTrue(all(units(b['text']) <= 200 for b in packet['bullets']))
+    self.assertLessEqual(units(packet['summary']),240)
+    self.assertNotIn('HIDDEN', str(packet))
+    update(sessionUpdate='plan', entries=[])
+    clock[0] = 2.999
+    self.assertIsNone(summary.progress())
+    clock[0] = 3
+    self.assertNotIn('p0.md', str(summary.progress()))
 
   def test_summary_limits_and_safe_replies(self):
     s = Summary()

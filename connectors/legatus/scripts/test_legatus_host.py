@@ -332,6 +332,49 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual(store.read_json(self.state/self.h/"status.json")["stop_reason"], "end_turn")
         self.assertIn("stopped", self.cli("status").stdout)
 
+    def test_filtered_live_progress_final_and_replayed_ledger_reach_server(self):
+        msg = self.send("check files")
+        work_file = str(self.workspace / "inside.md")
+        outside = str(self.root / "private-key.txt")
+        sensitive = "RAW_TOOL_SENTINEL"
+        def delta(text):
+            return {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}
+        self.fake([delta(f"Read {work_file} and {outside} as SYNTHETIC-"), delta("LOGIN on imaginary-host. "),
+                   {"update": {"sessionUpdate": "plan", "entries": [
+                       {"status": "in_progress", "content": f"Review {work_file} and {outside}"}]}},
+                   {"update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": sensitive}}},
+                   {"update": {"sessionUpdate": "tool_call", "toolCallId": "one", "kind": "execute",
+                               "title": sensitive, "rawInput": sensitive, "locations": [{"path": sensitive}]}},
+                   {"permission": {"toolCall": {"toolCallId": "one", "kind": "execute"},
+                                   "options": [{"kind": "reject_once", "optionId": sensitive}]}},
+                   {"update": {"sessionUpdate": "tool_call_update", "toolCallId": "one", "status": "completed",
+                               "content": [{"type": "diff", "newText": sensitive}], "rawOutput": sensitive}},
+                   {"stderr": sensitive}])
+        payloads = []
+        original = fixture.web.Ctx.body
+        def capture(ctx, *args):
+            data = original(ctx, *args)
+            payloads.append(data)
+            return data
+        with patch.dict(os.environ, {"USER": "SYNTHETIC-LOGIN", "LOGNAME": "imaginary-host"}), \
+                patch.object(fixture.web.Ctx, "body", capture):
+            self.cli("run", "--once")
+            replay = self.send("replay")
+            got = self.claim(self.agent_client, wait=0)
+            self.agent_client.call("POST", f"/api/v1/deliveries/{got['lease_id']}/delivered", {})
+            store.ledger_set(self.h, replay["id"], state="reply_pending", reply=f"Recovered {outside}.")
+            self.cli("run", "--once")
+        self.assertEqual(self.answers(msg), ["Read inside.md and <outside workspace> as <redacted> on <redacted>. "])
+        self.assertEqual(self.answers(replay), ["Recovered <outside workspace>."])
+        view = next(p for p in payloads if p.get("phase") == "working" and p.get("summary"))
+        self.assertIn("inside.md", view["summary"])
+        self.assertIn("<outside workspace>", view["summary"])
+        self.assertIn({"state": "active", "text": "Review inside.md and <outside workspace>"}, view["bullets"])
+        self.assertIn({"state": "done", "text": "denied:execute (denied by read_only)"}, view["bullets"])
+        wire = str(payloads).casefold()
+        for secret in (str(self.root), "private-key", "synthetic-login", "imaginary-host", sensitive):
+            self.assertNotIn(secret.casefold(), wire)
+
     def test_empty_once_after_agent_error(self):
         self.fake([{"crash": True}])
         first = self.send("crash")

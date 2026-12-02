@@ -91,7 +91,7 @@ class Session:
         self.status = dict(phase="starting", message_id=None, model=None, last_error=previous.get("last_error"),
                            stop_reason=previous.get("stop_reason"))
         self.adapter = AcpSession(cfg["workspace"], self.on_event, policy=cfg["permission_policy"])
-        self.summary = Summary()
+        self.summary = Summary(workspace=self.cfg["workspace"])
         self.turn_active = False
         self.catalog_connection = None
         self.awaiting_reconciliation = False
@@ -207,7 +207,8 @@ class Session:
 
     def deliver(self, mid, record):
         key = f"legatus-{self.handle}-{mid}"
-        body = record["reply"]
+        # An older host may have persisted an unfiltered pending reply before upgrading.
+        body = self.summary.text.clean(record["reply"])
         if not body or not body.strip():
             body = NO_TEXT
         attempts = record.get("reply_attempts", 0)
@@ -273,7 +274,7 @@ class Session:
     async def turn(self, msg):
         mid = msg["id"]
         self.save(phase="working", message_id=mid, last_error=None, stop_reason=None)
-        self.summary = Summary()
+        self.summary = Summary(workspace=self.cfg["workspace"])
         task = asyncio.create_task(self.adapter.prompt(msg["body"]))
         next_progress = 0
         stall_reported = False
@@ -287,7 +288,7 @@ class Session:
                     progress = self.summary.progress()
                     stalled = self.adapter.stalled
                     if progress or not next_progress or (stalled and not stall_reported):
-                        note = "No ACP update for 10 minutes" if stalled else None
+                        note = "No ACP update for 10 minutes" if stalled else (progress or {}).get("summary")
                         bullets = progress["bullets"] if progress else None
                         try:
                             await asyncio.to_thread(self.client.progress, mid, "working", note, bullets)

@@ -3,7 +3,8 @@
 READ_ONLY = frozenset(('read', 'search', 'think'))
 
 
-def decide(tool_call, options, policy='read_only'):
+def permission_choice(tool_call, options, policy='read_only'):
+  """Return the wire reply and whether the host granted this request."""
   if policy not in ('read_only', 'deny_all', 'allow_all'):
     raise ValueError('unknown permission policy')
   kind = tool_call.get('kind') if isinstance(tool_call, dict) else None
@@ -16,5 +17,9 @@ def decide(tool_call, options, policy='read_only'):
         if isinstance(option, dict) and option.get('kind') == choice:
           option_id = option.get('optionId')
           if isinstance(option_id, str) and option_id:
-            return {'outcome': {'outcome': 'selected', 'optionId': option_id}}
-  return {'outcome': {'outcome': 'cancelled'}}
+            return {'outcome': {'outcome': 'selected', 'optionId': option_id}}, choice == 'allow_once'
+  return {'outcome': {'outcome': 'cancelled'}}, False
+
+
+def decide(tool_call, options, policy='read_only'):
+  return permission_choice(tool_call, options, policy)[0]
