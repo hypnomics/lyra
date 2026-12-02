@@ -265,6 +265,31 @@ sys.stdin.buffer.read()
     self.assertTrue(any('malformed' in line for line in log.output))
     self.assertNotIn('secret', str(log.output))
 
+  async def test_cancel_during_restart_backoff_never_sends_prompt(self):
+    client = await self.start({'steps': [{'crash': True}]})
+    with self.assertRaisesRegex(TransportError, 'agent_exited'):
+      await asyncio.wait_for(client.prompt('first'), 4)
+
+    replacement = {'steps': [{'update': {'sessionUpdate': 'agent_message_chunk',
+                                         'content': {'type': 'text', 'text': 'fresh reply'}}}]}
+    (self.home / 'script.json').write_text(json.dumps(replacement), encoding='utf-8')
+    second = asyncio.create_task(client.prompt('withdrawn'))
+    async def wait_for_backoff():
+      # Only recovery detaches the exited child; the replacement is not open yet.
+      while client.connection is not None:
+        await asyncio.sleep(0)
+    await asyncio.wait_for(wait_for_backoff(), 4)
+    await asyncio.wait_for(client.cancel(), 4)
+    self.assertEqual(await second, {'stopReason': 'cancelled'})
+    self.assertEqual(self.events[-2], {'kind': 'message.final', 'text': 'Stopped on request.'})
+
+    self.assertEqual((await asyncio.wait_for(client.prompt('fresh'), 4))['stopReason'], 'end_turn')
+    self.assertEqual(self.events[-2], {'kind': 'message.final', 'text': 'fresh reply'})
+    trace = self.messages()
+    self.assertEqual(sum(m.get('method') == 'initialize' for m in trace), 2)
+    self.assertEqual([m['params']['prompt'][0]['text'] for m in trace
+                      if m.get('method') == 'session/prompt'], ['first', 'fresh'])
+
   async def test_forced_cancel_recovers_without_replaying(self):
     client = await self.start({'ignore_cancel': True, 'ignore_term': True, 'steps': [
       {'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'aborted-secret'}}},

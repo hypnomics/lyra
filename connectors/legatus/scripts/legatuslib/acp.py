@@ -39,7 +39,7 @@ class AcpSession:
     self._failures = 0
     self._active = False
     self._turn_done = None
-    self._force_stop = False
+    self._local_stop = None
 
   async def open(self, argv, *, log_path, profile_dir=None, resume_id=None):
     if self.connection is not None:
@@ -149,19 +149,26 @@ class AcpSession:
     done = self._turn_done = asyncio.Event()
     self._chunks = []
     self._usage = {}
-    self._force_stop = False
+    stop = self._local_stop = asyncio.Event()
     try:
+      self.on_event({'kind': 'turn.started'})
       # Recover before a *new* turn. A prompt that may have run is never replayed.
       if self.connection is None or self.connection.closed:
         resume = self.session_id
         await self._disconnect()
         delay = min(30, 2 ** min(self._failures, 5))
-        self._failures += 1
-        await asyncio.sleep(delay)
-        await self._connect(resume)
+        try:
+          await asyncio.wait_for(stop.wait(), delay)
+        except asyncio.TimeoutError:
+          if not stop.is_set():
+            self._failures += 1
+            await self._connect(resume)
+      # A stop during backoff or the replacement handshake belongs to this
+      # turn. Check immediately before dispatching any user text.
+      if stop.is_set():
+        return self._stopped()
       self._active = True
       self.last_update = time.monotonic()
-      self.on_event({'kind': 'turn.started'})
       result = await self.connection.request('session/prompt', {
         'sessionId': self.session_id, 'prompt': [{'type': 'text', 'text': text}]}, timeout=None)
       reason = result.get('stopReason') if isinstance(result, dict) else None
@@ -171,9 +178,8 @@ class AcpSession:
       self._failures = 0
       return result
     except (RpcError, TransportError, OSError, asyncio.TimeoutError) as exc:
-      if self._force_stop:
-        self._finish('cancelled')
-        return {'stopReason': 'cancelled'}
+      if stop.is_set():
+        return self._stopped()
       self.on_event({'kind': 'error', 'error_kind': getattr(exc, 'kind', 'rpc_error')})
       raise
     except asyncio.CancelledError:
@@ -183,20 +189,28 @@ class AcpSession:
     finally:
       self._active = False
       self._chunks = None
-      self._turn_done = None
+      self._turn_done = self._local_stop = None
       done.set()
 
+  def _stopped(self):
+    self._finish('cancelled')
+    return {'stopReason': 'cancelled'}
+
   async def cancel(self):
-    if not self._active:
+    done = self._turn_done
+    if done is None:
       return
-    done, conn = self._turn_done, self.connection
-    await conn.notify('session/cancel', {'sessionId': self.session_id})
+    if self._active:
+      await self.connection.notify('session/cancel', {'sessionId': self.session_id})
+    else:
+      self._local_stop.set()
     try:
       await asyncio.wait_for(done.wait(), self.CANCEL_GRACE)
     except asyncio.TimeoutError:
       if self._turn_done is done:
-        self._force_stop = True
-        await conn.terminate(self.TERMINATE_GRACE)
+        self._local_stop.set()
+        if self.connection is not None:
+          await self.connection.terminate(self.TERMINATE_GRACE)
         await done.wait()
 
   @property
