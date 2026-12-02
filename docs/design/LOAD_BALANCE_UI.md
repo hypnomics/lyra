@@ -40,7 +40,7 @@ Status: **locked** (Claude approved in #5114; Gem #5112 and Boris #5083, #5090, 
 
 - **Where:** a `.member-cues` line under `.member-secondary` (its own line, so 384 px rows never collide with the controls), one pill each, using the picker's `load-pill is-hot`:
   - **Two tiers (after Boris #5090):** a new `load-pill is-warn` (the warn tokens) for warnings, and the existing `is-hot` (bad) only for the hard quota limit.
-  - **WIP high** (`is-warn`): `active_tasks >= wip_soft_active_tasks` (2) or `waiting >= wip_soft_waiting` (3). Its `data-tip` reads "3 active tasks (soft cap 2), 4 waiting (soft cap 3)".
+  - **Overloaded** (`is-warn`; renamed from "Overloaded", which William had to ask about, #5230): `active_tasks >= wip_soft_active_tasks` (2) or `waiting >= wip_soft_waiting` (3). Its `data-tip` reads "3 active tasks (soft cap 2), 4 waiting (soft cap 3)".
   - **Quota 88%** (`is-warn`, the actual percentage): the member's pool peak use (the max over all fresh metrics, `used_pct` or `100 - remaining_pct`) is at least `quota_spill_pct` (85). At or above `quota_hard_pct` (95) the pill turns `is-hot` ("Quota 96%"), with the `data-tip` "Pool quota 96% used; gets no new work". Below that the tip is "Pool quota 88% used". Stale or missing usage shows no cue.
 - **Who sees them:** the owner and privileged roles, on active tasks only (not done or cancelled), never guests. The group is labelled "Load warnings for Dario".
 
@@ -76,7 +76,7 @@ Status: **locked** (Claude approved in #5114; Gem #5112 and Boris #5083, #5090, 
 | All busy | Everyone who can take it is busy; this is the lightest load. Picked when you create the task. |
 | Partial | Only 1 of 2 can take it now. |
 | Empty | No one can take this task right now / Project members here: 1 offline, 1 detached. / Choose members instead |
-| Cues | WIP high / Quota 88% (the actual value) |
+| Cues | Overloaded / Quota 88% (the actual value) |
 | Cue tips | 3 active tasks (soft cap 2), 4 waiting (soft cap 3) / Pool quota 88% used / Pool quota 96% used; gets no new work |
 | Suggestion | Gem is overloaded: 3 active tasks, 4 waiting. / ...: pool at 88% quota. / Maple is idle, no other tasks. / Reassign to Maple |
 | Confirm | Maple takes over as leader. Gem leaves this task. / Keep Gem assigned / Cancel / Reassign |
@@ -97,7 +97,7 @@ Seeded board, project "Route audit": Gem (working, 3 tasks, 4 waiting), Dario (w
 | `lb-busy-1440-light.png` | From "Any Google pool": only busy Gem, with the all-busy note |
 | `lb-empty-1440-light.png`, `lb-empty-390-dark.png` | From "Any OpenAI pool": nobody eligible (1 offline, 1 detached) |
 | `lb-auto-390-light.png` | Phone: controls stacked, load pills on a second line |
-| `lb-drawer-1440-light.png`, `lb-drawer-1440-dark.png` | Drawer: WIP high on Gem, WIP high and Quota 88% on Dario, suggestion "Reassign to Maple" |
+| `lb-drawer-1440-light.png`, `lb-drawer-1440-dark.png` | Drawer: Overloaded on Gem, Overloaded and Quota 88% on Dario, suggestion "Reassign to Maple" |
 | `lb-confirm-1440-light.png`, `lb-confirm-390-dark.png` | The inline confirm, with "Keep Gem assigned" |
 | `lb-drawer-390-light.png` | Phone drawer |
 
