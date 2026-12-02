@@ -38,6 +38,15 @@ class IsolatedHome:
 
 
 class FilterTests(IsolatedHome, unittest.TestCase):
+  def setUp(self):
+    super().setUp()
+    for override in (
+        patch.dict(os.environ, {'USER': 'qa-user', 'USERNAME': 'qa', 'LOGNAME': 'qa-user'}),
+        patch('legatuslib.events.socket.gethostname', return_value='Qa-Node.example.test'),
+        patch('legatuslib.events.pwd', None)):
+      override.start()
+      self.addCleanup(override.stop)
+
   def test_permission_table(self):
     for policy in ('deny_all', 'read_only', 'allow_all'):
       for kind in ('read', 'search', 'think', 'edit', 'execute', 'fetch', 'future', None):
@@ -100,6 +109,14 @@ class FilterTests(IsolatedHome, unittest.TestCase):
     self.assertEqual(normalize({'sessionUpdate': 'future', 'secret': 1}, self.workspace), [])
     self.assertEqual(normalize({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'image'}}, self.workspace), [])
 
+  def assert_read_bullet(self, path, expected):
+    summary = Summary()
+    call = {'sessionUpdate': 'tool_call', 'toolCallId': 'x', 'kind': 'read',
+            'locations': [{'path': path}]}
+    for event in normalize(call, self.workspace):
+      summary.consume(event)
+    self.assertEqual(summary.progress()['bullets'], [{'state': 'active', 'text': expected}])
+
   def test_progress_omits_targets_containing_local_identities(self):
     cases = [
       ('dir/draft-qa-user.txt', 'active:read'),
@@ -108,16 +125,28 @@ class FilterTests(IsolatedHome, unittest.TestCase):
       ('archived-QA-USER/notes.md', 'active:read'),
       ('docs/qa-guide.md', 'active:read docs/qa-guide.md'),
     ]
-    with patch.dict(os.environ, {'USER': 'qa-user', 'USERNAME': 'qa'}), \
-         patch('legatuslib.events.socket.gethostname', return_value='Qa-Node.example.test'):
-      for path, expected in cases:
-        with self.subTest(path=path):
-          summary = Summary()
-          call = {'sessionUpdate': 'tool_call', 'toolCallId': 'x', 'kind': 'read',
-                  'locations': [{'path': path}]}
-          for event in normalize(call, self.workspace):
-            summary.consume(event)
-          self.assertEqual(summary.progress()['bullets'], [{'state': 'active', 'text': expected}])
+    for path, expected in cases:
+      with self.subTest(path=path):
+        self.assert_read_bullet(path, expected)
+
+  def test_progress_uses_logname_in_a_service_environment(self):
+    with patch.dict(os.environ, {'LOGNAME': 'qa-user'}):
+      for key in ('USER', 'USERNAME', 'LNAME'):
+        os.environ.pop(key, None)
+      self.assert_read_bullet('draft-QA-USER.txt', 'active:read')
+      self.assert_read_bullet('docs/draft.md', 'active:read docs/draft.md')
+
+  def test_progress_checks_passwd_independently_of_login_lookup(self):
+    with patch('legatuslib.events.getpass.getuser', return_value='qa-alias') as login, \
+         patch('legatuslib.events.pwd') as accounts, \
+         patch.object(os, 'getuid', return_value=1234, create=True):
+      accounts.getpwuid.return_value.pw_name = 'qa-account'
+      self.assert_read_bullet('src/draft-QA-ACCOUNT.txt', 'active:read')
+      accounts.getpwuid.assert_called_once_with(1234)
+      login.side_effect = OSError('no login')
+      self.assert_read_bullet('QA-ACCOUNT/report.txt', 'active:read')
+      accounts.getpwuid.side_effect = KeyError(1234)
+      self.assert_read_bullet('docs/draft.md', 'active:read docs/draft.md')
 
   def test_non_path_targets_only_report_kind(self):
     cases = [('execute', 'echo private'), ('fetch', 'https://machine/private'),
@@ -344,6 +373,12 @@ sys.stdin.buffer.read()
       await asyncio.gather(turn, return_exceptions=True)
 
   async def test_forced_cancel_recovers_without_replaying(self):
+    await self.check_forced_cancel_recovery()
+
+  async def test_cancel_write_error_still_stops_and_recovers(self):
+    await self.check_forced_cancel_recovery(write_error=TransportError('agent_exited'))
+
+  async def check_forced_cancel_recovery(self, write_error=None):
     client = await self.start({'ignore_cancel': True, 'ignore_term': True, 'steps': [
       {'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'aborted-secret'}}},
       {'wait_cancel': True}]})
@@ -353,7 +388,10 @@ sys.stdin.buffer.read()
       while not any(e['kind'] == 'message.delta' for e in self.events):
         await asyncio.sleep(.01)
     await asyncio.wait_for(wait_for_chunk(), 4)
-    await asyncio.wait_for(client.cancel(), 4)
+    conn = client.connection
+    with patch.object(conn, 'notify', wraps=conn.notify, side_effect=write_error) as notify:
+      await asyncio.wait_for(client.cancel(), 4)
+      notify.assert_awaited_once_with('session/cancel', {'sessionId': client.session_id})
     self.assertEqual((await turn)['stopReason'], 'cancelled')
     self.assertEqual(self.events[-2], {'kind': 'message.final', 'text': 'Stopped on request.'})
     self.assertFalse(client.stalled)

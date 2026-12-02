@@ -201,12 +201,18 @@ class AcpSession:
     if done is None:
       return
     conn = self.connection if self._active else None
+    stop = self._local_stop
     if conn is None:
-      self._local_stop.set()
+      stop.set()
 
     async def notify_and_wait():
       if conn is not None and self._turn_done is done:
-        await conn.notify('session/cancel', {'sessionId': self.session_id})
+        try:
+          await conn.notify('session/cancel', {'sessionId': self.session_id})
+        except Exception:
+          # A failed notification is not evidence that the turn has stopped.
+          # Keep its deadline and treat a subsequent disconnect as cancellation.
+          stop.set()
       await done.wait()
 
     # One grace period covers both pipe backpressure and the turn's response.
@@ -216,7 +222,7 @@ class AcpSession:
       if finished:
         await graceful
       elif self._turn_done is done:
-        self._local_stop.set()
+        stop.set()
         if self.connection is not None:
           await self.connection.terminate(self.TERMINATE_GRACE)
         await done.wait()

@@ -2,15 +2,36 @@
 
 from collections import OrderedDict
 from pathlib import Path, PureWindowsPath
+import getpass
 import os
 import re
 import socket
 import time
 import unicodedata
 
+try:
+  import pwd
+except ImportError:  # Windows has no Unix account database.
+  pwd = None
+
 
 TOOL_KINDS = frozenset(('read', 'edit', 'delete', 'move', 'search', 'execute',
                         'think', 'fetch', 'switch_mode', 'other'))
+
+
+def _local_identities():
+  host = socket.gethostname()
+  names = [os.environ.get('USER'), os.environ.get('USERNAME'), host, host.partition('.')[0]]
+  try:
+    names.append(getpass.getuser())
+  except (ImportError, KeyError, OSError):
+    pass
+  if pwd is not None:
+    try:
+      names.append(pwd.getpwuid(os.getuid()).pw_name)
+    except (KeyError, OSError):
+      pass
+  return {name.casefold() for name in names if name and len(name) >= 3}
 
 
 def relative_target(raw, workspace):
@@ -33,9 +54,7 @@ def relative_target(raw, workspace):
     if path.is_absolute() and os.path.normcase(path.anchor) != os.path.normcase(root.anchor):
       return '<outside workspace>'
     relative = (root / path).resolve().relative_to(root)
-    host = socket.gethostname()
-    identities = (os.environ.get('USER'), os.environ.get('USERNAME'), host, host.partition('.')[0])
-    private = {name.casefold() for name in identities if name and len(name) >= 3}
+    private = _local_identities()
     if any(name in part for part in map(str.casefold, relative.parts) for name in private):
       return ''
     target = relative.as_posix()
