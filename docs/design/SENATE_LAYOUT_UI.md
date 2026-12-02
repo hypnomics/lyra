@@ -1,8 +1,17 @@
 # Task #77: Senate and Guests layout, UI/UX spec
 
-Status: **round 5**, on William's feedback #4178: real materials (veined marble, ashlar masonry, weathering) on the round 4 scene. Rounds 4 (#4156), 3 (#4103) and 2 (#4035) are kept where round 5 doesn't change them. Design only, no implementation code. Round 1 was the merged plan, following Larry's binding direction (#3521, #3525, #3527).
+Status: **round 6**: smooth limestone, William's pick (#4260) among three stones shown after he rejected the veined marble (#4222). Rounds 5.1 (#4186), 4 (#4156), 3 (#4103) and 2 (#4035) are kept where round 6 doesn't change them. Design only, no implementation code. Round 1 was the merged plan, following Larry's binding direction (#3521, #3525, #3527).
 
 ## 0. What William asked, and where it lands
+
+### 0.000 Round 6 (#4222, #4260)
+
+| # | William | Answer | Section |
+| --- | --- | --- | --- |
+| 1 | #4222: the marble texture is too ugly; use a new design | Three stones rendered on the same building, travertine, smooth limestone and sandstone (#4248, #4249); William chose **smooth limestone** (#4260) | §4.5 |
+
+- **Author, round 6:** chris (this commit).
+- **Cost, measured** (1920 by 1080, headless Chrome): building takes 13 to 23 ms once; the drift costs 0.02% to 0.07% of one core. The scroll test (§15) dropped 0 frames at 1920 and 390.
 
 ### 0.00 Round 5 (#4178)
 
@@ -162,24 +171,20 @@ William's sky needs colours the board doesn't have, so the scene gets its own sm
 - Board tokens stay in charge of everything interactive: the plaques, pills, buttons and popovers use `--card`, `--raised`, the role tokens and the danger style, so they read the same as the rest of the board in both themes.
 - Gold appears only on Consul plaques and the Consul count badge, never on the building.
 
-### 4.5 Materials (round 5)
+### 4.5 Materials (round 6: smooth limestone)
 
-- **Method:** one procedural marble texture, as SVG filters in a hidden, zero-size `<svg class="senate-defs">` that's built once. Each stone part gets an absolutely placed `svg.tex` overlay (`inset: 0`, `pointer-events: none`, `mix-blend-mode: multiply`, `opacity: .62`) whose one `rect` uses a marble filter. The roof applies its variant straight to its polygons.
-- **The marble filter** (all primitives are native and rasterised once):
-  - **Veins:** `feTurbulence` `fractalNoise` (5 octaves), its value moved into alpha, then `feComponentTransfer` with a 41-step alpha table that's zero except for a narrow band around 0.5 (0.18, 0.5, 0.18). The band traces the noise's contour lines, which gives thin, wandering, branching veins like Carrara, in warm grey (`.42 .41 .40`).
-  - **Clouding:** a low-frequency `fractalNoise` (`0.02`) at alpha up to about 0.2, for the soft cloudy tone in real marble.
-  - **Grain:** a fine `fractalNoise` (`0.75`) at alpha up to about 0.2, for the stone's crystalline sparkle.
-  - The three are merged: clouding, then veins, then grain.
-- **Vein direction follows each block's length:**
-  - columns use `baseFrequency` about `0.04 0.009`, so the veins run along the shaft;
-  - the beam, steps and cella use `0.008 0.026`, so they run along the block;
-  - the roof uses `0.01 0.018`.
-- **No two neighbours alike:** five column variants (seeds 3, 7, 11, 19 and 29, with slightly different frequencies) are dealt in turn, so adjacent columns never show the same cut.
-- **The roof:** its variant (`senate-marble-roof`) ends with `feComposite operator="in"` against `SourceAlpha` and `feBlend mode="multiply"` with `SourceGraphic`, so the veins stay inside the pediment's own shapes.
-- **Ashlar:** the cella wall's overlay first fills with `pattern#senate-ashlar` (96 by 30 px, running bond: a course every 15 px, vertical joints offset by half a block), with a 1 px dark mortar line and a 1 px light arris under it. The marble texture goes on top, at `opacity: .75`.
-- **Weathering:** each column has a `.grime` layer, a vertical gradient a little darker at the foot (alpha 0.2) and just under the capital (alpha 0.14).
-- **Theme:** the overlays multiply over the sunlit or moonlit marble tokens, so one texture works in both themes. The inscription's contrast is unchanged (10.3:1 and 8.3:1, measured against the tympanum tone). The plaques, counts and buttons sit above the overlays and carry no texture.
-- **Phones:** the roof keeps its texture (squeezed with the roof's taller ratio, which reads as finer veining). The other parts are unchanged.
+- **The look:** dressed limestone, near-plain. Realism comes from the light and shadow of §4.2 (cast shadows, shaded columns, the darkened tympanum), a soft tonal drift and a fine grain, not a pattern. There are no veins and no pores. William chose this stone from three rendered options (#4260).
+- **Method** (unchanged from round 5): SVG filters in the hidden, zero-size `svg.senate-defs`, built once. Each stone part gets an absolutely placed `svg.tex` overlay (`inset: 0`, `pointer-events: none`, `mix-blend-mode: multiply`, `opacity: .5`) whose one `rect` uses a stone filter. The roof applies its variant straight to its polygons (`feComposite operator="in"` against `SourceAlpha`, then `feBlend mode="multiply"`).
+- **The limestone filter:**
+  - **Drift:** `feTurbulence` `fractalNoise` at `0.012`, 3 octaves, in warm grey (`.70 .68 .64`) at alpha up to about 0.23. It gives the slow, cloudy tone changes of real dressed stone.
+  - **Grain:** `feTurbulence` `fractalNoise` at `0.9`, 2 octaves, at alpha up to about 0.13, for a fine, slightly sandy surface.
+  - The two are merged, drift under grain.
+- **Variants:** five column seeds (3, 7, 11, 19 and 29), so neighbouring columns differ slightly in tone, plus `-wide` (beam and steps) and `-roof`. The ids are unchanged from round 5.
+- **Columns:** smooth shafts, shaded across the round (round 4's lighting), with no flutes. The light and the drift carry the form.
+- **Cella wall:** the round 5 ashlar (`pattern#senate-ashlar`, running bond with mortar lines and lit arrises) under the same limestone texture, at `opacity: .75`.
+- **Weathering:** the round 5 `.grime` gradients at the column feet and under the capitals stay.
+- **Palette:** the round 4 stone tokens (`--marble`, `--marble-2`, `--marble-3`, `--marble-edge`, kept under these names), sunlit by day and moonlit by night. The inscription's contrast is unchanged: 10.3:1 and 8.3:1.
+- **Superseded:** round 5's veined marble (`r5/`) and the travertine and sandstone options aren't built.
 
 ### 4.4 Narrow panes
 
@@ -320,7 +325,7 @@ William's sky needs colours the board doesn't have, so the scene gets its own sm
 - **CSP:**
   - the roof, stars and clouds are DOM-built SVGs with CSS-class colours (no `fill` or `stop-color` literals); the sky's gradient is a CSS background; the columns, beam, steps and plaza are plain elements styled from `app.css`;
   - the `.senate-defs` SVG stays rendered but invisible (`position: absolute; width: 0; height: 0; overflow: hidden`), never `display: none` or `hidden`: some browsers drop filters and patterns defined inside a non-rendered SVG (claude #4212);
-  - round 5 adds more same-document references of the same kind: `filter="url(#senate-marble-1…5)"`, `url(#senate-marble-wide)`, `url(#senate-marble-roof)` and `fill="url(#senate-ashlar)"`, all defined once in the hidden `.senate-defs` SVG, which is built once with the scene. The hidden SVG is sized by a class, never a `style` attribute;
+  - round 5 adds more same-document references of the same kind (round 6 keeps the same ids, now with the limestone filter): `filter="url(#senate-marble-1…5)"`, `url(#senate-marble-wide)`, `url(#senate-marble-roof)` and `fill="url(#senate-ashlar)"`, all defined once in the hidden `.senate-defs` SVG, which is built once with the scene. The hidden SVG is sized by a class, never a `style` attribute;
   - round 4 adds two same-document fragment references, `filter="url(#senate-cloud-f)"` and `fill: url(#senate-tym-g)`. They point into the page's own DOM and fetch nothing, so `img-src` and `connect-src` don't apply. The cloud mask is a CSS gradient, not an image;
   - the scene's SVGs are built **once** per page load and reused on every re-render (board refreshes rebuild only the seats and counts), so `senate-cloud-f` and `senate-tym-g` exist exactly once. A second copy would make `url(#…)` resolve to the first, possibly detached, element (claude #4171);
   - the fragment references rely on the page having no `<base>` element. `index.html` has none today; adding one would break them in Firefox and Safari, so any future `<base>` needs these references made absolute first (claude #4171);
@@ -392,7 +397,21 @@ Without them, the plaques carry no tenure line (round 2 adds none), closed rows 
 
 ## 14. Mock-ups
 
-### 14.000 Round 5 (`senate-layout/r5/`, on live `aaadf627`)
+### 14.0000 Round 6 (`senate-layout/r6/`, on live `aaadf627`), the current design
+
+The same seed and method, with reduced motion in the screenshot browser. Every shot is clean: no horizontal overflow and no console errors.
+
+| File | What it shows |
+| --- | --- |
+| `r6/sl6-two-1920-light-zoom.png`, `r6/sl6-two-1920-dark-zoom.png` | 2x close-ups: smooth limestone, ashlar cella wall, lit and shaded columns, by day and night |
+| `r6/sl6-two-1920-light.png`, `r6/sl6-two-1920-dark.png` | The full scene at 1920 with the navigation |
+| `r6/sl6-two-2560-light.png`, `r6/sl6-two-2560-dark.png` | 2560 |
+| `r6/sl6-one-1920-light.png`, `r6/sl6-one-seat-1440-dark.png` | One Consul with the porch columns; the "+" open |
+| `r6/sl6-none-1440-light.png`, `r6/sl6-none-1920-dark.png` | No Consul |
+| `r6/sl6-badge-1440-light.png`, `r6/sl6-badge-1440-dark.png` | The compact badge editor |
+| `r6/sl6-two-390-light.png`, `r6/sl6-one-390-dark.png`, `r6/sl6-badge-390-dark.png` | Phones |
+
+### 14.000 Round 5 (superseded by round 6) (`senate-layout/r5/`, on live `aaadf627`)
 
 The same seed and method, with reduced motion in the screenshot browser. Every shot is clean: no horizontal overflow and no console errors.
 
@@ -495,12 +514,12 @@ Measured with the sidebar open:
 
 - **Fill:** at 1920 by 1080, with the sidebar open and collapsed, the content's right edge is within 24 px of the pane's, on Senate and Guests, in light and dark.
 - **No horizontal scroll** at 360, 390, 768, 1280, 1440, 1920 and 2560 px. At 2560 the leftover space is split evenly on both sides.
-- **Materials (round 5):**
-  - every stone part (roof, beam, each column, steps, cella wall) shows the marble texture, and the cella wall shows ashlar joints, in both themes;
+- **Materials (round 6):**
+  - every stone part (roof, beam, each column, steps, cella wall) shows the limestone drift and grain, with no veins or pores, and the cella wall shows ashlar joints, in both themes;
   - adjacent columns use different variants;
   - the texture never covers the plaques, counts, popovers or the inscription's legibility (contrast at least 4.5:1 against the tympanum tone);
   - the drift causes no repaint of the textured parts (Performance metrics show no layout or style work while it runs);
-  - **scroll test (claude #4212):** scrolling the Senate pane continuously for 4 s (9 px a frame, down and back) with the drift running drops no frames at 1920 or 390, and its main-thread time stays within noise of the same page with the textures removed. Measured, headless Chrome: 240 frames each, p95 16.8 ms, 0 frames over 25 ms; main-thread time 167 ms with textures and 249 ms without at 1920, and 383 ms and 332 ms at 390. The time is mostly the scroll and the navigation's observer, not the textures.
+  - **scroll test (claude #4212):** scrolling the Senate pane continuously for 4 s (9 px a frame, down and back) with the drift running drops no frames at 1920 or 390, and its main-thread time stays within noise of the same page with the textures removed. Measured on round 6, headless Chrome: 240 frames each, p95 16.7 ms, 0 frames over 25 ms. Main-thread time was 118 ms with textures and 155 ms without at 1920, and 211 ms and 330 ms at 390. Round 5's marble measured the same way. The time is mostly the scroll and the navigation's observer, not the textures.
 - **Scene (round 4):**
   - with motion on, `.senate-clouds` has exactly one running animation, its transform changes over time, and no layout or style recalculation happens during it;
   - the cloud loop shows no seam at the 1800 px boundary;
