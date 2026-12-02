@@ -1,0 +1,128 @@
+"""Session workers and owner-local control. Only the host holding the lock binds."""
+from contextlib import contextmanager
+import asyncio
+import hmac
+import json
+import os
+import secrets
+import signal
+import socket
+import threading
+
+from .config import check_private
+from .connector import store
+from .session import Session
+
+
+@contextmanager
+def exclusive(path):
+    f = path.open("a+b")
+    try:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                if not f.tell():
+                    f.write(b"0")
+                    f.flush()
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise ValueError("another host operation already holds the lock") from None
+        yield
+    finally:
+        f.close()
+
+
+def request(root, command, handle=None):
+    if os.name == "nt":
+        check_private(root / "control.json")
+        addr = store.read_json(root / "control.json") or {}
+        if "port" not in addr:
+            raise ValueError("host is offline")
+        sock = socket.create_connection(("127.0.0.1", addr["port"]), timeout=5)
+        token = addr["token"]
+    else:
+        check_private(root / "control.sock", control_socket=True)
+        sock = socket.socket(socket.AF_UNIX)
+        sock.settimeout(5)
+        try:
+            sock.connect(str(root / "control.sock"))
+        except BaseException:
+            sock.close()
+            raise
+        token = ""
+    with sock:
+        sock.settimeout(25)
+        sock.sendall((json.dumps(dict(command=command, handle=handle, token=token)) + "\n").encode())
+        with sock.makefile("rb") as stream:
+            return json.loads(stream.readline(4096))
+
+
+async def run(root, configs, once=False):
+    with exclusive(root / "host.lock"):
+        stop = asyncio.Event()
+        sessions = {h: Session(cfg, stop) for h, cfg in configs.items()}
+        token = secrets.token_urlsafe(32) if os.name == "nt" else ""
+        path = root / ("control.json" if os.name == "nt" else "control.sock")
+        clients = set()
+
+        async def control(reader, writer):
+            clients.add(asyncio.current_task())
+            try:
+                line = await asyncio.wait_for(reader.readline(), timeout=2)
+                data = json.loads(line)
+                ok = False
+                if isinstance(data, dict) and hmac.compare_digest(str(data.get("token", "")), token):
+                    if data.get("command") == "stop":
+                        stop.set()
+                        ok = True
+                    elif data.get("command") == "interrupt" and data.get("handle") in sessions:
+                        ok = await sessions[data["handle"]].interrupt()
+                writer.write((json.dumps({"ok": ok}) + "\n").encode())
+                await writer.drain()
+            except (ValueError, OSError, TypeError, asyncio.TimeoutError):
+                pass
+            finally:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                finally:
+                    clients.discard(asyncio.current_task())
+
+        if os.name == "nt":
+            if path.exists():
+                check_private(path)
+            server = await asyncio.start_server(control, "127.0.0.1", 0, limit=4096, start_serving=False)
+        else:
+            if os.path.lexists(path):
+                check_private(path, control_socket=True)
+                path.unlink()
+            server = await asyncio.start_unix_server(control, str(path), limit=4096, start_serving=False)
+        previous = {}
+        tasks = []
+        try:
+            if os.name == "nt":
+                endpoint = {"port": server.sockets[0].getsockname()[1], "token": token}
+                store.atomic_write_bytes(path, json.dumps(endpoint).encode(), private_acl=True)
+            else:
+                path.chmod(0o600)
+                check_private(path, control_socket=True)
+            if threading.current_thread() is threading.main_thread():
+                loop = asyncio.get_running_loop()
+                for sig in (signal.SIGTERM, signal.SIGINT):
+                    previous[sig] = signal.signal(sig, lambda *_: loop.call_soon_threadsafe(stop.set))
+            await server.start_serving()
+            tasks = [asyncio.create_task(session.run(once)) for session in sessions.values()]
+            return all(await asyncio.gather(*tasks))
+        finally:
+            stop.set()
+            server.close()
+            await server.wait_closed()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(*clients, return_exceptions=True)
+            for sig, old in previous.items():
+                signal.signal(sig, old)
+            path.unlink(missing_ok=True)

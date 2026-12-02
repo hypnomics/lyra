@@ -1,0 +1,48 @@
+"""Legatus phase 1 host. Run with --help for the local operator commands."""
+import argparse
+import asyncio
+import subprocess
+import sys
+
+from legatuslib import config, host, session
+from legatuslib.connector import LyraError, store
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    join = sub.add_parser("join")
+    join.add_argument("handle")
+    join.add_argument("--invite", choices=["-"], required=True, help="read the one-time invite from stdin")
+    sub.add_parser("run").add_argument("--once", action="store_true", help="claim at most one message per session")
+    sub.add_parser("status")
+    sub.add_parser("interrupt").add_argument("handle")
+    sub.add_parser("stop")
+    args = parser.parse_args(argv)
+    try:
+        root, configs = config.load()
+        handle = getattr(args, "handle", None)
+        if handle and handle not in configs:
+            raise ValueError("unknown session handle")
+        if args.command == "join":
+            with host.exclusive(store.hdir(handle) / "join.lock"):
+                session.join(configs[handle], sys.stdin.readline().strip())
+        elif args.command == "run":
+            return 0 if asyncio.run(host.run(root, configs, args.once)) else 1
+        elif args.command == "status":
+            print("HANDLE\tPHASE\tMESSAGE\tMODEL\tLAST ERROR\tSTOP REASON")
+            for h in configs:
+                data = store.read_json(store.hdir(h) / "status.json") or {}
+                print("\t".join([h, data.get("phase", "offline")] + [
+                    str(data.get(k) or "-") for k in ("message_id", "model", "last_error", "stop_reason")]))
+        else:
+            if not host.request(root, args.command, handle)["ok"]:
+                raise ValueError("no matching active turn or host operation")
+        return 0
+    except (ValueError, KeyError, OSError, LyraError, subprocess.SubprocessError) as exc:
+        print(f"legatus: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
