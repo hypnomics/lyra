@@ -7077,7 +7077,24 @@ function boardConsuls() {
 
 // Task #77 §5: compact 64 px plaques in the porch, centred; a dashed "+" seat control opens #seat-pop, which holds
 // the existing #senate-form. §4a: the two count badges on the beam open the badge editor (#badge-pop).
+// A board refresh rebuilds the seats, the counts, the Senators bench and the invite rows. Keyboard focus stays on the
+// same control by its data-focus key (the roster's convention), or moves to a fallback when that control is gone
+// (jobs #4849: focus used to drop to <body>).
+function keepFocusIn(box) {
+  const ae = document.activeElement;
+  const key = ae && box.contains(ae) && ae.dataset ? ae.dataset.focus : null;
+  return (fallback) => {
+    if (!key) return;
+    const now = document.activeElement;
+    if (now && now !== document.body && now.isConnected) return;        // focus already moved somewhere real
+    const back = box.querySelector(`[data-focus="${CSS.escape(key)}"]`);
+    const to = back && !back.disabled && back.getClientRects().length ? back : fallback;
+    if (to) to.focus({ preventScroll: true });
+  };
+}
+
 function renderConsul() {
+  const restoreFocus = keepFocusIn($('senate-title').closest('section'));
   const box = clear($('senate-status'));
   const consuls = boardConsuls();
   const multi = Array.isArray(S.board.consuls);
@@ -7092,11 +7109,11 @@ function renderConsul() {
       avatar(ca, 'lg', { role: 'consul', status: dot }),
       h('div', { class: 'consul-name', text: consul.display_name }),
       h('div', { class: 'consul-meta' }, h('span', { class: 'clip', text: '@' + consul.handle }), statusPill(ca)),
-      h('button', { type: 'button', class: 'danger consul-dismiss', 'aria-label': `Dismiss ${consul.display_name} as Consul`,
+      h('button', { type: 'button', class: 'danger consul-dismiss', 'data-focus': `dismiss-${consul.id}`, 'aria-label': `Dismiss ${consul.display_name} as Consul`,
         onclick: () => dismissConsul(consul, multi) }, 'Dismiss'));
   };
   const seatName = consuls.length ? 'Appoint a second Consul' : 'Appoint a Consul';
-  const seatAdd = () => h('button', { type: 'button', id: 'seat-add', class: 'seat-add', 'aria-label': seatName, 'data-tip': seatName,
+  const seatAdd = () => h('button', { type: 'button', id: 'seat-add', class: 'seat-add', 'data-focus': 'seat-add', 'aria-label': seatName, 'data-tip': seatName,
     'aria-haspopup': 'dialog', 'aria-controls': 'seat-pop', 'aria-expanded': String(POP.open === 'seat'),
     onclick: (ev) => togglePop('seat', ev.currentTarget) }, icon('plus', 16));
   if (!consuls.length) box.append(h('div', { class: 'seat-empty' }, seatAdd(), h('span', { class: 'seat-empty-note', text: 'No Consul appointed' })));
@@ -7130,6 +7147,7 @@ function renderConsul() {
   // A refresh rebuilds the seats and counts: re-anchor an open popover (the seat one is gone once the seats are full).
   if (POP.open === 'seat') reanchorPop($('seat-add'));
   else if (POP.open === 'badge') reanchorPop(document.querySelector(`.senate-count.is-${POP.role}`));
+  restoreFocus($('senate-status'));
 }
 
 function renderSenateCounts(consulCount) {
@@ -7142,7 +7160,7 @@ function renderSenateCounts(consulCount) {
     const kids = [coin, h('span', { class: 'senate-count-n tnum', text: String(n) })];
     const label = `${n} ${n === 1 ? one : many}`;
     box.append(editable
-      ? h('button', { type: 'button', class: `senate-count is-${role}`, 'aria-label': `${label}. Edit the ${one} badge`,
+      ? h('button', { type: 'button', class: `senate-count is-${role}`, 'data-focus': `count-${role}`, 'aria-label': `${label}. Edit the ${one} badge`,
         'data-tip': `Edit the ${one} badge`, 'aria-haspopup': 'dialog', 'aria-controls': 'badge-pop',
         'aria-expanded': String(POP.open === 'badge' && POP.role === role), onclick: (ev) => openBadgeEditor(role, ev.currentTarget) }, ...kids)
       : h('span', { class: `senate-count is-${role}`, role: 'img', 'aria-label': label }, ...kids));
@@ -7357,6 +7375,7 @@ function renderSenators() {
   if (!supported) return;
   const box = $('senators');
   const form = $('senator-form');
+  const restoreFocus = keepFocusIn(box);
   for (const kid of [...box.children]) if (kid !== form) kid.remove();
   const roster = B.senatorRoster(S.board.senators, boardConsuls().map((c) => c.id));
   renderSenatorFilter(roster.length);
@@ -7375,11 +7394,11 @@ function renderSenators() {
       h('span', { class: 'senator-who' },
         h('span', { class: 'senator-name' }, h('strong', { class: 'clip', text: a.display_name }), roleBadge(sen.role)),
         h('span', { class: 'muted senator-sub clip', text: '@' + a.handle })),
-      consul ? null : h('button', { type: 'button', class: 'danger senator-remove', 'aria-label': `Remove Senator standing from ${a.display_name}`,
+      consul ? null : h('button', { type: 'button', class: 'danger senator-remove', 'data-focus': `senator-remove-${a.id}`, 'aria-label': `Remove Senator standing from ${a.display_name}`,
         onclick: () => removeSenator(a) }, 'Remove')));
   }
   // The list item wraps a native button, so it stays a button for assistive tech (john #4673).
-  const add = h('button', { type: 'button', id: 'senator-add', class: 'senator-add' + (SB.open ? ' is-open' : ''),
+  const add = h('button', { type: 'button', id: 'senator-add', 'data-focus': 'senator-add', class: 'senator-add' + (SB.open ? ' is-open' : ''),
     'aria-expanded': String(SB.open), 'aria-controls': 'senator-form', onclick: () => setSenatorForm(!SB.open, true) },
     h('span', { class: 'plus', 'aria-hidden': 'true' }, icon('plus', 16)), h('span', { text: 'Appoint Senator' }));
   items.push(h('div', { class: 'senator-add-item', role: 'listitem' }, add));
@@ -7393,6 +7412,7 @@ function renderSenators() {
   candidates.forEach((a) => sel.append(h('option', { value: a.id, selected: String(a.id) === keep, text: `${a.display_name} (@${a.handle})` })));
   sel.disabled = !candidates.length;
   form.querySelector('button[type="submit"]').disabled = !candidates.length;
+  restoreFocus($('senator-add'));
 }
 
 // A filter field appears only above 12 members (§7); no filter chips.
@@ -7725,7 +7745,7 @@ function inviteTable(items, open) {
     const cells = [who, h('td', {}, inviteIssuer(i)), h('td', {}, inviteReason(i))];
     if (open) {
       cells.push(h('td', { class: 'num', 'data-tip': fullTime(i.expires_at), text: inviteExpiry(i.expires_at) }),
-        h('td', { class: 'act' }, h('button', { type: 'button', class: 'danger invite-cancel', 'aria-label': `Cancel the invite for ${name}`,
+        h('td', { class: 'act' }, h('button', { type: 'button', class: 'danger invite-cancel', 'data-focus': `invite-cancel-${i.id}-${name}`, 'aria-label': `Cancel the invite for ${name}`,
           onclick: () => cancelInvite(i) }, 'Cancel')));
     } else {
       const [label, cls] = INVITE_STATE[i.state] || [i.state, ''];
@@ -7745,14 +7765,16 @@ function inviteExpiry(t) {
 }
 
 function renderInviteTables() {
+  const restoreFocus = keepFocusIn($('invites'));
   const box = clear($('invites'));
   const open = (S.board.invites || []).slice().sort((a, b) => b.created_at - a.created_at || b.id - a.id);
   const closed = (S.board.senate_invites || []).filter((i) => i.state !== 'open').sort((a, b) => b.created_at - a.created_at || b.id - a.id);
   $('invites-count').textContent = String(open.length);
   box.append(open.length ? inviteTable(open, true) : h('p', { class: 'list-empty', text: 'No open invites.' }));
-  if (!closed.length) return;
+  const fallback = () => box.querySelector('.invite-cancel, .invite-disclosure');
+  if (!closed.length) { restoreFocus(fallback()); return; }
   const label = (INV.closedOpen ? 'Hide' : 'Show') + ' closed invites';
-  const toggle = h('button', { type: 'button', class: 'quiet-disclosure invite-disclosure', 'aria-expanded': String(INV.closedOpen),
+  const toggle = h('button', { type: 'button', class: 'quiet-disclosure invite-disclosure', 'data-focus': 'invite-disclosure', 'aria-expanded': String(INV.closedOpen),
     'aria-controls': 'invites-closed', 'aria-label': `${label}, ${closed.length}`,
     onclick: () => { INV.closedOpen = !INV.closedOpen; renderInviteTables(); $('invites').querySelector('.invite-disclosure').focus(); } },
     h('span', { class: 'quiet-disclosure-chevron', 'aria-hidden': 'true' }, icon('chevron', 12)),
@@ -7760,6 +7782,7 @@ function renderInviteTables() {
   const group = h('div', { id: 'invites-closed', class: 'invites-closed', role: 'group', 'aria-label': 'Closed invites' });
   if (INV.closedOpen) group.append(inviteTable(closed, false)); else group.hidden = true;
   box.append(toggle, group);
+  restoreFocus(fallback());
 }
 
 async function savePool(p, form) {
