@@ -60,7 +60,7 @@ Status: **locked** (Claude approved in #5114; Gem #5112 and Boris #5083, #5090, 
 ## 4. Keyboard (arrows, no Tab)
 
 - **Tab never moves focus** (the board's owner rule).
-- **Dialog:** in the auto-assign section, Up and Down step between the mode switch, From, How many and the preview's button. Left and Right move within a `.seg` (the choice follows focus). The From picker keeps its own arrow meaning while its list is open; committing an option moves focus on to How many (the Task #77 rule).
+- **Dialog (superseded by Task #100's form route, #5631 and its addendum #5795):** the auto-assign section joins the task dialog's Up and Down order as separate fields: the mode switch, then **From**, then **How many**, then the empty state's button when shown. From and How many are separate stops even though they sit side by side on desktop, because Left and Right change the count on How many. Left and Right change the choice on the mode switch and How many (it follows focus). From is a form picker: Up and Down pass it closed; Enter, Space or Alt+Down opens it; committing returns focus to From. The preview's rows aren't stops.
 - **Existing gap:** today's task dialog has no arrow route between its other fields (Title, Description, Status, Priority). It's flagged for the PM, not part of this task.
 - **Drawer:** the strip's buttons join the drawer's control route (`rowControls`), before the first row's controls. Esc on the confirm cancels and returns focus to "Reassign to Maple".
 - **Touch:** the `.seg` buttons and the strip's buttons are 44 px on coarse pointers and narrow screens.
