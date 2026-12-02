@@ -12,7 +12,7 @@ from .events import Summary
 from .jsonrpc import RpcError, TransportError
 
 
-# Lyra defaults. Both the message and its JSON request envelope have limits.
+# Fallback sizes for an explicit server rejection when the server supplies no limit.
 MAX_MESSAGE_CHARS = 16000
 MAX_BODY_BYTES = 65536
 REPLY_ATTEMPTS = 5
@@ -21,8 +21,6 @@ TRUNCATED = "(truncated)"
 
 
 def fit_reply(body, key, limit=MAX_MESSAGE_CHARS):
-    if not body or not body.strip():
-        return NO_TEXT
     # Client.reply uses the default JSON ASCII escaping, including surrogate pairs.
     envelope = {"body": "", "mode": None, "client_msg_id": key, "attachment_ids": []}
     budget = MAX_BODY_BYTES - len(json.dumps(envelope))
@@ -184,12 +182,14 @@ class Session:
                                         "provider": self.cfg["provider"], "runtime": "acp", "connector": "legatus",
                                         "status": status})
         answer = await asyncio.to_thread(self.client.checkin, payload)
-        await asyncio.to_thread(self.models.after_checkin, self.client, answer, busy, "model_catalog" in payload, status)
-        request = (answer.get("model_control") or {}).get("request") or {}
-        # After a host restart the shared model controller may still be settling
-        # an applying record. Give it a fresh idle check-in before claiming work.
-        prior = self.models.ledger().get(request.get("request_id"), {}) if request else {}
-        self.awaiting_reconciliation = prior.get("status") == "applying"
+        control = answer.get("model_control")
+        request = (control or {}).get("request") or {}
+        await asyncio.to_thread(self.models.after_checkin, self.client, answer, busy,
+                                "model_catalog" in payload, status, settle_replaced=True)
+        # A replacement can also arrive while the board is acknowledging its
+        # predecessor. Recheck an active directive until the board reports none.
+        self.awaiting_reconciliation = bool(request) or any(
+            rec["status"] in ("queued", "applying") for rec in self.models.ledger().values())
         model = self.adapter.models.get("currentModelId") if self.adapter.connection else None
         if model != self.status["model"]:
             self.save(model=model)
@@ -203,7 +203,9 @@ class Session:
 
     def deliver(self, mid, record):
         key = f"legatus-{self.handle}-{mid}"
-        body = fit_reply(record["reply"], key)
+        body = record["reply"]
+        if not body or not body.strip():
+            body = NO_TEXT
         attempts = record.get("reply_attempts", 0)
         fallback_used = record.get("reply_fallback", False)
         while attempts < REPLY_ATTEMPTS:
@@ -216,13 +218,12 @@ class Session:
                 if exc.status == 401 or (exc.status == 403 and exc.code != "not_member"):
                     store.ledger_set(self.handle, mid, reply_attempts=attempts - 1)
                     raise
-                may_repair = exc.status == 413 or (exc.status == 422 and not fallback_used)
-                if may_repair and attempts < REPLY_ATTEMPTS:
-                    # Some deployments enforce a smaller limit or use 422 for size.
-                    if exc.status == 413 or exc.code in ("body_too_long", "body_too_large", "message_too_long"):
+                size_rejected = exc.status == 413 or (exc.status == 422 and exc.code in
+                    ("body_too_long", "body_too_large", "message_too_long"))
+                if size_rejected and attempts < REPLY_ATTEMPTS and not (exc.status == 422 and fallback_used):
+                    fallback = fit_reply(body, key)
+                    if fallback == body:
                         fallback = fit_reply(body, key, len(body) // 2) if attempts < REPLY_ATTEMPTS - 1 else TRUNCATED
-                    else:
-                        fallback = NO_TEXT if exc.code == "empty_body" else "The server could not accept the response."
                     if fallback != body:
                         body = fallback
                         fallback_used = True
@@ -230,7 +231,7 @@ class Session:
                 if 400 <= exc.status < 500 and exc.status not in (408, 429):
                     store.ledger_set(self.handle, mid, state="reply_failed", reply=None,
                                      reply_status=exc.status, reply_error=exc.code)
-                    return
+                    return f"reply_failed: message {mid}, {exc.status} {exc.code}"
                 if attempts < REPLY_ATTEMPTS:
                     raise
                 break
@@ -238,11 +239,13 @@ class Session:
             return
         # A lost response can mean the server accepted the idempotent reply.
         store.ledger_set(self.handle, mid, state="reply_unconfirmed", reply_error="retry_limit")
+        return f"reply_unconfirmed: message {mid}, retry limit reached"
 
     def recover(self):
         path = store.ledger_path(self.handle)
         if path.exists() and not isinstance(store.read_json(path), dict):
             raise ValueError(f"unreadable delivery ledger: {path}")
+        last_error = None
         for mid, rec in store.ledger_read(self.handle).items():
             state = rec.get("state")
             if state == "handing":
@@ -257,7 +260,8 @@ class Session:
                 rec = store.ledger_set(self.handle, mid, state="reply_pending",
                                        reply="The host restarted before the turn could finish.")
             if rec.get("state") == "reply_pending":
-                self.deliver(mid, rec)
+                last_error = self.deliver(mid, rec) or last_error
+        return last_error
 
     async def turn(self, msg):
         mid = msg["id"]
@@ -303,25 +307,29 @@ class Session:
                                           "The turn produced no text.")
             rec = store.ledger_set(self.handle, mid, state="reply_pending", reply=body)
             self.save(phase="reply_pending", stop_reason=reason, last_error=error)
-            await asyncio.to_thread(self.deliver, mid, rec)
-            self.save(phase="idle", message_id=None)
+            delivery_error = await asyncio.to_thread(self.deliver, mid, rec)
+            self.save(phase="idle", message_id=None, last_error=delivery_error or error)
         finally:
             self.turn_active = False
             if not task.done():
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    async def step(self, once):
-        while True:
+    async def ready_for_turn(self, refresh=False):
+        while not self.stop.is_set():
             conn = self.adapter.connection
             if conn is None or conn.closed:
                 raise TransportError("agent_exited")
-            if time.monotonic() >= self.next_beat or conn is not self.catalog_connection or self.awaiting_reconciliation:
+            if refresh or time.monotonic() >= self.next_beat or conn is not self.catalog_connection or self.awaiting_reconciliation:
                 await self.beat(False)
             if not self.awaiting_reconciliation:
-                break
-            if not await self.retry_delay(0):
-                return False
+                return True
+            await self.retry_delay(0)
+        return False
+
+    async def step(self, once):
+        if not await self.ready_for_turn():
+            return False
         got = await asyncio.to_thread(self.client.claim, wait=0 if once else 2)
         if not got.get("message"):
             return False
@@ -330,12 +338,16 @@ class Session:
         if prior and prior["state"] != "superseded":
             await asyncio.to_thread(self.client.ack, lease, "delivered")
             return False
+        # A board change may have arrived during the long poll. The lease is
+        # acknowledged only after the second check, before dispatching the prompt.
+        await self.ready_for_turn(refresh=True)
         store.ledger_set(self.handle, mid, state="handing", lease_id=lease)
         await asyncio.to_thread(self.client.ack, lease, "delivered")
         store.ledger_set(self.handle, mid, state="handed")
         if self.stop.is_set():
             rec = store.ledger_set(self.handle, mid, state="reply_pending", reply="Stopped on request.")
-            await asyncio.to_thread(self.deliver, mid, rec)
+            delivery_error = await asyncio.to_thread(self.deliver, mid, rec)
+            self.save(last_error=delivery_error)
             return True
         await self.turn(got["message"])
         await self.beat(False)
@@ -353,13 +365,18 @@ class Session:
         try:
             while not self.stop.is_set():
                 try:
-                    await asyncio.to_thread(self.recover)
+                    recovery_error = await asyncio.to_thread(self.recover)
+                    if recovery_error:
+                        self.save(last_error=recovery_error)
                     await self.connect()
                     while not self.stop.is_set():
                         handled = await self.step(once)
                         if handled:
                             failures = 0
                         if once:
+                            if recovery_error:
+                                self.save(last_error=recovery_error)
+                                return False
                             return not handled or self.status["last_error"] is None
                 except (RpcError, TransportError, LyraError, asyncio.TimeoutError, TimeoutError,
                         OSError, ValueError, KeyError) as exc:

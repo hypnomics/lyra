@@ -448,7 +448,7 @@ class ModelControl:
     """The server refused the catalog (413 or 422): report the safe unavailable catalog instead."""
     self.pending = unavailable()
 
-  def after_checkin(self, client, response, busy, sent_catalog, reported=None):
+  def after_checkin(self, client, response, busy, sent_catalog, reported=None, *, settle_replaced=False):
     """`reported` is the check-in's status (model, effort) used to settle an interrupted switch."""
     if sent_catalog:
       self.sent, self.pending = self.pending, None
@@ -466,8 +466,14 @@ class ModelControl:
       except LyraError as e:
         self._log(f'model catalog refresh not reported: {e}')
         self.pending = fresh
-    if isinstance(control.get('request'), dict):
-      self.handle_request(client, control['request'], busy, reported)
+    request = control.get('request')
+    if settle_replaced and busy is False and (reported or {}).get('attached') and 'request' in control:
+      rid = request.get('request_id') if isinstance(request, dict) else None
+      self._settle_replaced(client, rid, reported)
+      if self._others_applying(self.ledger(), rid):
+        return
+    if isinstance(request, dict):
+      self.handle_request(client, request, busy, reported)
 
   # --- ledger --------------------------------------------------------------
 
@@ -479,7 +485,8 @@ class ModelControl:
     ledger = self.ledger()
     ledger[rid] = {**record, 'at': self._clock()}
     if len(ledger) > LEDGER_KEEP:
-      for old in sorted(ledger, key=lambda k: ledger[k].get('at', 0))[:len(ledger) - LEDGER_KEEP]:
+      finished = [k for k in ledger if ledger[k].get('status') not in ('queued', 'applying') and k != rid]
+      for old in sorted(finished, key=lambda k: ledger[k].get('at', 0))[:len(ledger) - LEDGER_KEEP]:
         ledger.pop(old, None)
     store.write_json(ledger_path(self.handle), ledger)
 
@@ -506,6 +513,18 @@ class ModelControl:
     return bool(self._others_applying(self.ledger(), rid))
 
   # --- directives ----------------------------------------------------------
+
+  def _settle_replaced(self, client, current_id, reported):
+    """Reconcile outstanding local work missing from an authoritative idle check-in."""
+    for rid, record in self.ledger().items():
+      if rid == current_id:
+        continue
+      if record['status'] == 'applying':
+        self._recover(client, rid, {'desired_model': record.get('model'), 'desired_effort': record.get('effort')},
+                      reported, superseded=True)
+      elif record['status'] == 'queued':
+        self._remember(rid, {'status': 'superseded', 'model': record.get('model'),
+                             'observed_model': reported.get('model')})
 
   def _ack(self, client, rid, status, **fields):
     """True when the server accepted the ack. A 409 means the request was cancelled or
@@ -542,7 +561,7 @@ class ModelControl:
       return {'status': 'applied', 'error': None, 'model': model, 'effort': effort}
     return {'status': 'failed', 'model': None, 'effort': None, 'error': error}
 
-  def _recover(self, client, rid, req, reported):
+  def _recover(self, client, rid, req, reported, *, superseded=False):
     """A claim left at applying by an earlier controller. It is never run again. Under the turn
     lock (on POSIX a surviving runner still holds it), a live runner is waited for; afterwards its
     result file settles the request exactly. With no result, the session's reported model and
@@ -569,16 +588,22 @@ class ModelControl:
       else:
         record = self._reconcile(model, effort, reported,
                                  'interrupted: the connector stopped during the switch; it was not repeated')
+      if superseded:
+        record = {'status': 'superseded', 'model': model, 'observed_model': reported.get('model'),
+                  'reconciled_status': record['status']}
       self._remember(rid, record)
       self._drop_result(claim)
-    self._finish(client, rid, record)
+    if superseded:
+      self.waiting.discard(rid)
+    else:
+      self._finish(client, rid, record)
 
   def handle_request(self, client, req, busy, reported=None):
     rid = req.get('request_id')
     if not rid:
       return
     done = self.ledger().get(rid)
-    if done:
+    if done and done['status'] != 'queued':
       if done['status'] in ('applied', 'failed'):
         # Recorded already (here or by another controller): resend the result only.
         self._ack(client, rid, done['status'], error=done.get('error'), model=done.get('model'),
@@ -607,7 +632,7 @@ class ModelControl:
       if not gate:
         return                                  # a prompt is being admitted: next check-in
       ledger = self.ledger()
-      if ledger.get(rid) or self._others_applying(ledger, rid):
+      if ledger.get(rid, {}).get('status') not in (None, 'queued') or self._others_applying(ledger, rid):
         return                                  # claimed meanwhile, or another switch came first
       if self._is_busy():
         return                                  # a turn started meanwhile: retry at the next idle

@@ -17,7 +17,7 @@ sys.path.insert(0, str(SCRIPTS.parents[2] / "server" / "tests"))
 import test_server as fixture
 from legatuslib import config, host
 from legatuslib.acp import AcpSession
-from legatuslib.connector import LyraError, store
+from legatuslib.connector import LyraError, model_adapter, store
 from legatuslib.session import NO_TEXT, REPLY_ATTEMPTS, Session, TRUNCATED
 
 
@@ -291,7 +291,7 @@ class Loopback(Isolated, fixture.ServerCase):
                     worker.recover()
                 rec = store.ledger_get(self.h, mid)
                 self.assertEqual(rec["state"], "acked" if size_error else "reply_failed")
-                self.assertEqual(reply.call_count, 2 if i >= 2 else 1)
+                self.assertEqual(reply.call_count, 2 if size_error else 1)
                 if size_error:
                     self.assertTrue(reply.call_args.args[1].endswith(TRUNCATED))
                     self.assertTrue(reply.call_args.args[1].startswith("initial"))
@@ -318,7 +318,8 @@ class Loopback(Isolated, fixture.ServerCase):
                     raise LyraError(403, "not_member")
                 return original(mid, body, **kwargs)
             with patch.object(worker.client, "reply", side_effect=reply_for_conversation):
-                self.assertTrue(await worker.run(once=True))
+                self.assertFalse(await worker.run(once=True))
+            self.assertIn("not_member", store.read_json(worker.status_path)["last_error"])
             self.assertEqual(store.ledger_get(self.h, lost)["state"], "reply_failed")
             self.assertEqual(self.answers(fresh), ["hello world"])
         asyncio.run(verify())
@@ -328,6 +329,135 @@ class Loopback(Isolated, fixture.ServerCase):
                                "content": {"type": "text", "text": current}}}],
                   session={"models": {"currentModelId": current, "availableModels": [
                       {"modelId": m, "name": m} for m in available]}})
+
+    def test_restart_reconciles_replaced_switch_before_prompt(self):
+        self.model_script("small", ("small", "medium", "large"))
+        path = f"/api/v1/admin/principals/{self.pid}/model-config"
+        def request_model(model):
+            st, result = self.owner_client.call("PUT", path, {"model": model})
+            self.assertEqual(st, 200, result)
+            return result["model_config"]["request_id"]
+
+        async def verify():
+            previous = self.session()
+            await previous.connect()
+            try:
+                a = request_model("medium")
+                previous.client.model_config_ack(a, "applying")
+                # Simulate shutdown after journaling A but before its ACP result.
+                previous.models._remember(a, {"status": "applying", "model": "medium", "started_at": time.time()})
+            finally:
+                await previous.adapter.close()
+            b = request_model("large")
+            self.assertEqual(self.app.model_config_view(self.pid)["status"], "queued")
+            msg = self.send("ready after restart")
+            worker = self.session()
+            prompt = worker.adapter.prompt
+            async def check_at_prompt(text):
+                records = worker.models.ledger()
+                self.assertEqual(records[a]["status"], "superseded")
+                self.assertEqual(records[a]["observed_model"], "small")
+                self.assertEqual(records[a]["reconciled_status"], "failed")
+                self.assertEqual(records[b]["status"], "applied")
+                self.assertEqual(self.app.model_config_view(self.pid)["status"], "applied")
+                self.assertEqual(worker.adapter.models["currentModelId"], "large")
+                return await prompt(text)
+            with patch.object(worker.adapter, "prompt", side_effect=check_at_prompt) as observed:
+                self.assertTrue(await worker.run(once=True))
+                observed.assert_awaited_once()
+            self.assertEqual(len(self.answers(msg)), 1)
+            methods = [json.loads(s).get("method") for s in self.trace.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(methods.count("session/set_model"), 1)
+            self.assertLess(methods.index("session/set_model"), methods.index("session/prompt"))
+        asyncio.run(verify())
+
+    def test_queued_ledger_and_board_change_during_claim(self):
+        self.model_script("small")
+        async def verify():
+            worker = self.session()
+            await worker.connect()
+            try:
+                msg = self.send("board changes during claim")
+                original_claim = worker.client.claim
+                def claim(**kwargs):
+                    got = original_claim(**kwargs)
+                    self.assertEqual(got["message"]["id"], msg["id"])
+                    path = f"/api/v1/admin/principals/{self.pid}/model-config"
+                    st, result = self.owner_client.call("PUT", path, {"model": "large"})
+                    self.assertEqual(st, 200, result)
+                    rid = result["model_config"]["request_id"]
+                    store.write_json(model_adapter.ledger_path(self.h), {
+                        "old": {"status": "queued", "model": "small"},
+                        rid: {"status": "queued", "model": "large"}})
+                    return got
+                prompt = worker.adapter.prompt
+                async def check_at_prompt(text):
+                    records = worker.models.ledger()
+                    self.assertEqual(records["old"]["status"], "superseded")
+                    self.assertEqual(records["old"]["observed_model"], "small")
+                    board = self.app.model_config_view(self.pid)
+                    self.assertEqual(records[board["request_id"]]["status"], "applied")
+                    self.assertEqual(worker.adapter.models["currentModelId"], "large")
+                    return await prompt(text)
+                with patch.object(worker.client, "claim", side_effect=claim), \
+                        patch.object(worker.adapter, "prompt", side_effect=check_at_prompt) as observed:
+                    await worker.step(once=True)
+                    observed.assert_awaited_once()
+            finally:
+                await worker.adapter.close()
+        asyncio.run(verify())
+
+    def test_larger_server_preserves_full_reply(self):
+        body = " " + "x" * 17000 + "  "
+        self.fake([{"update": {"sessionUpdate": "agent_message_chunk",
+                               "content": {"type": "text", "text": body}}}])
+        msg = self.send("full reply")
+        with patch.object(self.settings, "max_message_chars", 24000):
+            self.cli("run", "--once")
+        self.assertEqual(self.answers(msg), [body])
+
+    def test_accepted_legacy_reply_replays_exact_body_and_key(self):
+        body = " " + "z" * 17000 + "  "
+        msg = self.send("legacy reply")
+        mid = msg["id"]
+        key = f"legatus-{self.h}-{mid}"
+        got = self.claim(self.agent_client, wait=0)
+        self.agent_client.call("POST", f"/api/v1/deliveries/{got['lease_id']}/delivered", {})
+        with patch.object(self.settings, "max_message_chars", 24000):
+            st, result = self.agent_client.call("POST", f"/api/v1/messages/{mid}/reply",
+                                                {"body": body, "client_msg_id": key})
+            self.assertEqual(st, 200, result)
+            store.ledger_set(self.h, mid, state="reply_pending", reply=body)
+            with patch.object(self.app, "reply", wraps=self.app.reply) as replay:
+                self.cli("run", "--once")
+            replay.assert_called_once()
+            self.assertEqual(replay.call_args.args[2], body)
+            self.assertEqual(replay.call_args.kwargs["client_msg_id"], key)
+        self.assertEqual(self.answers(msg), [body])
+        self.assertEqual(store.ledger_get(self.h, mid)["state"], "acked")
+
+    def test_oneshot_reports_permanent_failure_and_persistent_worker_continues(self):
+        first = self.send("one-shot failure")
+        with patch.object(self.app, "reply", side_effect=fixture.web.ApiError(404, "no_message", "gone")):
+            self.assertNotEqual(self.cli("run", "--once", check=False).returncode, 0)
+        self.assertEqual(store.ledger_get(self.h, first["id"])["state"], "reply_failed")
+        status = self.state / self.h / "status.json"
+        self.assertIn("404 no_message", store.read_json(status)["last_error"])
+        lost = self.send("persistent failure")
+        original_reply = self.app.reply
+        def selective(sender, mid, body, **fields):
+            if mid == lost["id"]:
+                raise fixture.web.ApiError(404, "no_message", "gone")
+            return original_reply(sender, mid, body, **fields)
+        with patch.object(self.app, "reply", side_effect=selective):
+            proc = self.start_host()
+            self.wait_for(lambda: (store.read_json(status) or {}).get("last_error") ==
+                          f"reply_failed: message {lost['id']}, 404 no_message")
+            later = self.send("next turn")
+            self.wait_for(lambda: self.answers(later))
+            self.assertEqual(self.answers(later), ["hello world"])
+            self.cli("stop")
+            self.assertEqual(proc.wait(timeout=20), 0)
 
     def switch_timeout(self, observed):
         # Only this peer delays set_model. Its original child can still finish
