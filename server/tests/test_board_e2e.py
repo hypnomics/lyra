@@ -3426,10 +3426,24 @@ class WiredBoardTests(unittest.TestCase):
       mouse_click(chrome, '.senate-count.is-senator')
       chrome.wait_for("document.getElementById('badge-pop-title').textContent === 'Senator badge' && !document.getElementById('badge-pop').hidden", timeout=3)
       time.sleep(0.8)
-      self.assertTrue(chrome.eval("document.getElementById('badge-pop').contains(document.activeElement)"), 'focus stays in the reopened editor')
+      self.assertTrue(chrome.eval("!!document.activeElement.closest('#badge-pop .badge-glyph')"), "focus is on the new editor's glyph picker")
       self.assertEqual(chrome.eval(expanded), 'senator')
       self.press(chrome, 'Escape', 'Escape', 27, '')
       chrome.wait_for("document.getElementById('badge-pop').hidden && document.activeElement === document.querySelector('.senate-count.is-senator')", timeout=3)
+      # With a picker's list open, a press on plain stonework (a wing) closes list and popover and returns focus to the
+      # opener (john #4775): the badge editor, then the seat popover.
+      chrome.eval("document.querySelector('.senate-count.is-consul').click(), true")
+      chrome.eval("document.querySelector('#badge-pop .badge-glyph .select-trigger').click(), true")
+      chrome.wait_for("!!document.querySelector('.select-menu') && document.activeElement.classList.contains('select-menu')", timeout=3)
+      mouse_click(chrome, '.senate-wing.is-left')
+      chrome.wait_for("!document.querySelector('.select-menu') && document.getElementById('badge-pop').hidden"
+                      " && document.activeElement === document.querySelector('.senate-count.is-consul')", timeout=3)
+      chrome.eval("document.getElementById('seat-add').click(), true")
+      chrome.eval("document.querySelector('#seat-pop .select-trigger').click(), true")
+      chrome.wait_for("!!document.querySelector('.select-menu')", timeout=3)
+      mouse_click(chrome, '.senate-wing.is-right')
+      chrome.wait_for("!document.querySelector('.select-menu') && document.getElementById('seat-pop').hidden"
+                      " && document.activeElement === document.getElementById('seat-add')", timeout=3)
       # A press on a control (the Senator role tab, below the scene) keeps the focus it gives.
       chrome.eval("document.querySelector('.senate-count.is-consul').click(), true")
       mouse_click(chrome, '#role-tab-senator')
@@ -3475,6 +3489,15 @@ class WiredBoardTests(unittest.TestCase):
       # Right stops at Edge; Save is disabled, so the buttons row is Reset; Up keeps the column; Left stops at Face.
       self.assertEqual(route[:6], ['badge-ink', 'badge-rim', 'badge-rim', 'badge-reset', 'badge-face', 'badge-face'])
       self.assertTrue(chrome.eval("!!document.activeElement.closest('.badge-glyph')"), 'Arrow Up from the colours returns to the glyph')
+      # With Save enabled (a glyph draft), Down from Save stays on Save: no vertical key moves sideways (john #4775).
+      enter(); chrome.wait_for("!!document.querySelector('.select-menu')", timeout=3)
+      chrome.eval("[...document.querySelectorAll('.select-menu [role=option]')].find((o) =>"
+                  " document.getElementById('badge-glyph').options[+o.dataset.index].value === 'shield').click(), true")
+      chrome.wait_for("document.activeElement === document.getElementById('badge-face') && !document.getElementById('badge-save').disabled", timeout=3)
+      route = []
+      for k in ('Right', 'Down', 'Down', 'Up'):
+        arrow(k); route.append(chrome.eval(active))
+      self.assertEqual(route, ['badge-ink', 'badge-save', 'badge-save', 'badge-ink'])
       self.press(chrome, 'Escape', 'Escape', 27, '')
       chrome.wait_for("document.getElementById('badge-pop').hidden", timeout=3)
       # Appoint Senator form: the same pick-to-Appoint route.
