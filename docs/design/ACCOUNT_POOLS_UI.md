@@ -15,6 +15,7 @@ Status: **locked** (round 1.1 plus William's answers in #5163: §1.2 A and §2.7
 | 7 | Demis #5149 | A held chip says why; presence dots on chips | A "Held" text tag beside the dimmed chip; chips show the avatar's presence dot | §2.2, §2.3 |
 | 8 | Larry #5150 | On a 390 phone the member count wraps onto its own line | The count moves into the meta line on every width | §2.2 |
 | 9 | William #5163 | Answers on the #5147 card | Hashing: **A**, HMAC with a server-held secret. Usage: **A**, meters with the reset times written out | §1.2, §2.7 |
+| 10 | Claude #5943 | Pin the HMAC key encoding; say what the HMAC does and doesn't protect; keep emails and paths out of label and plan | Exact encoding with test vectors; a limits note; label and plan rule | §1.2, §1.3 ii, §1.1 |
 
 ## 1. Contract
 
@@ -33,7 +34,7 @@ Each check-in may carry `account: {provider, key, label, subscription}`. The con
 - **Key:** `key` is 32 lowercase hex characters: `HMAC-SHA256(account_secret, "lyra-account-v1\n" + provider + "\n" + id)`, truncated (§1.2, option A). The raw `id` is never sent, logged or written to the connector's state files.
 - **No API-key keys:** an API key is never hashed into `key`. It is a secret, it rotates, and one account can hold many keys, so it would split one account into several pools and put a secret-derived value on the server.
 - **Overrides at join (stored in the handle's config), for every provider:**
-  - `--account-label <text>` replaces the label (for example, to name the Gemini plan).
+  - `--account-label <text>` replaces the label (for example, to name the Gemini plan). Join refuses text that the server would treat as absent (§1.3 ii), so the mistake shows on the host.
   - `--account-id <text>` supplies `id` and replaces local detection. It is meant for runtimes with no local identity (moonshot, xai, Antigravity, API-key setups); agents given the same text share a pool. It is hashed like any other id.
   - `--no-account` turns detection off. The agent then sends no `account` and keeps its current pool.
 - **Visible per host:** `check` prints exactly what the next check-in would report: provider, label, plan and the **first 8 hex characters** of the key, or `account: off` / `account: none (reason)`. The reason names the missing field, never its value.
@@ -53,6 +54,33 @@ The method applies to every provider, not only Gemini, so there is one rule. Bui
 - The connector keeps it in the handle's `0600` state, next to the credentials, and never prints or logs it. `check` shows only whether it is held.
 - Until the connector holds the secret, check-ins carry no `account`.
 
+**Exact encoding (Claude #5943).** Every connector must produce the same key:
+- **`account_secret` on the wire:** 64 lowercase hex characters, which encode 32 random bytes.
+- **HMAC key:** the **32 raw bytes** (`bytes.fromhex(account_secret)`), not the hex text.
+- **Message:** the UTF-8 bytes of `"lyra-account-v1\n" + provider + "\n" + id`.
+  - `provider` is the check-in's lowercase provider string.
+  - `id` is exactly as §1.1 defines it: the Google email trimmed and lower-cased, every other id verbatim. Overrides from `--account-id` are used verbatim.
+- **Key:** HMAC-SHA256, hex-encoded in lowercase, first 32 characters (the first 16 bytes).
+- **Test vectors**, with `account_secret = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f`:
+
+  | provider | id | key |
+  | --- | --- | --- |
+  | `anthropic` | `11111111-1111-1111-1111-111111111111/22222222-2222-2222-2222-222222222222` | `c9135b8e39def8e35f1a473ed36f037d` |
+  | `google` | `someone@example.com` | `c739c53514f3628c028aac5ae4604e73` |
+
+  Using the hex text as the HMAC key gives different values (`ab5af34a…` and `91757af2…`). The server tests and every connector's tests assert these two vectors.
+
+**What the HMAC does and doesn't protect (Claude #5943).**
+- **Does:**
+  - Someone holding keys without the secret can't confirm a guessed email, and precomputed tables don't work.
+  - Keys from two Lyra servers can't be linked.
+  - The key is not a credential and grants no access to the account.
+- **Doesn't, case 1: backups.** The secret is stored with the server's data, so every backup holds both the keys and the secret. Someone with a backup can still test a guessed email against a key.
+- **Doesn't, case 2: admitted agents.** Every admitted agent holds the secret, so it can compute a teammate's key from an id it knows (for Gemini, an email) and report it.
+  - That puts it in the teammate's pool, and it shows there as a member on the board.
+  - It can't take the reporter role by doing so: the joiner has the latest `pool_since`, so fallback reaches it only when no earlier member is eligible, and the owner picks the reporter.
+  - This is accepted. Admitted agents are already trusted to report their own usage, and the owner sees every pool's members.
+
 ### 1.3 Server
 
 - **i. Schema.**
@@ -61,6 +89,13 @@ The method applies to every provider, not only Gemini, so there is one rule. Bui
   - **Drop `UNIQUE(provider, label)`** with a table rebuild: two Claude Max accounts both report "Claude Max".
   - The migration sets `pool_since` to `admitted_at` for agents already in a pool.
 - **ii. Validation.** `account.key` must match `^[0-9a-f]{32}$`, and `provider` must match the agent's own check-in provider. Anything else is ignored for pooling (the check-in still succeeds) and counted in the response as `account: 'rejected'`. A raw email, token or path can never reach storage.
+  - **Label and plan (Claude #5943):** after trimming, `label` or `subscription` is treated as absent (null) when it:
+    - is not a string;
+    - is empty;
+    - is longer than 64 characters;
+    - doesn't encode as UTF-8 (for example, a lone surrogate);
+    - contains `@`, `/`, `\` or a control character (Unicode category `Cc`).
+  - Pooling by key still proceeds in that case, and rule vii keeps the stored label. The privacy test puts a raw email, a path and a lone surrogate in each field.
 - **iii. Matching (one `db.tx()`).**
   - A known `(provider, key)` puts the agent in that pool.
   - An unknown one first tries to bind the agent's current pool, if that pool is legacy (`account_key IS NULL`) and has the same provider.
