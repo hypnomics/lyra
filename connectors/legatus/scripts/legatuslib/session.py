@@ -52,7 +52,7 @@ def join(cfg, invite):
         store.write_json(pending, record)
     client = Client(cfg["server"], ca_bundle=cfg["ca_bundle"])
     res = client.join({"handle": h, "invite_code": invite, "client_key": record["client_key"],
-                       "provider": cfg["provider"], "runtime": "acp", "connector": "legatus", "modes": ["queue"]})
+                       "provider": cfg["provider"], "runtime": "acp", "connector": "legatus", "modes": ["queue", "jump"]})
     if res["principal"]["handle"] != h:
         raise ValueError("invite assigned a different handle")
     principal_id = res["principal"]["id"]
@@ -230,17 +230,20 @@ class Session:
         self.save(phase="idle", model=self.adapter.models.get("currentModelId"), message_id=None)
         await self.beat(False)
 
+    def presence(self, attached, busy):
+        return {"instance_id": f"legatus-{self.handle}", "modes": ["queue", "jump"] if attached else ["queue"],
+                "provider": self.cfg["provider"], "runtime": "acp", "connector": "legatus",
+                "status": {"busy": busy, "attached": attached,
+                           "model": self.adapter.models.get("currentModelId") if attached else None}}
+
     async def beat(self, busy):
         conn = self.adapter.connection
         live = conn if conn is not None and not conn.closed else None
         if live is not self.catalog_connection:
             self.models.pending = self.catalog()
             self.catalog_connection = live
-        status = {"busy": busy, "attached": live is not None,
-                  "model": self.adapter.models.get("currentModelId") if live else None}
-        payload = self.models.decorate({"instance_id": f"legatus-{self.handle}", "modes": ["queue"],
-                                        "provider": self.cfg["provider"], "runtime": "acp", "connector": "legatus",
-                                        "status": status})
+        payload = self.models.decorate(self.presence(live is not None and not self.stop.is_set(), busy))
+        status = payload["status"]
         answer = await asyncio.to_thread(self.client.checkin, payload)
         control = answer.get("model_control")
         request = (control or {}).get("request") or {}
@@ -457,6 +460,12 @@ class Session:
                         return False
                 finally:
                     await self.adapter.close()
+                    if self.models is not None:
+                        # Drop jump as soon as the adapter detaches, including between reconnect attempts.
+                        try:
+                            await asyncio.to_thread(self.client.checkin, self.presence(False, False))
+                        except LyraError:
+                            pass
                 if await self.retry_delay(failures):
                     failures += 1
         finally:

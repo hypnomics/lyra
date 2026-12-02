@@ -332,6 +332,36 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual(store.read_json(self.state/self.h/"status.json")["stop_reason"], "end_turn")
         self.assertIn("stopped", self.cli("status").stdout)
 
+    def test_jump_waits_for_active_turn_then_precedes_older_queue(self):
+        self.assertEqual(self.app.recipient_modes(self.pid), ["queue", "jump"])
+        self.fake([{"update": {"sessionUpdate": "agent_message_chunk",
+                              "content": {"type": "text", "text": "working "}}}, {"wait_cancel": True}])
+        first = self.send("active")
+        proc = self.start_host()
+        def working(msg):
+            return (self.app.message_view(msg["id"]).get("progress") or {}).get("phase") == "working"
+        self.wait_for(lambda: working(first))
+        normal = self.send("regular")
+        status, response = self.owner_client.call("POST", "/api/v1/messages",
+            {"to": self.pid, "body": "urgent", "mode": "jump"})
+        self.assertEqual(status, 200, response)
+        jump = response["message"]
+        self.assertEqual(self.app.recipient_modes(self.pid), ["queue", "jump"])
+        self.assertEqual(self.prompt_count(), 1)
+        self.assertEqual([self.app.message_view(m["id"])["state"] for m in (normal, jump)], ["waiting"]*2)
+        self.cli("interrupt", self.h)
+        self.wait_for(lambda: working(jump))
+        self.assertEqual(self.answers(first), ["Stopped on request."])
+        self.assertEqual(self.app.message_view(normal["id"])["state"], "waiting")
+        self.cli("interrupt", self.h)
+        self.wait_for(lambda: working(normal))
+        self.assertEqual(self.answers(jump), ["Stopped on request."])
+        self.cli("stop")
+        self.assertEqual(proc.wait(timeout=22), 0)
+        self.assertEqual(self.app.recipient_modes(self.pid), ["queue"])
+        self.assertEqual(self.answers(normal), ["Stopped on request."])
+        self.assertEqual(self.prompt_count(), 3)
+
     def test_prompt_identity_once_per_session_and_guest_envelope(self):
         first = self.send("first message")
         async def verify():
