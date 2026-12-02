@@ -338,17 +338,25 @@ class Session:
         if prior and prior["state"] != "superseded":
             await asyncio.to_thread(self.client.ack, lease, "delivered")
             return False
-        # A board change may have arrived during the long poll. The lease is
-        # acknowledged only after the second check, before dispatching the prompt.
-        await self.ready_for_turn(refresh=True)
         store.ledger_set(self.handle, mid, state="handing", lease_id=lease)
         await asyncio.to_thread(self.client.ack, lease, "delivered")
         store.ledger_set(self.handle, mid, state="handed")
+        # Reconcile against the board on this handoff. If stopped before the
+        # prompt, leave "handed" for recover() to post the restart notice.
+        failures = 0
+        while not self.stop.is_set():
+            try:
+                if not await self.ready_for_turn(refresh=True):
+                    return False
+                break
+            except LyraError as exc:
+                if exc.status not in (0, 408, 429) and not 500 <= exc.status < 600:
+                    raise
+                if not await self.retry_delay(failures):
+                    return False
+                failures += 1
         if self.stop.is_set():
-            rec = store.ledger_set(self.handle, mid, state="reply_pending", reply="Stopped on request.")
-            delivery_error = await asyncio.to_thread(self.deliver, mid, rec)
-            self.save(last_error=delivery_error)
-            return True
+            return False
         await self.turn(got["message"])
         await self.beat(False)
         return True

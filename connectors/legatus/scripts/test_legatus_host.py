@@ -140,6 +140,72 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual(self.answers(msg), ["The host restarted before the turn could finish."])
         self.assertEqual(store.ledger_get(self.h, msg["id"])["state"], "acked")
 
+    def test_last_lease_survives_post_claim_checkin_failure(self):
+        msg = self.send("last delivery attempt")
+        mid = msg["id"]
+        for attempt in range(1, self.settings.max_attempts):
+            self.assertEqual(self.claim(self.agent_client)["attempt"], attempt)
+            self.clock.advance(self.settings.lease_sec + 1)
+
+        checkin = self.app.checkin
+        checkin_failed = threading.Event()
+        def fail_after_last_claim(*args, **kwargs):
+            if self.app.message_view(mid)["attempts"] == self.settings.max_attempts:
+                checkin_failed.set()
+                raise fixture.web.ApiError(503, "unavailable", "post-claim check-in unavailable")
+            return checkin(*args, **kwargs)
+
+        with patch.object(self.app, "checkin", side_effect=fail_after_last_claim):
+            proc = self.start_host()
+            self.assertTrue(checkin_failed.wait(timeout=15), "post-claim check-in did not run")
+            self.cli("stop")
+            self.assertEqual(proc.wait(timeout=15), 0)
+        record = store.ledger_get(self.h, mid)
+        self.assertEqual(record["state"], "handed")
+        self.assertTrue(record["lease_id"])
+        self.assertEqual(self.app.message_view(mid)["state"], "delivered")
+        self.assertEqual(self.answers(msg), [])
+
+        # Exercise server-side expiry before recovery. No spare attempt remains.
+        self.clock.advance(self.settings.lease_sec + 1)
+        self.assertIsNone(self.claim(self.agent_client)["message"])
+        self.cli("run", "--once")
+        self.cli("run", "--once")
+        self.assertEqual(self.answers(msg), ["The host restarted before the turn could finish."])
+        self.assertEqual(self.app.message_view(mid)["state"], "delivered")
+        self.assertEqual(store.ledger_get(self.h, mid)["state"], "acked")
+        trace = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines()]
+        self.assertFalse(any(entry.get("method") == "session/prompt" for entry in trace))
+
+    def test_transient_post_claim_checkin_retries_same_lease(self):
+        msg = self.send("transient check-in failure")
+        mid = msg["id"]
+        checkin = self.app.checkin
+        checks = []
+
+        def fail_twice_after_claim(*args, **kwargs):
+            if self.app.message_view(mid)["attempts"] and len(checks) < 3:
+                record = store.ledger_get(self.h, mid) or {}
+                checks.append((record.get("state"), record.get("lease_id"), time.monotonic()))
+                if len(checks) < 3:
+                    raise fixture.web.ApiError(503, "unavailable", "retry this check-in")
+            return checkin(*args, **kwargs)
+
+        with patch.object(self.app, "checkin", side_effect=fail_twice_after_claim):
+            self.cli("run", "--once")
+        self.assertEqual(len(checks), 3)
+        lease = checks[0][1]
+        self.assertTrue(lease)
+        self.assertEqual([(state, lid) for state, lid, _ in checks], [("handed", lease)] * 3)
+        self.assertGreaterEqual(checks[1][2] - checks[0][2], 0.9)
+        self.assertGreaterEqual(checks[2][2] - checks[1][2], 1.9)
+        self.cli("run", "--once")
+        self.assertEqual(self.app.message_view(mid)["attempts"], 1)
+        self.assertEqual(store.ledger_get(self.h, mid)["state"], "acked")
+        self.assertEqual(self.answers(msg), ["hello world"])
+        trace = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(sum(entry.get("method") == "session/prompt" for entry in trace), 1)
+
     def test_roundtrip_once_and_recovery(self):
         msg = self.send("one")
         payloads = []
