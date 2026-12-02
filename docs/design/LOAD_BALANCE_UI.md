@@ -40,7 +40,7 @@ Status: **locked** (Claude approved in #5114; Gem #5112 and Boris #5083, #5090, 
 
 - **Where:** a `.member-cues` line under `.member-secondary` (its own line, so 384 px rows never collide with the controls), one pill each, using the picker's `load-pill is-hot`:
   - **Two tiers (after Boris #5090):** a new `load-pill is-warn` (the warn tokens) for warnings, and the existing `is-hot` (bad) only for the hard quota limit.
-  - **Overloaded** (`is-warn`; renamed from "Overloaded", which William had to ask about, #5230): `active_tasks >= wip_soft_active_tasks` (2) or `waiting >= wip_soft_waiting` (3). Its `data-tip` reads "3 active tasks (soft cap 2), 4 waiting (soft cap 3)".
+  - **Overloaded** (`is-warn`; renamed from "WIP high", which William had to ask about, #5230): `active_tasks >= wip_soft_active_tasks` (2) or `waiting >= wip_soft_waiting` (3). Its `data-tip` reads "3 active tasks (soft cap 2), 4 waiting (soft cap 3)".
   - **Quota 88%** (`is-warn`, the actual percentage): the member's pool peak use (the max over all fresh metrics, `used_pct` or `100 - remaining_pct`) is at least `quota_spill_pct` (85). At or above `quota_hard_pct` (95) the pill turns `is-hot` ("Quota 96%"), with the `data-tip` "Pool quota 96% used; gets no new work". Below that the tip is "Pool quota 88% used". Stale or missing usage shows no cue.
 - **Who sees them:** the owner and privileged roles, on active tasks only (not done or cancelled), never guests. The group is labelled "Load warnings for Dario".
 
