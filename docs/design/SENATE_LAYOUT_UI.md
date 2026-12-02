@@ -1,8 +1,18 @@
 # Task #77: Senate and Guests layout, UI/UX spec
 
-Status: **round 3**, on William's feedback #4103: the Senate hero restyled as a sky scene, and the Role badges panel replaced by an editor behind the count badges. Round 2 (#4035) is kept where round 3 doesn't change it. Design only, no implementation code. Round 1 was the merged plan, following Larry's binding direction (#3521, #3525, #3527).
+Status: **round 4**, on William's feedback #4156: a realistic sky with drifting procedural clouds, lit marble, and porch columns around a single Consul. Round 3 (#4103) and round 2 (#4035) are kept where round 4 doesn't change them. Design only, no implementation code. Round 1 was the merged plan, following Larry's binding direction (#3521, #3525, #3527).
 
 ## 0. What William asked, and where it lands
+
+### 0.0 Round 4 (#4156)
+
+| # | William #4156 | Answer | Section |
+| --- | --- | --- | --- |
+| 1 | With one Consul, add columns to fill the blank porch on the left and right | Porch fills: evenly spaced columns on both sides of the hall, only where whole columns fit (2 a side with one Consul, 4 with none, 0 with two) | §4.2 |
+| 2 | Too cartoon; make the scene more real, with a realistic sky and moving clouds, without loading the browser | A layered sky gradient with sun haze; procedural, lit clouds (SVG fractal noise) drawn once and drifted by a compositor-only transform; a finer star field; light and shadow on the marble | §4.1, §4.2 |
+
+- **Author, round 4:** chris (#4157, this commit).
+- **Cost, measured** (1920 by 1080, headless Chrome, main thread): building the scene takes 23 to 29 ms once; with the drift running, main-thread time over 10 s is 0.04% to 0.10% of one core, the same as with motion off, with no layout or style work.
 
 ### 0.1 Round 3 (#4103)
 
@@ -85,12 +95,26 @@ Status: **round 3**, on William's feedback #4103: the Senate hero restyled as a 
 
 ### 4.1 Sky
 
-- **Layer:** `.senate-sky`, absolute, `inset: 0`, with the card's top corners and `overflow: hidden`, so the popovers can still overflow the card. Its background is a CSS gradient: `--sky-top`, `--sky-mid` at 55%, `--sky-low`.
-- **Drawing:** one DOM-built SVG (`viewBox="0 0 1600 400"`, `preserveAspectRatio="xMidYMid slice"`, `aria-hidden`), built once:
-  - **clouds:** 9 clouds, each 5 circles and a base ellipse, with a pale shade ellipse under it; sized 0.55 to 1.3 and spread so some sit behind the wing columns and none sits behind the inscription;
-  - **stars:** 150 small circles from a fixed-seed generator (the same sky every load), radius 0.55 to 1.95, opacity 0.35 to 1, a quarter of them cool blue-white, denser towards the top; plus 6 four-point sparkles.
-- **Theme switch with no script:** clouds use `fill: var(--cloud)` with `--cloud: light-dark(#ffffff, transparent)`, and stars use `--star: light-dark(transparent, #ffffff)`. The board's toggle sets `color-scheme`, so day and night swap together with every other token.
-- **Motion:** every ninth star and the sparkles twinkle (opacity to 0.2 over 5 s), only under `prefers-reduced-motion: no-preference`. Clouds are still. The captures use reduced motion.
+- **Layer:** `.senate-sky`, absolute, `inset: 0`, with the card's top corners and `overflow: hidden`, so the popovers can still overflow the card.
+- **Gradient (CSS background, three layers):**
+  - a sun haze, `radial-gradient(110% 120% at 84% -18%, var(--sky-glow), transparent 58%)`, warm by day and a faint cold moon glow by night;
+  - a faint diagonal band of the Milky Way, `linear-gradient(112deg, transparent 30%, var(--milky) 46%, transparent 62%)`, transparent by day;
+  - the sky itself, five stops from the zenith to the horizon haze (`--sky-1` to `--sky-5` at 0, 22, 52, 80 and 100%).
+- **Stars:** one DOM-built SVG (`viewBox="0 0 1600 400"`, `xMidYMid slice`, `aria-hidden`) of 340 circles from a fixed-seed generator.
+  - Radius 0.32 to 1.47, mostly tiny. Opacity 0.25 to 1. About 20% are cool blue-white (`--star-cool`) and 10% warm (`--star-warm`).
+  - A third of them cluster along the Milky Way band.
+  - Every 17th star twinkles (opacity to 0.3 over 6 s), only without reduced motion.
+  - By day they're transparent (`--star: light-dark(transparent, #fff)`).
+- **Clouds:** one procedural texture, `.senate-clouds`, 3840 by 300 px, starting 120 px left of the scene. It's one DOM-built SVG `rect` with one filter, `#senate-cloud-f`:
+  - `feTurbulence`: `fractalNoise`, `baseFrequency="0.0026 0.0068"` (wide, flat cloud banks), 5 octaves, seed 23, `stitchTiles="stitch"`, on an 1800 by 300 subregion;
+  - `feTile`, which repeats that tile across the 3840 px **before** any blur or lighting, so the texture is exactly periodic at 1800 px;
+  - `feColorMatrix`, which turns the noise into cloud coverage (alpha = 2.7 × noise − 1.18, so only the denser noise becomes cloud);
+  - `feGaussianBlur` (1.2), then `feDiffuseLighting` (`surfaceScale` 7, a distant light from the upper left at 42 degrees), which gives the clouds bright tops and grey undersides;
+  - `feComposite` (the lit noise inside the coverage), then a 0.8 px blur.
+  - A CSS `mask-image` gradient thins the clouds towards the horizon, so the temple stands against clear haze.
+- **Drift:** `@keyframes senate-drift { to { transform: translateX(-1800px) } }`, 300 s, linear, infinite, with `will-change: transform`. The texture repeats at 1800 px, so the loop has no visible seam (checked with the boundary parked in open sky). The filter runs once; the animation only moves the finished layer on the compositor, with no repaint and no script.
+- **Night clouds:** the same layer at `opacity: .5` and `filter: brightness(.38) saturate(.5)`: faint grey cloud drifting across the stars. The selectors are `:root[data-theme="dark"]`, and `prefers-color-scheme: dark` when `data-theme` isn't `light` (the board's own theme rule).
+- **Reduced motion:** no drift and no twinkle. The clouds sit still at their starting place.
 
 ### 4.2 Temple
 
@@ -99,7 +123,15 @@ Status: **round 3**, on William's feedback #4103: the Senate hero restyled as a 
 - **Entablature** (`.senate-beam`, full width, 44 px): a cornice edge on top, a triglyph frieze drawn with one `repeating-linear-gradient` at the 64 px column pitch, and a 7 px architrave below.
   - **Count badges** sit on a plain marble tablet in its centre, directly under the inscription (§4a).
 - **Columns:** pure CSS, 18 px shafts shaded across the round (`--marble-3` to `--marble` to `--marble-2`) with flute lines on top, a rounded capital (`::before`) and a base (`::after`).
-  - **Porch:** one column at each end of the temple front and one between two seated Consuls. Behind them is the cella wall (`--cella-2` to `--cella`, darker under the roof), where the plaques sit.
+  - **Porch:** one column at each end of the temple front and one between two seated Consuls. Behind them is the cella wall (`--cella-2` to `--cella`), where the plaques sit.
+  - **Porch fills (round 4):** between each end column and the hall is a `.porch-fill`: `flex: 1 1 0`, `overflow: hidden`, holding an absolutely placed grid of `repeat(auto-fill, minmax(58px, 1fr))` (the left one `direction: rtl`). Only whole columns in its first row show, evenly spaced: 2 a side with one Consul, 4 with none, 0 with two. With one Consul the hall gets 46 px of padding on both sides, so the "+" sits in the right padding and the plaque stays exactly centred. Phones hide the fills.
+  - **Light and shadow (round 4):**
+    - the beam casts a soft shadow (`drop-shadow(0 5px 5px)`), and the porch's top darkens under it (inset shadow);
+    - each porch column casts a shadow onto the cella wall;
+    - the columns are shaded across the round from a light on the left, with fine flutes;
+    - the tympanum darkens under the raking cornice (an SVG `linearGradient` whose stops take `--marble-3` and `--marble-2` through CSS `stop-color`);
+    - the roof casts a 3 px shadow onto the beam;
+    - each step has a lit top edge.
   - **Wings:** `repeat(auto-fill, 64px)` from the temple outwards, absolutely placed so they never set the row height. They stand against the sky. Below a 926 px container the wing grids are hidden, because a wing narrower than 87 px can't hold one whole column. The counts: 0 a side at 1440 (sidebar open), 4 at 1920, 5 at 2560.
 - **Steps and plaza:** three marble steps, each 7 px and each wider than the one above, then a 10 px plaza band that closes the card's bottom corners.
 
@@ -109,13 +141,15 @@ William's sky needs colours the board doesn't have, so the scene gets its own sm
 
 | Token | Light | Dark |
 | --- | --- | --- |
-| `--sky-top`, `--sky-mid`, `--sky-low` | `#3f8bd8`, `#7fb8ee`, `#d7ecfb` | `#050a1a`, `#0c1631`, `#1d2c4f` |
-| `--cloud`, `--cloud-shade` | `#ffffff`, `#d9e7f5` | transparent |
-| `--star`, `--star-cool` | transparent | `#ffffff`, `#c9dcff` |
+| `--sky-1` to `--sky-5` (zenith to horizon) | `#2a64ad`, `#3f83cc`, `#79b0e3`, `#bcdaf2`, `#e4eef3` | `#010309`, `#040a1c`, `#0a1631`, `#132443`, `#1c2d4c` |
+| `--sky-glow` | warm white `rgba(255, 246, 222, .6)` (sun haze) | `rgba(150, 180, 255, .08)` (moon glow) |
+| `--milky` | transparent | `rgba(190, 205, 255, .07)` |
+| `--star`, `--star-cool`, `--star-warm` | transparent | `#ffffff`, `#cddcff`, `#ffe9c7` |
 | `--marble`, `--marble-2`, `--marble-3`, `--marble-edge` | `#f8f5ef`, `#ece6da`, `#d5ccbc`, `#b4a993` (sunlit) | `#c4cbd9`, `#aab3c5`, `#858fa5`, `#5b6479` (moonlit) |
 | `--cella`, `--cella-2` | `#e6dfd1`, `#d2c8b5` | `#283148`, `#1a2134` |
 | `--engrave`, `--engrave-lit` | `#3a3125`, white at 80% | `#141925`, white at 40% |
 
+- The clouds carry no colour token: the filter lights them white, and the night rule dims them.
 - Board tokens stay in charge of everything interactive: the plaques, pills, buttons and popovers use `--card`, `--raised`, the role tokens and the danger style, so they read the same as the rest of the board in both themes.
 - Gold appears only on Consul plaques and the Consul count badge, never on the building.
 
@@ -255,7 +289,9 @@ William's sky needs colours the board doesn't have, so the scene gets its own sm
 ## 11. CSP, API and guest isolation (claude #3484, #3491, #3498, #3501)
 
 - **CSP:**
-  - the roof and the sky are DOM-built SVGs with CSS-class colours (no `fill` or `stop-color` literals, no gradients by `url(#id)`); the sky's gradient is a CSS background; the columns, beam, steps and plaza are plain elements styled from `app.css`;
+  - the roof, stars and clouds are DOM-built SVGs with CSS-class colours (no `fill` or `stop-color` literals); the sky's gradient is a CSS background; the columns, beam, steps and plaza are plain elements styled from `app.css`;
+  - round 4 adds two same-document fragment references, `filter="url(#senate-cloud-f)"` and `fill: url(#senate-tym-g)`. They point into the page's own DOM and fetch nothing, so `img-src` and `connect-src` don't apply. The cloud mask is a CSS gradient, not an image;
+  - the ids are unique on the page; the board builds the scene once per page load;
   - the star field uses a fixed-seed generator, so the SVG is the same on every load and there's nothing random to test around;
   - the popover is placed with CSSOM (`el.style.left`), never a `style` attribute string;
   - `#senate-title` stays a real HTML h2, overlaid on the roof box beside the SVG, never inside it; the SVG is `aria-hidden="true"` (claude #4079);
@@ -323,6 +359,19 @@ Without them, the plaques carry no tenure line (round 2 adds none), closed rows 
 | Open guest invites | Label / Access / Expires / in 1 day / Cancel |
 
 ## 14. Mock-ups
+
+### 14.00 Round 4 (`senate-layout/r4/`, on live `aaadf627`)
+
+The same seed and method, with reduced motion in the screenshot browser (the drift was checked separately with motion on: one running animation, about 6 px/s). Every shot is clean: no horizontal overflow and no console errors.
+
+| File | What it shows |
+| --- | --- |
+| `r4/sl4-two-1920-light.png`, `r4/sl4-two-1920-dark.png` | The realistic scene at 1920: lit clouds and sun haze by day; a deep night with fine stars and faint cloud |
+| `r4/sl4-two-2560-light.png`, `r4/sl4-two-2560-dark.png` | 2560: 5 wing columns a side under the same roof |
+| `r4/sl4-one-1920-light.png`, `r4/sl4-one-seat-1440-dark.png` | One Consul: 2 porch columns on each side fill the porch (William #4156 point 1); the "+" open in the dark shot |
+| `r4/sl4-none-1440-light.png`, `r4/sl4-none-1920-dark.png` | No Consul: 4 porch columns a side around the "+" |
+| `r4/sl4-badge-1440-light.png`, `r4/sl4-badge-1440-dark.png` | The badge editor over the new scene |
+| `r4/sl4-two-390-light.png`, `r4/sl4-one-390-dark.png`, `r4/sl4-badge-390-dark.png` | Phones |
 
 ### 14.0 Round 3 (`senate-layout/r3/`, on live `aaadf627`)
 
@@ -400,6 +449,12 @@ Measured with the sidebar open:
 
 - **Fill:** at 1920 by 1080, with the sidebar open and collapsed, the content's right edge is within 24 px of the pane's, on Senate and Guests, in light and dark.
 - **No horizontal scroll** at 360, 390, 768, 1280, 1440, 1920 and 2560 px. At 2560 the leftover space is split evenly on both sides.
+- **Scene (round 4):**
+  - with motion on, `.senate-clouds` has exactly one running animation, its transform changes over time, and no layout or style recalculation happens during it;
+  - the cloud loop shows no seam at the 1800 px boundary;
+  - with reduced motion the clouds and stars are still;
+  - building the scene costs under 40 ms of main-thread time at 1920, and the drift adds under 0.5% of one core over 10 s;
+  - porch fills show only whole columns: 0 a side with two Consuls, at least 2 with one, at least 4 with none, at 1440 and wider.
 - **Scene (round 3):**
   - the sky shows clouds and no stars in light, and stars and no clouds in dark, and flips with the theme toggle without a reload;
   - the stars are the same on every load; the twinkle runs only without reduced motion;
