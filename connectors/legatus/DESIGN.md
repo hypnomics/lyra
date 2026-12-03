@@ -170,9 +170,17 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
 ### 13.2 Reply after a denied permission (F7)
 
 - **Fact (Jeff #6738):** when a permission request is rejected, agy cancels its whole turn at once. It writes no answer text and ends the turn as a normal finish, not as `cancelled`.
-- **Rule:** when a turn ends with no answer text and at least one `approval.decided{denied: true}` was recorded in that turn, the reply is a fixed sentence built from the recorded denial:
-  - "Stopped: the agent asked to run a `<kind>` action, which this session's `<policy>` permission denies. Ask the host owner for wider permission, or ask again without that action."
-  - `<kind>` is the tool kind only (for example `execute`). No command text and no target. A missing or unknown kind reads "a tool action". With several denials, name the last.
+- **Rule:** when a turn ends with no answer text and at least one `approval.decided{denied: true}` was recorded in that turn, the reply is a fixed sentence built from the last recorded denial (wording by Chris #6826):
+  - "Stopped: this host's `<setting>` setting doesn't allow `<action>`. Ask the host owner for more access, or ask again without that step."
+  - `<setting>`: `read_only` reads "read-only", and `deny_all` reads "no-tools".
+  - `<action>` by tool kind:
+    - `execute`: "running commands";
+    - `edit`: "editing files";
+    - `delete`: "deleting files";
+    - `move`: "moving files";
+    - `fetch`: "fetching web pages";
+    - any other or missing kind: "that tool".
+  - No command text and no target.
 - "The turn produced no text." stays only for a turn with no text and no denial.
 
 ### 13.3 Reply is the final answer only (owner #6710)
@@ -181,7 +189,7 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
 - **How:** the answer buffer resets at every step. At `end_turn` the filtered answer buffer is the reply.
 - **Fallbacks, in order (Dario #6825):**
   i. if a denial was recorded after the last answer text, the 13.2 sentence, placed after that narration when there is some;
-  ii. otherwise the most recent non-empty text segment in the turn (this covers several trailing steps, such as a closing plan update);
+  ii. otherwise the most recent non-empty text segment in the turn (this covers several trailing steps, such as a closing plan update), followed by a fixed second line: "Ended after a tool step, without a final answer." The same line is used for `max_turn_requests`;
   iii. otherwise "The turn produced no text."
 - The live indicator is unchanged. It still shows the latest text, including the in-between narration.
 
@@ -222,7 +230,10 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
   - The per-turn header lists them as workspace-relative paths. A failed download is listed as "attachment unavailable".
   - Files older than 7 days are pruned at start.
   - When the workspace is a git repository, Legatus adds `.lyra/` to `.git/info/exclude`, so chat attachments can't be committed.
-- **Images:** a session reports `capabilities.images: true` only when its host config sets `"images": true`. The default stays false.
+- **Capabilities (Chris #6826):** check-ins report `capabilities: {images, files}`. Since Task #94 the server reads a missing `files` as false, which would refuse `.bundle` and `.patch` DMs.
+  - `files` defaults to true, because Legatus saves files like any attachment.
+  - `images` defaults to false.
+  - `adopt` copies both settings from the agent's lyra-link config, so a migration changes nothing that senders see.
 - **Check in the trial:** from inside the trial agent, one `send`, one `history` and one image attachment round trip.
 
 ### 13.7 Small fixes carried from the trial
@@ -257,7 +268,8 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
 - 13.6:
   - the CLI `send` and `history` work against the loopback server from a Legatus state directory;
   - `stream` refuses there;
-  - an attachment lands under the workspace and appears in the header.
+  - an attachment lands under the workspace and appears in the header;
+  - the file and image capabilities are reported. These run against a server with Task #94 (current live `main`, with `connectors/legatus` overlaid), because `91aca12` predates file attachments.
 - 13.2 with 13.3: narration, then a denied execute, then the turn ends. The reply names the denial.
 - 13.7: each item has one regression test.
 - 13.11: a body that imitates a header without the tag is treated as content; the tag never appears in progress or replies.
