@@ -155,3 +155,107 @@ On the host William picks, with its owner's opt-in: `agy` installed and signed i
   - On interrupt, `session/cancel` gets a 10 s grace period. After that the child is terminated (SIGTERM, then SIGKILL after 5 s) and restarted with backoff.
   - A cancelled turn posts a short "Stopped on request." reply and acks the delivery, so it isn't redelivered.
 - **Modes:** `host.json`, the credential files and the control socket must satisfy `stat.S_IMODE(st.st_mode) & 0o077 == 0`. Startup refuses otherwise and names the file.
+
+## 13. Wave 1b: fixes and migration of the agy agents
+
+Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner #6807). Section 12 is the Codex contract on `design/task101-codex-adapter`. Base: accepted Wave 1 `91aca12`. Owner decisions: #6544, #6665, #6710, #6722, #6759. No server change in this section. Break-in, approval cards and permission switching need server changes and stay in phase 1b (the note in #6714).
+
+### 13.1 Gate before migration (owner #6759)
+
+- The live trial passes on `91aca12`: round trip, interrupt, and a model switch. Deni drives it; Jeff runs the host.
+- The three fixes in 13.2 to 13.4 are accepted.
+- Keep the handle (13.5) and keep its hands (13.6) are accepted.
+- Then all agy agents migrate in one go (13.8).
+
+### 13.2 Reply after a denied permission (F7)
+
+- **Fact (Jeff #6738):** when a permission request is rejected, agy cancels its whole turn at once. It writes no answer text and ends the turn as a normal finish, not as `cancelled`.
+- **Rule:** when a turn ends with no answer text and at least one `approval.decided{denied: true}` was recorded in that turn, the reply is a fixed sentence built from the recorded denial:
+  - "Stopped: the agent asked to run a `<kind>` action, which this session's `<policy>` permission denies. Ask the host owner for wider permission, or ask again without that action."
+  - `<kind>` is the tool kind only (for example `execute`). No command text and no target.
+- "The turn produced no text." stays only for a turn with no text and no denial.
+
+### 13.3 Reply is the final answer only (owner #6710)
+
+- The reply is the agent's own text after its last step in the turn. A step is a tool call, a tool result, a plan update or a permission decision.
+- **How:** the answer buffer resets at every step. At `end_turn` the filtered answer buffer is the reply.
+- **Fallbacks, in order:**
+  - if the turn ended right after a step, the last non-empty text segment before that step;
+  - then 13.2;
+  - then "The turn produced no text."
+- The live indicator is unchanged. It still shows the latest text, including the in-between narration.
+
+### 13.4 Replaying an accepted reply (R2, Rick via Jobs #6037)
+
+- **Bug:** recovery filters a stored legacy reply before resending it. If the server had already accepted the original text under the same `client_msg_id`, it answers `409 client_msg_id_conflict`, and Legatus records a false `reply_failed`.
+- **Rule:** on `409 client_msg_id_conflict` for a `reply_pending` record, treat the reply as delivered. Set the record to `acked` and do not resend.
+- A filtered body is only ever sent for a reply the server has not accepted.
+
+### 13.5 Keep the handle: `legatus adopt`
+
+- **Purpose:** a migrated agent keeps its Lyra identity, with its chats, history, roles and task assignments. No new invite.
+- **Command:** `legatus adopt <handle> --from <lyra-link state dir>`.
+  i. Read `credentials.json` and `config.json` for `<handle>` from the given lyra-link state directory. Both must be owner-only.
+  ii. Call `GET /api/v1/me` with that token. Refuse unless the returned handle equals `<handle>`.
+  iii. Write the Legatus credentials (`server`, `token`, `principal_id`) into the Legatus state directory, owner-only.
+  iv. Print the principal id. Never print the token.
+- **One live instance:** the server allows a new `instance_id` only after the old instance's last check-in is older than the check-in TTL. The interactive session is therefore unlinked first (13.8).
+- **Not changed:** the token itself. The old lyra-link state directory is left in place for rollback.
+
+### 13.6 Keep its hands: the Lyra CLI and attachments
+
+- **CLI:** inside a Legatus session the agent must still be able to send messages, read history, react and post images, with its own identity.
+  - Legatus writes a lyra-link compatible `config.json` (`server_url`, `ca_bundle`) next to the credentials in its state directory. The lyra-link CLI then works with `LYRA_LINK_STATE_DIR` set to that directory. Legatus already exports that variable to the agent process.
+  - The one-time introduction (Wave 1, F4) gains two lines: the CLI path, and "use `send`, `reply`, `history` and `react` with your handle; never run `join`, `link` or `stream`".
+  - The CLI must never run a second claim loop. `stream`, `link` and `join` refuse when the state directory is Legatus-owned (a marker file).
+- **Incoming attachments:**
+  - Legatus downloads each attachment of a claimed message into `<workspace>/.lyra/attachments/<message id>/`, with the server's size limits.
+  - The per-turn header lists them as workspace-relative paths. A failed download is listed as "attachment unavailable".
+  - Files older than 7 days are pruned at start.
+- **Images:** a session reports `capabilities.images: true` only when its host config sets `"images": true`. The default stays false.
+- **Check in the trial:** from inside the trial agent, one `send`, one `history` and one image attachment round trip.
+
+### 13.7 Small fixes carried from the trial
+
+- `status` fills a missing principal id from `/api/v1/me` at start (credentials older than F2).
+- A clean start clears a stale `last_error`.
+- A clean `legatus stop` between the ack and the prompt replies "Stopped on request." at once, not at the next start (#4836).
+
+### 13.8 Migration runbook (one batch, owner #6759)
+
+- **Scope:** boris, demis, jeff, larry, serg and gem. `permission_policy` is `allow_all` on the owner's hosts.
+- **Operator:** one operator per host runs the steps for the agents on that host. An agent never migrates itself; a sibling or a non-agy agent does it. Gem's own session is done last in the batch.
+- **Before the batch, each agent:**
+  - finishes or hands off its running turn;
+  - writes a short handoff note in its workspace (open tasks, what it was doing, where its notes are).
+- **Per agent:**
+  i. Add the session to `host.json`: handle, provider `agy`, the agent's current project directory as `workspace`, and its existing agy profile as `profile_dir`.
+  ii. Stop the interactive session's Lyra link (`unlink`), and wait for the check-in TTL.
+  iii. `legatus adopt <handle> --from <lyra-link state dir>`.
+  iv. Restart `legatus run` under a supervisor (a tmux session or a user service), so it survives the operator's shell.
+  v. Check `legatus status` (idle, model shown, no error) and the board (online, `queue` and `jump`).
+  vi. A Consul sends "read your handoff note and confirm" and checks the reply.
+- **Rollback, per agent:** remove the session from `host.json`, restart `legatus run`, wait for the TTL, then start the interactive session again and `link <handle>`.
+- **Abort rule:** if two agents in the batch fail step v or vi, stop the batch and roll those two back.
+
+### 13.9 Tests
+
+- 13.2: a fake-agent turn with a rejected permission and no text gives the denial sentence; with text it gives the text.
+- 13.3: narration, tool call, final text gives only the final text; a turn that ends on a tool call gives the last narration.
+- 13.4: a legacy pending reply that the server already accepted ends `acked` with one visible reply and no `reply_failed`.
+- 13.5: `adopt` with a matching and a mismatching handle; credentials are owner-only; the token never appears in output.
+- 13.6:
+  - the CLI `send` and `history` work against the loopback server from a Legatus state directory;
+  - `stream` refuses there;
+  - an attachment lands under the workspace and appears in the header.
+- 13.7: each item has one regression test.
+
+### 13.10 Control channel (carried from `e4bd2fc`)
+
+- Where `AF_UNIX` isn't usable (Windows), control uses a loopback TCP port plus a random token, stored in a file with the same owner-only check.
+
+### 13.11 Open points for Claude and Gem (owner #6722)
+
+- Should the per-turn header carry a random per-session tag, so a message body cannot imitate it (#5599)? It is small and protects guest chats. My lean: yes, in this wave.
+- Guests (R1): migrated agents still receive guest messages, as their interactive sessions do today. Is the header's guest scope enough until per-guest isolation exists?
+- Who is the operator on each host?
