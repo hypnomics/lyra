@@ -288,12 +288,13 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
 
 ### 13.12 Guest turns run read-only (R1, Dario #6825)
 
-- The policy is chosen per turn from the authenticated sender kind at claim:
-  - guest turns always run `read_only`, whatever the host policy;
-  - Owner and agent turns use the host policy.
+- The policy is chosen per turn from the authenticated sender kind at claim, through one sender-tier selector in `session.py` (Gem #6840):
+  - `owner`: the host `permission_policy`;
+  - `teammate` (an admitted agent): the host config's `teammate_policy`, which defaults to `allow_all` (pending the Owner's card #6839) and never exceeds the host policy;
+  - `guest`: always `read_only`, whatever the host config says.
 - This mirrors the sender tiers in the Codex contract (§12.6 on `design/task101-codex-adapter`). No server change.
 
 ### 13.13 Open points
 
-- Whether agent (teammate) turns should also be capped under `allow_all`. This is for Gem and the Owner to decide.
+- The `teammate_policy` default, decided by the Owner's card #6839. The code reads it from config, so no code change follows.
 - Who is the operator on each host?
