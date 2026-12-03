@@ -225,7 +225,11 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
     - `<handle>/config.json` with `server_url` and `ca_bundle`;
     - the Legatus-owned marker.
 
-    Everything is owner-only. The agent's child process gets `LYRA_LINK_STATE_DIR` set to that root, so one agent's CLI can never read a sibling's token on a shared host.
+    Everything is owner-only. The agent's child process gets `LYRA_LINK_STATE_DIR` set to that root, and the CLI pins the handle, so one agent's CLI never uses a sibling's token by accident.
+    - **This is not an OS boundary (Rick #6976):** child processes that run as the same OS account can still read each other's files. Real credential isolation needs a separate OS account per agent. That is out of scope for this wave.
+  - **Startup isolation (Rick #6976):** each handle prepares its workspace (Git exclusion, pruning) inside its own startup and error boundary. If preparation fails, that handle stays offline and its siblings still serve.
+  - **Interrupt during attachment download (Rick #6976):** cancellation is tracked from claim through dispatch. An interrupt during the download ends the turn with "Stopped on request." and no ACP prompt, and other handles are unaffected.
+  - **Versioned introduction (Rick #6976):** the introduction carries a version, separate from the ACP session id and the tag. A resumed session whose stored version is older gets the new guidance once, in the same conversation.
   - **Child environment (Demis #6871):**
     - the session's `env` overrides are applied first;
     - `LYRA_LINK_STATE_DIR` is then forced to the session's root;
