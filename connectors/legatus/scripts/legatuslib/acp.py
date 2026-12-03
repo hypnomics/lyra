@@ -18,9 +18,10 @@ class AcpSession:
   CANCEL_GRACE = 10
   TERMINATE_GRACE = 5
 
-  def __init__(self, workspace, on_event, policy='read_only', control_timeout=30, prepare_prompt=None):
+  def __init__(self, workspace, on_event, policy='read_only', control_timeout=30, prepare_prompt=None, hide_tag=None):
     self.workspace = Path(workspace).resolve()
     self.prepare_prompt = prepare_prompt
+    self.hide_tag = hide_tag
     self.on_event = on_event
     if policy not in ('read_only', 'deny_all', 'allow_all'):
       raise ValueError('unknown permission policy')
@@ -132,7 +133,7 @@ class AcpSession:
     if not self._active:
       return  # History replayed during session/load belongs to an earlier turn.
     self.last_update = time.monotonic()
-    for event in normalize(update, self.workspace):
+    for event in normalize(update, self.workspace, hide_tag=self.hide_tag):
       if event['kind'] == 'message.delta':
         self._chunks.append(event['text'])
       if event['kind'] == 'usage':

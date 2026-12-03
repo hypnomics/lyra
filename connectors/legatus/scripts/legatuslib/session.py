@@ -99,7 +99,7 @@ class Session:
         self.principal = {}
         self.introduced = self.introduction_pending = False
         self.adapter = AcpSession(cfg["workspace"], self.on_event, policy=cfg["permission_policy"],
-                                  prepare_prompt=self.introduce)
+                                  prepare_prompt=self.introduce, hide_tag=lambda text: self.summary.text.hide_tag(text))
         self.summary = Summary(workspace=self.cfg["workspace"])
         self.summary.text.header_tag = self.header_tag
         self.turn_active = False

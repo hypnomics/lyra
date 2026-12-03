@@ -182,7 +182,7 @@ class OutboundText:
     return text
 
 
-def relative_target(raw, workspace):
+def relative_target(raw, workspace, *, hide_tag=None):
   if not isinstance(raw, str) or not raw or '://' in raw:
     return ''
   # A tool location is a structured path. Discard command-like input even if a
@@ -209,10 +209,12 @@ def relative_target(raw, workspace):
     target = relative.as_posix()
   except (ValueError, OSError, RuntimeError):
     return '<outside workspace>'
+  if hide_tag is not None:
+    target = hide_tag(target)
   return target if len(target) <= 80 else target[:79] + '…'
 
 
-def normalize(update, workspace):
+def normalize(update, workspace, *, hide_tag=None):
   """Return zero or more events; a tool may arrive already completed."""
   kind = update.get('sessionUpdate')
   if kind == 'agent_message_chunk':
@@ -232,7 +234,7 @@ def normalize(update, workspace):
       first = locations[0] if isinstance(locations, list) and locations else {}
       target = ''
       if tool in ('read', 'edit', 'delete', 'move') and isinstance(first, dict):
-        target = relative_target(first.get('path'), workspace)
+        target = relative_target(first.get('path'), workspace, hide_tag=hide_tag)
       # Free-form titles may contain shell commands, paths or output.
       events.append({'kind': 'tool.started', 'id': ident, 'name': tool, 'tool_kind': tool, 'target': target})
     if update.get('status') in ('completed', 'failed'):

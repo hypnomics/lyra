@@ -451,6 +451,33 @@ class Loopback(Isolated, fixture.ServerCase):
                 self.cli("run", "--once")
                 self.assertEqual(self.answers(message), [expected])
 
+    def test_redaction_precedes_target_plan_and_progress_limits(self):
+        tag = "187b42c0fb453d36f9c10cabcc778245"
+        directory = "p" * 62 + "/"
+        plan = "p" * 182 + tag + "y" * 30
+        prose = "x" * 20 + tag + " " + "z" * 280
+        self.fake([{"update": {"sessionUpdate": "tool_call", "toolCallId": "read", "kind": "read",
+                               "locations": [{"path": directory + tag + ".txt"}]}},
+                   {"update": {"sessionUpdate": "plan", "entries": [{"status": "pending", "content": plan}]}},
+                   {"update": {"sessionUpdate": "agent_message_chunk",
+                               "content": {"type": "text", "text": prose + " "}}}])
+        self.send("check progress formatting")
+
+        async def verify():
+            worker = self.session()
+            with patch("legatuslib.session.secrets.token_hex", return_value=tag), \
+                    patch.object(worker.client, "progress", wraps=worker.client.progress) as publish:
+                self.assertTrue(await worker.run(once=True))
+            # Inspect only the fields actually published to the loopback server.
+            for call in publish.call_args_list:
+                self.assertNotIn(tag[:4], str(call.args[2:]))
+            summary, bullets = publish.call_args.args[2:]
+            self.assertIn({"state": "active", "text": "active:read " + directory + "<redacted>.txt"}, bullets)
+            self.assertIn({"state": "pending", "text": plan.replace(tag, "<redacted>")[:200]}, bullets)
+            self.assertEqual(summary + bullets[-1]["text"], prose.replace(tag, "<redacted>")[-300:])
+
+        asyncio.run(verify())
+
     def test_filtered_live_progress_final_and_replayed_ledger_reach_server(self):
         msg = self.send("check files")
         work_file = str(self.workspace / "inside.md")
