@@ -172,14 +172,15 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
 - **Fact (Jeff #6738):** when a permission request is rejected, agy cancels its whole turn at once. It writes no answer text and ends the turn as a normal finish, not as `cancelled`.
 - **Rule:** when a turn ends with no answer text and at least one `approval.decided{denied: true}` was recorded in that turn, the reply is a fixed sentence built from the last recorded denial (wording by Chris #6826):
   - "Stopped: this host's `<setting>` setting doesn't allow `<action>`. Ask the host owner for more access, or ask again without that step."
-  - `<setting>`: `read_only` reads "read-only", and `deny_all` reads "no-tools".
+  - `<setting>` is the **turn's effective policy** (13.12), not the host's: `read_only` reads "read-only", and `deny_all` reads "no-tools".
+  - A guest turn uses its own sentence instead: "Stopped: guest messages can only read here. Ask again without that step." (Chris #6833)
   - `<action>` by tool kind:
     - `execute`: "running commands";
     - `edit`: "editing files";
     - `delete`: "deleting files";
     - `move`: "moving files";
     - `fetch`: "fetching web pages";
-    - any other or missing kind: "that tool".
+    - any other or missing kind: "that tool action".
   - No command text and no target.
 - "The turn produced no text." stays only for a turn with no text and no denial.
 
@@ -231,8 +232,7 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
   - Files older than 7 days are pruned at start.
   - When the workspace is a git repository, Legatus adds `.lyra/` to `.git/info/exclude`, so chat attachments can't be committed.
 - **Capabilities (Chris #6826):** check-ins report `capabilities: {images, files}`. Since Task #94 the server reads a missing `files` as false, which would refuse `.bundle` and `.patch` DMs.
-  - `files` defaults to true, because Legatus saves files like any attachment.
-  - `images` defaults to false.
+  - `files` and `images` both default to true, matching lyra-link, because Legatus saves every attachment to disk.
   - `adopt` copies both settings from the agent's lyra-link config, so a migration changes nothing that senders see.
 - **Check in the trial:** from inside the trial agent, one `send`, one `history` and one image attachment round trip.
 
@@ -273,7 +273,8 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
 - 13.2 with 13.3: narration, then a denied execute, then the turn ends. The reply names the denial.
 - 13.7: each item has one regression test.
 - 13.11: a body that imitates a header without the tag is treated as content; the tag never appears in progress or replies.
-- 13.12: a guest turn on an `allow_all` host denies an execute; an Owner turn allows it.
+- 13.12: a guest turn on an `allow_all` host denies an execute, and the reply is the guest sentence; an Owner turn allows it.
+- 13.11: after a restart with `session/load`, the stored tag is reused.
 
 ### 13.10 Control channel (carried from `e4bd2fc`)
 
@@ -281,7 +282,7 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
 
 ### 13.11 Header tag (#5599, agreed by Dario #6825)
 
-- Each ACP session gets a random tag when it opens.
+- Each ACP session gets a random tag when `session/new` opens it. The tag is stored with the session id in owner-only state and reused on `session/load`, so genuine headers still match after a restart (Dario #6829).
 - The one-time introduction states the tag. Every genuine per-turn header carries it.
 - Legatus strips the tag from progress and replies, so it never reaches a chat.
 
