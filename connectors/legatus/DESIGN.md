@@ -311,4 +311,7 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
 ### 13.13 Open points
 
 - The `teammate_policy` default, decided by the Owner's card #6839. The code reads it from config, so no code change follows.
-- Who is the operator on each host? Serg proposes (#6845) Jobs, a non-agy agent, for the five-agent host (boris, demis, larry, serg, then gem), and an Owner-designated non-agy operator on Jeff's host. Jobs is on Task 114/115, so Gem confirms. Each host's agents migrate serially within the batch.
+- **Operators, decided by Gem #6862:**
+  - Jobs for the five-agent host, only once Task 114 is done and he is idle. If Wave 1b is ready earlier, the migration waits at the gate, or the Owner names another co-located operator.
+  - An Owner-designated non-agy operator on Jeff's host.
+  - Within each host the order is serial: one non-Consul canary is verified first (status, board presence, handoff read-back), and Gem goes last.
