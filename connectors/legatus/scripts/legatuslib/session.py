@@ -5,6 +5,8 @@ import json
 import re
 import os
 import secrets
+import subprocess
+import threading
 import unicodedata
 import time
 
@@ -20,6 +22,8 @@ MAX_MESSAGE_CHARS = 16000
 MAX_BODY_BYTES = 65536
 REPLY_ATTEMPTS = 5
 TRUNCATED = "(truncated)"
+# Version 1 predates the CLI guidance and was stored as introduced=True.
+INTRODUCTION_VERSION = 2
 
 
 def turn_policy(cfg, sender_kind):
@@ -112,7 +116,8 @@ class Session:
         self.status = dict(phase="starting", message_id=None, model=None, last_error=previous.get("last_error"),
                            stop_reason=previous.get("stop_reason"))
         self.principal = {}
-        self.introduced = self.introduction_pending = False
+        self.introduction_version = 0
+        self.introduction_pending = False
         reserved = {"LYRA_LEGATUS_STATE_DIR", "LYRA_LEGATUS_CONFIG", "LYRA_LINK_STATE_DIR"}
         env = {k: v for k, v in {**os.environ, **cfg.get("env", {})}.items() if k.upper() not in reserved}
         env["LYRA_LINK_STATE_DIR"] = str(identity.cli_root(self.handle))
@@ -122,6 +127,7 @@ class Session:
         self.summary = Summary(workspace=self.cfg["workspace"])
         self.summary.text.header_tag = self.header_tag
         self.turn_active = False
+        self.claim_cancel = None
         self.catalog_connection = None
         self.awaiting_reconciliation = False
         self.next_beat = 0
@@ -135,9 +141,10 @@ class Session:
 
     def persist_session(self):
         sid = self.adapter.session_id
-        marker = (sid, self.introduced, self.header_tag)
+        marker = (sid, self.introduction_version, self.header_tag)
         if sid and marker != self.saved_id:
-            state = {"id": sid, "identity": self.identity, "introduced": self.introduced, "header_tag": self.header_tag}
+            state = {"id": sid, "identity": self.identity, "introduced": self.introduction_version > 0,
+                     "introduction_version": self.introduction_version, "header_tag": self.header_tag}
             store.atomic_write_bytes(self.state_path, json.dumps(state).encode(), private_acl=True)
             self.saved_id = marker
 
@@ -151,11 +158,12 @@ class Session:
             if not reuse:
                 self.header_tag = secrets.token_hex(16)
             self.summary.text.header_tag = self.header_tag
-            self.introduced = bool(reuse and saved.get("introduced") is True)
+            version = saved.get("introduction_version", 1) if reuse and saved.get("introduced") is True else 0
+            self.introduction_version = version if type(version) is int and version >= 0 else 0
             self.introduction_pending = False
         elif self.introduction_pending and kind in ("message.delta", "message.final", "plan", "tool.started",
                                                     "approval.decided", "usage"):
-            self.introduced, self.introduction_pending = True, False
+            self.introduction_version, self.introduction_pending = INTRODUCTION_VERSION, False
         self.summary.consume(event)
         if event["kind"] == "turn.started":
             self.turn_active = True
@@ -174,7 +182,7 @@ class Session:
         header, sep, body = envelope.partition("\n")
         header = header.removesuffix("]") + f" | tag={self.header_tag}]"
         envelope = header + sep + self.summary.text.hide_tag(body) + f"\n--- End message body {self.header_tag} ---"
-        if self.introduced:
+        if self.introduction_version >= INTRODUCTION_VERSION:
             return envelope
         principal = self.principal
         self.introduction_pending = True
@@ -317,6 +325,9 @@ class Session:
         self.next_beat = time.monotonic() + max(1, min(10, answer.get("checkin_interval_sec", 10)))
 
     async def interrupt(self):
+        if self.claim_cancel is not None:
+            self.claim_cancel.set()
+            return True
         if not self.turn_active:
             return False
         await self.adapter.cancel()
@@ -408,6 +419,7 @@ class Session:
 
     async def turn(self, msg):
         mid = msg["id"]
+        cancelled = self.claim_cancel = self.claim_cancel or threading.Event()
         self.save(phase="working", message_id=mid, last_error=None, stop_reason=None)
         self.summary = Summary(workspace=self.cfg["workspace"], guest=msg["sender"]["kind"] == "guest")
         self.summary.text.header_tag = self.header_tag
@@ -415,10 +427,14 @@ class Session:
 
         async def prompt():
             paths = []
-            if msg.get("attachments"):
-                paths = await asyncio.to_thread(attachments.receive, self.client, self.cfg["workspace"], self.handle, msg)
-            if self.stop.is_set():
-                return {"stopReason": "cancelled", "before_dispatch": True}
+            if msg.get("attachments") and not cancelled.is_set() and not self.stop.is_set():
+                paths = await asyncio.to_thread(attachments.receive, self.client, self.cfg["workspace"],
+                                                self.handle, msg, cancelled=cancelled)
+            if cancelled.is_set() or self.stop.is_set():
+                cancelled.set()
+                return
+            # ACP owns cancellation from turn.started, emitted before prompt() first yields.
+            self.claim_cancel = None
             return await self.adapter.prompt(self.envelope(msg, paths))
         task = asyncio.create_task(prompt())
         next_progress = 0
@@ -429,6 +445,8 @@ class Session:
                 now = time.monotonic()
                 if self.stop.is_set() and not task.done():
                     await self.interrupt()
+                if cancelled.is_set():
+                    break
                 if now >= next_progress:
                     progress = self.summary.progress()
                     stalled = self.adapter.stalled
@@ -450,27 +468,31 @@ class Session:
                         await self.beat(True)
                     except LyraError:
                         self.next_beat = now + 3
-            try:
-                reason = task.result()["stopReason"]
-                error = None
-            except (TransportError, RpcError, OSError, asyncio.TimeoutError) as exc:
-                reason, error = "error", getattr(exc, "kind", "agent_error")
+            self.claim_cancel = None
+            error = None
+            if cancelled.is_set():
+                reason, body = "cancelled", "Stopped on request."
+            else:
+                try:
+                    reason = task.result()["stopReason"]
+                except (TransportError, RpcError, OSError, asyncio.TimeoutError) as exc:
+                    reason, error = "error", getattr(exc, "kind", "agent_error")
+                body = self.summary.reply or ("The agent could not complete this turn." if error else NO_TEXT)
             self.persist_session()
-            body = self.summary.reply or ("The agent could not complete this turn." if error else NO_TEXT)
-            if not error and task.result().get("before_dispatch"):
-                body = "Stopped on request."
             rec = store.ledger_set(self.handle, mid, state="reply_pending", reply=body)
             self.save(phase="reply_pending", stop_reason=reason, last_error=error)
             delivery_error = await asyncio.to_thread(self.deliver, mid, rec)
             self.save(phase="idle", message_id=None, last_error=delivery_error or error)
         finally:
+            self.claim_cancel = None
             self.turn_active = False
-            if not task.done():
+            # Reply promptly, then drain the download before this handle claims again.
+            if not task.done() and not cancelled.is_set():
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
     async def ready_for_turn(self, refresh=False):
-        while not self.stop.is_set():
+        while not self.stop.is_set() and not (self.claim_cancel and self.claim_cancel.is_set()):
             conn = self.adapter.connection
             if conn is None or conn.closed:
                 raise TransportError("agent_exited")
@@ -492,12 +514,20 @@ class Session:
         if prior and prior["state"] != "superseded":
             await asyncio.to_thread(self.client.ack, lease, "delivered")
             return False
+        self.claim_cancel = threading.Event()
+        try:
+            return await self.handle_claim(got["message"], lease)
+        finally:
+            self.claim_cancel = None
+
+    async def handle_claim(self, msg, lease):
+        mid = msg["id"]
         store.ledger_set(self.handle, mid, state="handing", lease_id=lease)
         await asyncio.to_thread(self.client.ack, lease, "delivered")
         store.ledger_set(self.handle, mid, state="handed")
         # Reconcile after the ack. A clean stop here still owes the sender a reply.
         failures = 0
-        while not self.stop.is_set():
+        while not self.stop.is_set() and not self.claim_cancel.is_set():
             try:
                 await self.ready_for_turn(refresh=True)
                 break
@@ -507,13 +537,14 @@ class Session:
                 if not await self.retry_delay(failures):
                     break
                 failures += 1
-        if self.stop.is_set():
+        if self.stop.is_set() or self.claim_cancel.is_set():
+            self.claim_cancel = None
             rec = store.ledger_set(self.handle, mid, state="reply_pending", reply="Stopped on request.")
             self.save(phase="reply_pending", message_id=mid, stop_reason="cancelled")
             error = await asyncio.to_thread(self.deliver, mid, rec)
             self.save(phase="idle", message_id=None, last_error=error)
             return True
-        await self.turn(got["message"])
+        await self.turn(msg)
         await self.beat(False)
         return True
 
@@ -525,6 +556,11 @@ class Session:
         return False
 
     async def run(self, once=False):
+        try:
+            await asyncio.to_thread(attachments.prepare_workspace, self.cfg["workspace"], self.handle)
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            self.save(phase="offline", message_id=None, last_error=f"workspace preparation: {type(exc).__name__}")
+            return False
         failures = 0
         try:
             while not self.stop.is_set():

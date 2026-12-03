@@ -54,7 +54,7 @@ def prepare_workspace(workspace, handle):
                 f.write(b"\n.lyra/\n")
     try:
         root = directory(workspace, handle)
-    except (FileNotFoundError, ValueError):
+    except FileNotFoundError:
         return
     cutoff = time.time() - MAX_AGE
     for folder in root.iterdir():
@@ -73,7 +73,7 @@ def prepare_workspace(workspace, handle):
             pass  # Another session may still have attachments here.
 
 
-def download_verified_attachment(client, attachment, dest_path):
+def download_verified_attachment(client, attachment, dest_path, *, cancelled=None):
     """Publish only the payload matching the size and digest admitted by the server."""
     aid, expected = attachment["id"], attachment["size_bytes"]
     if type(aid) is not int or aid <= 0 or type(expected) is not int or expected <= 0:
@@ -89,6 +89,8 @@ def download_verified_attachment(client, attachment, dest_path):
                 if os.name == "nt":
                     store._private_windows_file(tmp)
                 while chunk := response.read(min(65536, expected - written + 1)):
+                    if cancelled is not None and cancelled.is_set():
+                        return
                     written += len(chunk)
                     if written > expected:
                         raise ValueError("attachment exceeds admitted size")
@@ -96,12 +98,13 @@ def download_verified_attachment(client, attachment, dest_path):
                     out.write(chunk)
                 if written != expected or digest.hexdigest() != attachment.get("sha256"):
                     raise ValueError("attachment verification failed")
-            os.replace(tmp, dest_path)
+            if cancelled is None or not cancelled.is_set():
+                os.replace(tmp, dest_path)
         finally:
             Path(tmp).unlink(missing_ok=True)
 
 
-def receive(client, workspace, handle, msg):
+def receive(client, workspace, handle, msg, *, cancelled=None):
     paths = []
     items = msg.get("attachments") or ()
     if not items:
@@ -113,6 +116,8 @@ def receive(client, workspace, handle, msg):
             return ["attachment unavailable"] * len(items)
         limits = {}  # Older boards expose only the admitted byte count on the message.
     for item in items:
+        if cancelled is not None and cancelled.is_set():
+            break
         try:
             aid = item["id"]
             if type(aid) is not int or aid <= 0:
@@ -125,7 +130,9 @@ def receive(client, workspace, handle, msg):
                 suffix = Path(item.get("filename") or "").suffix.lower().lstrip(".")
                 ext = suffix if re.fullmatch(r"[a-z0-9]{1,12}", suffix) else "bin"
             path = directory(workspace, handle, msg["id"], create=True) / f"{aid}.{ext}"
-            download_verified_attachment(client, item, path)
+            download_verified_attachment(client, item, path, cancelled=cancelled)
+            if cancelled is not None and cancelled.is_set():
+                break
             paths.append(path.relative_to(workspace).as_posix())
         except (KeyError, TypeError, ValueError, OSError, HTTPException):
             paths.append("attachment unavailable")

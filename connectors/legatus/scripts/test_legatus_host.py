@@ -1,4 +1,5 @@
 import asyncio
+from http.client import HTTPResponse
 import json
 import os
 from pathlib import Path
@@ -15,10 +16,10 @@ SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(SCRIPTS.parents[2] / "server" / "tests"))
 import test_server as fixture
-from legatuslib import config, host
+from legatuslib import attachments, config, host
 from legatuslib.acp import AcpSession
 from legatuslib.connector import LyraError, model_adapter, store
-from legatuslib.session import NO_TEXT, REPLY_ATTEMPTS, Session, TRUNCATED
+from legatuslib.session import INTRODUCTION_VERSION, NO_TEXT, REPLY_ATTEMPTS, Session, TRUNCATED
 
 
 class Isolated:
@@ -637,6 +638,133 @@ class Loopback(Isolated, fixture.ServerCase):
 
     def session(self):
         return Session(config.load()[1][self.h], asyncio.Event())
+
+    def join_sibling(self):
+        other = self.h + "-other"
+        workspace = self.root / "sibling"
+        workspace.mkdir()
+        self.definition["workspaces"].append(str(workspace))
+        self.definition["sessions"].append(dict(self.definition["sessions"][0], handle=other, workspace=str(workspace)))
+        self.save_config()
+        status, invite = self.owner_client.call("POST", "/api/v1/admin/invites", {"handle": other})
+        self.assertEqual(status, 200, invite)
+        self.cli("join", other, "--invite", "-", stdin=invite["code"] + "\n")
+        return other
+
+    def test_workspace_failure_leaves_only_that_handle_offline(self):
+        other = self.join_sibling()
+        (self.workspace / ".git").write_text("gitdir: missing-repository", encoding="utf-8")
+        pending = self.send("must stay queued")
+        status, sent = self.owner_client.call("POST", "/api/v1/messages", {"to": other, "body": "sibling turn"})
+        self.assertEqual(status, 200, sent)
+        self.assertFalse(asyncio.run(host.run(*config.load(), once=True)))
+        failed = store.read_json(self.state / self.h / "status.json")
+        self.assertEqual(failed["phase"], "offline")
+        self.assertIn("workspace preparation", failed["last_error"])
+        self.assertEqual(self.app.message_view(pending["id"])["attempts"], 0)
+        self.assertEqual(self.answers(sent["message"]), ["hello world"])
+
+    def test_download_interrupt_replies_while_read_blocked_and_sibling_serves(self):
+        other = self.join_sibling()
+        payload = b"\x89PNG\r\n\x1a\n" + bytes(24)
+        status, upload = self.owner_client.call("POST", "/api/v1/attachments", payload,
+            {"Content-Type": "application/octet-stream", "X-Filename": "test.png"})
+        self.assertEqual(status, 200, upload)
+        aid = upload["attachment"]["id"]
+        started, release = threading.Event(), threading.Event()
+        read = HTTPResponse.read
+
+        def delayed_read(response, amt=None):
+            if getattr(response, "url", None) == f"{self.base}/api/v1/attachments/{aid}":
+                started.set()
+                if not release.wait(20):
+                    raise TimeoutError("fixture download was never released")
+            return read(response, amt)
+
+        async def verify():
+            runner = asyncio.create_task(host.run(*config.load()))
+            try:
+                await asyncio.to_thread(self.wait_for, lambda:
+                    (store.read_json(self.state / self.h / "status.json") or {}).get("phase") == "idle")
+                status, sent = self.owner_client.call("POST", "/api/v1/messages",
+                    {"to": self.h, "body": "slow download", "attachment_ids": [aid]})
+                self.assertEqual(status, 200, sent)
+                slow = sent["message"]
+                self.assertTrue(await asyncio.to_thread(started.wait, 10))
+                self.assertEqual(await asyncio.to_thread(host.request, self.state, "interrupt", self.h), {"ok": True})
+                status, sibling = self.owner_client.call("POST", "/api/v1/messages", {"to": other, "body": "sibling turn"})
+                self.assertEqual(status, 200, sibling)
+                self.assertEqual(await asyncio.to_thread(self.wait_for, lambda: self.answers(slow)), ["Stopped on request."])
+                self.assertEqual(await asyncio.to_thread(self.wait_for, lambda: self.answers(sibling["message"])), ["hello world"])
+                release.set()
+                fresh = self.send("next turn")
+                self.assertEqual(await asyncio.to_thread(self.wait_for, lambda: self.answers(fresh)), ["hello world"])
+                return slow
+            finally:
+                release.set()
+                await asyncio.to_thread(host.request, self.state, "stop")
+                await asyncio.wait_for(runner, 15)
+
+        with patch.object(HTTPResponse, "read", delayed_read):
+            slow = asyncio.run(verify())
+        rows = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines()]
+        prompts = [r["params"]["prompt"][0]["text"] for r in rows if r.get("method") == "session/prompt"]
+        self.assertEqual(len(prompts), 2)
+        self.assertFalse(any("slow download" in prompt for prompt in prompts))
+        self.assertFalse(any(r.get("method") == "session/cancel" for r in rows))
+        self.assertEqual(store.ledger_get(self.h, slow["id"])["state"], "acked")
+        self.assertEqual(list(attachments.directory(self.workspace, self.h, slow["id"]).iterdir()), [])
+
+    def test_legacy_introduction_upgrades_once_on_load(self):
+        tag, sid = "ab" * 16, "original-session"
+        async def verify():
+            worker = self.session()
+            legacy = {"identity": worker.identity, "id": sid, "header_tag": tag, "introduced": True}
+            store.atomic_write_bytes(worker.state_path, json.dumps(legacy).encode(), private_acl=True)
+            # Loading alone must not mark the new guidance as delivered.
+            self.assertTrue(await self.session().run(once=True))
+            for msg in ("first after upgrade", "next after restart"):
+                self.send(msg)
+                self.assertTrue(await self.session().run(once=True))
+            current = store.read_json(worker.state_path)
+            self.assertEqual((current["id"], current["header_tag"], current["introduction_version"]),
+                             (sid, tag, INTRODUCTION_VERSION))
+        asyncio.run(verify())
+        rows = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([r["params"]["sessionId"] for r in rows if r.get("method") == "session/load"], [sid] * 3)
+        self.assertFalse(any(r.get("method") == "session/new" for r in rows))
+        prompts = [r["params"]["prompt"][0]["text"] for r in rows if r.get("method") == "session/prompt"]
+        self.assertEqual(["Never run join, link or stream." in prompt for prompt in prompts], [True, False])
+        self.assertTrue(all(f" | tag={tag}]" in prompt for prompt in prompts))
+
+    def test_claimed_message_can_be_interrupted_before_ack(self):
+        msg = self.send("cancel before ack")
+        entered, release = threading.Event(), threading.Event()
+
+        async def verify():
+            worker = self.session()
+            await worker.connect()
+            ack = worker.client.ack
+            def delayed_ack(*args):
+                entered.set()
+                if not release.wait(10):
+                    raise TimeoutError("fixture acknowledgment was never released")
+                return ack(*args)
+            try:
+                with patch.object(worker.client, "ack", delayed_ack):
+                    task = asyncio.create_task(worker.step(once=True))
+                    try:
+                        self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                        self.assertTrue(await worker.interrupt())
+                    finally:
+                        release.set()
+                        await task
+                self.assertFalse(await worker.interrupt())
+            finally:
+                await worker.adapter.close()
+        asyncio.run(verify())
+        self.assertEqual(self.answers(msg), ["Stopped on request."])
+        self.assertEqual(self.prompt_count(), 0)
 
     def test_pending_legacy_bodies_and_live_blank(self):
         prior = []
