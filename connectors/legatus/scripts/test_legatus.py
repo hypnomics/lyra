@@ -319,6 +319,41 @@ class FilterTests(IsolatedHome, unittest.TestCase):
     clock[0] = 3
     self.assertNotIn('p0.md', str(summary.progress()))
 
+  def test_denial_uses_last_kind_and_effective_policy_and_resets(self):
+    summary = Summary()
+    summary.consume({'kind': 'approval.decided', 'id': '1', 'tool': 'fetch', 'denied': True, 'policy': 'read_only'})
+    summary.consume({'kind': 'approval.decided', 'id': '2', 'tool': 'raw command', 'denied': True, 'policy': 'deny_all'})
+    summary.consume({'kind': 'message.final', 'text': ''})
+    self.assertEqual(summary.reply, "Stopped: this host's no-tools setting doesn't allow that tool action. "
+                                    "Ask the host owner for more access, or ask again without that step.")
+    summary.consume({'kind': 'turn.started'})
+    summary.consume({'kind': 'message.final', 'text': ''})
+    self.assertEqual(summary.reply, 'The turn produced no text.')
+
+  def test_guest_denial_uses_guest_wording(self):
+    for policy, allowed in [('read_only', 'can only read'), ('deny_all', 'cannot run tools')]:
+      with self.subTest(policy=policy):
+        summary = Summary(guest=True)
+        summary.consume({'kind': 'approval.decided', 'id': '1', 'tool': 'execute', 'denied': True, 'policy': policy})
+        summary.consume({'kind': 'message.final', 'text': ''})
+        self.assertEqual(summary.reply, f'Stopped: guest messages {allowed} here. Ask again without that step.')
+
+  def test_header_tag_is_hidden_in_live_text_plans_targets_and_final(self):
+    clock = [0]
+    summary = Summary(clock=lambda: clock[0], workspace=self.workspace)
+    tag = summary.text.header_tag = '187b42c0fb453d36f9c10cabcc778245'
+    summary.consume({'kind': 'plan', 'entries': [{'status': 'pending', 'content': 'Inspect ' + tag}]})
+    summary.consume({'kind': 'tool.started', 'id': 'r', 'tool_kind': 'read', 'target': tag + '.txt'})
+    summary.consume({'kind': 'message.delta', 'text': 'Echo ' + tag[:12]})
+    self.assertNotIn(tag[:12], str(summary.progress()))
+    clock[0] += 3
+    summary.consume({'kind': 'message.delta', 'text': tag[12:] + ' done. '})
+    view = summary.progress()
+    self.assertEqual(view['summary'], 'Echo <redacted> done.')
+    self.assertNotIn(tag, str(view))
+    summary.consume({'kind': 'message.final', 'text': 'Echo ' + tag + ' done. '})
+    self.assertEqual(summary.reply, 'Echo <redacted> done. ')
+
   def test_summary_limits_and_safe_replies(self):
     s = Summary()
     for i in range(20):
@@ -385,8 +420,10 @@ class AdapterTests(IsolatedHome, unittest.IsolatedAsyncioTestCase):
     summary = Summary()
     for event in self.events:
       summary.consume(event)
-    self.assertEqual(summary.reply, 'Hi 世界')
-    self.assertNotIn('private output', json.dumps(summary.progress()))
+    self.assertEqual(summary.reply, '世界')
+    progress = summary.progress()
+    self.assertEqual(progress['summary'], 'Hi 世界')
+    self.assertNotIn('private output', json.dumps(progress))
 
   async def test_resume_and_unsupported_model(self):
     client = await self.start({}, resume='saved-session')

@@ -15,6 +15,11 @@ except ImportError:  # Windows has no Unix account database.
   pwd = None
 
 
+NO_TEXT = 'The turn produced no text.'
+STEP_END = 'Ended after a tool step, without a final answer.'
+DENIED_ACTIONS = {'execute': 'running commands', 'edit': 'editing files', 'delete': 'deleting files',
+                  'move': 'moving files', 'fetch': 'fetching web pages'}
+POLICY_LABELS = {'read_only': 'read-only', 'deny_all': 'no-tools', 'allow_all': 'allow-all'}
 TOOL_KINDS = frozenset(('read', 'edit', 'delete', 'move', 'search', 'execute',
                         'think', 'fetch', 'switch_mode', 'other'))
 
@@ -58,6 +63,7 @@ class OutboundText:
 
   def __init__(self, workspace):
     self.root = Path(workspace).resolve()
+    self.header_tag = None
     # A known root may contain whitespace even when the agent did not quote it.
     roots = {str(self.root), str(Path(workspace).absolute()), str(Path.home())}
     prefixes = [re.escape(p) for p in sorted(roots, key=len, reverse=True) if len(p) > 1]
@@ -105,13 +111,17 @@ class OutboundText:
         return raw
     return self._path(raw)
 
+  def hide_tag(self, text):
+    return text.replace(self.header_tag, '<redacted>') if self.header_tag else text
+
   def clean(self, text, *, partial=False):
     if not text:
       return ''
+    text = self.hide_tag(text)
     if self._names is None:
       self._names = sorted(_local_identities(prose=True), key=len, reverse=True)
     if partial:
-      # The last token can be half a path or account name. Wait for its delimiter before publishing it.
+      # The last token can be half a path, account name or hex header tag. Wait for its delimiter.
       # Also hold prefixes of multiword identities when a chunk ends at an internal space.
       end = len(text)
       while end and not text[end - 1].isspace() and text[end - 1] not in '。！？；，':
@@ -247,7 +257,8 @@ def _bounded(text, units, *, tail=False):
 class Summary:
   """Per-turn filter. Only progress() and reply are intended for transmission."""
 
-  def __init__(self, clock=time.monotonic, *, workspace=None):
+  def __init__(self, clock=time.monotonic, *, workspace=None, guest=False):
+    self.guest = guest
     self.clock = clock
     self.text = OutboundText(workspace if workspace is not None else Path.cwd())
     self._reset()
@@ -256,6 +267,11 @@ class Summary:
     self.tools = OrderedDict()
     self.plan = []
     self.chunks = []
+    self._segment_start = 0
+    self._previous_segment = ''
+    self._denial = None
+    self._final_progress = None
+    self._has_final_answer = False
     self.reply = self._last = self._sent = None
     self._dirty = self._closed = False
 
@@ -268,13 +284,45 @@ class Summary:
       self.tools.popitem(last=False)
     self._dirty = True
 
+  def _finish_answer(self, transcript):
+    self._final_progress = self.text.clean(transcript)
+    if self._segment_start:
+      tail = ''.join(self.chunks[self._segment_start:])
+      answer = self.text.clean(tail)
+    else:
+      answer = self._final_progress
+    self._has_final_answer = bool(answer.strip())
+    if self._has_final_answer:
+      return answer
+    narration = self.text.clean(self._previous_segment).rstrip()
+    if self._denial:
+      tool, policy = self._denial
+      if self.guest:
+        allowed = 'cannot run tools' if policy == 'deny_all' else 'can only read'
+        ending = f'Stopped: guest messages {allowed} here. Ask again without that step.'
+      else:
+        action = DENIED_ACTIONS.get(tool, 'that tool action')
+        setting = POLICY_LABELS.get(policy, 'current')
+        ending = (f"Stopped: this host's {setting} setting doesn't allow {action}. "
+                  "Ask the host owner for more access, or ask again without that step.")
+    elif narration:
+      ending = STEP_END
+    else:
+      return NO_TEXT
+    return narration + '\n' + ending if narration else ending
+
   def consume(self, event):
     kind = event['kind']
     if kind == 'turn.started':
       self._reset()
     elif self._closed:
       return
-    elif kind == 'plan':
+    if kind in ('tool.started', 'tool.finished', 'plan', 'approval.decided'):
+      segment = ''.join(self.chunks[self._segment_start:])
+      if segment.strip():
+        self._previous_segment = segment
+      self._segment_start = len(self.chunks)
+    if kind == 'plan':
       states = {'pending': 'pending', 'in_progress': 'active', 'completed': 'done'}
       self.plan = []
       for entry in event['entries']:
@@ -291,16 +339,19 @@ class Summary:
       self._dirty = True
     elif kind == 'message.delta':
       self.chunks.append(event['text'])
+      if event['text'].strip():
+        self._denial = None
       self._dirty = True
     elif kind == 'tool.started':
       tool = event['tool_kind']
       name = tool if tool in TOOL_KINDS else 'other'
       if self.tools.get(event['id'], (None,))[0] != 'denied':
-        self._tool(event['id'], 'active', (name + ' ' + event['target']).strip())
+        self._tool(event['id'], 'active', (name + ' ' + self.text.hide_tag(event['target'])).strip())
     elif kind == 'approval.decided' and event.get('denied'):
       tool = event.get('tool')
       name = tool if isinstance(tool, str) and tool in TOOL_KINDS else 'other'
       policy = event['policy']
+      self._denial = (name, policy)
       state, label = self.tools.get(event['id'], (None, name))
       if state != 'denied':
         self._tool(event['id'], 'denied', label + ' (denied by ' + policy + ')')
@@ -309,8 +360,9 @@ class Summary:
       if state != 'denied':
         self._tool(event['id'], 'done' if event['ok'] else 'failed', label)
     elif kind == 'message.final':
-      self.reply = self.text.clean(event['text'])
+      self.reply = self._finish_answer(event['text'])
       self.chunks.clear()
+      self._previous_segment = ''
       self._dirty = True
     elif kind == 'error':
       self._reset()
@@ -322,6 +374,8 @@ class Summary:
       self.reply = ('Stopped on request.' if event['stop_reason'] == 'cancelled'
                     else 'The agent declined this request.')
     elif kind == 'turn.finished':
+      if event['stop_reason'] == 'max_turn_requests' and self._has_final_answer:
+        self.reply = self.reply.rstrip() + '\n' + STEP_END
       self._closed = True
 
   def progress(self):
@@ -330,7 +384,9 @@ class Summary:
       return None
     self._dirty = False
     # Filter across ACP chunk boundaries before clipping. A cropped path can look relative.
-    visible = self.reply if self.reply is not None else self.text.clean(''.join(self.chunks), partial=True)
+    visible = self._final_progress
+    if visible is None:
+      visible = self.text.clean(''.join(self.chunks), partial=True)
     snippet = _bounded(visible.strip(), 300, tail=True)
     payload = {'phase': 'working', 'bullets': list(self.plan)}
     tail = ''
