@@ -451,6 +451,32 @@ class Loopback(Isolated, fixture.ServerCase):
                 self.cli("run", "--once")
                 self.assertEqual(self.answers(message), [expected])
 
+    def test_segment_replies_redact_tags_across_step_boundaries(self):
+        tag = "187b42c0fb453d36f9c10cabcc778245"
+
+        def text(value):
+            return {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": value}}}
+
+        call = {"update": {"sessionUpdate": "tool_call", "toolCallId": "t", "kind": "read"}}
+        done = {"update": {"sessionUpdate": "tool_call_update", "toolCallId": "t", "status": "completed"}}
+        plan = {"update": {"sessionUpdate": "plan", "entries": []}}
+        # The first complete tag shifts later offsets. Two step boundaries fall inside the next tag.
+        prefix = [text("Earlier narration " + tag + ". " + tag[:8]), call, text(tag[8:19]), done]
+
+        async def run_turn():
+            with patch("legatuslib.session.secrets.token_hex", return_value=tag):
+                self.assertTrue(await self.session().run(once=True))
+
+        for label, steps, expected in [
+                ("final", [text(tag[19:] + " Result ✓ " + tag + ".")], "<redacted> Result ✓ <redacted>."),
+                ("fallback", [text(tag[19:] + " Latest note."), plan, text("  "), plan],
+                 "<redacted> Latest note.\nEnded after a tool step, without a final answer.")]:
+            with self.subTest(label=label):
+                self.fake(prefix + steps)
+                msg = self.send(label)
+                asyncio.run(run_turn())
+                self.assertEqual(self.answers(msg), [expected])
+
     def test_redaction_precedes_target_plan_and_progress_limits(self):
         tag = "187b42c0fb453d36f9c10cabcc778245"
         directory = "p" * 62 + "/"

@@ -15,6 +15,7 @@ except ImportError:  # Windows has no Unix account database.
   pwd = None
 
 
+TAG_REDACTION = '<redacted>'
 NO_TEXT = 'The turn produced no text.'
 STEP_END = 'Ended after a tool step, without a final answer.'
 DENIED_ACTIONS = {'execute': 'running commands', 'edit': 'editing files', 'delete': 'deleting files',
@@ -112,7 +113,28 @@ class OutboundText:
     return self._path(raw)
 
   def hide_tag(self, text):
-    return text.replace(self.header_tag, '<redacted>') if self.header_tag else text
+    return text.replace(self.header_tag, TAG_REDACTION) if self.header_tag else text
+
+  def redact_turn(self, transcript, step_offsets):
+    redacted = self.hide_tag(transcript)
+    if redacted == transcript or len(step_offsets) == 1:
+      return redacted, step_offsets
+
+    # Map step boundaries into the redacted transcript. A tag is indivisible:
+    # a step inside it puts the whole placeholder in the segment where the tag ends.
+    tag = self.header_tag
+    matches = re.finditer(re.escape(tag), transcript)
+    match = next(matches, None)
+    removed = 0
+    mapped = []
+    for offset in step_offsets:
+      while match is not None and match.end() <= offset:
+        removed += len(tag) - len(TAG_REDACTION)
+        match = next(matches, None)
+      if match is not None and match.start() < offset:
+        offset = match.start()
+      mapped.append(offset - removed)
+    return redacted, mapped
 
   def clean(self, text, *, partial=False):
     if not text:
@@ -269,8 +291,8 @@ class Summary:
     self.tools = OrderedDict()
     self.plan = []
     self.chunks = []
-    self._segment_start = 0
-    self._previous_segment = ''
+    self._step_offsets = [0]
+    self._text_length = 0
     self._denial = None
     self._final_progress = None
     self._has_final_answer = False
@@ -287,16 +309,20 @@ class Summary:
     self._dirty = True
 
   def _finish_answer(self, transcript):
+    transcript, offsets = self.text.redact_turn(transcript, self._step_offsets)
     self._final_progress = self.text.clean(transcript)
-    if self._segment_start:
-      tail = ''.join(self.chunks[self._segment_start:])
-      answer = self.text.clean(tail)
-    else:
-      answer = self._final_progress
+    end = offsets[-1]
+    answer = self.text.clean(transcript[end:]) if end else self._final_progress
     self._has_final_answer = bool(answer.strip())
     if self._has_final_answer:
       return answer
-    narration = self.text.clean(self._previous_segment).rstrip()
+    narration = ''
+    for start in reversed(offsets[:-1]):
+      segment = transcript[start:end]
+      if segment.strip():
+        narration = self.text.clean(segment).rstrip()
+        break
+      end = start
     if self._denial:
       tool, policy = self._denial
       if self.guest:
@@ -320,10 +346,8 @@ class Summary:
     elif self._closed:
       return
     if kind in ('tool.started', 'tool.finished', 'plan', 'approval.decided'):
-      segment = ''.join(self.chunks[self._segment_start:])
-      if segment.strip():
-        self._previous_segment = segment
-      self._segment_start = len(self.chunks)
+      if self._text_length != self._step_offsets[-1]:
+        self._step_offsets.append(self._text_length)
     if kind == 'plan':
       states = {'pending': 'pending', 'in_progress': 'active', 'completed': 'done'}
       self.plan = []
@@ -341,6 +365,7 @@ class Summary:
       self._dirty = True
     elif kind == 'message.delta':
       self.chunks.append(event['text'])
+      self._text_length += len(event['text'])
       if event['text'].strip():
         self._denial = None
       self._dirty = True
@@ -364,7 +389,6 @@ class Summary:
     elif kind == 'message.final':
       self.reply = self._finish_answer(event['text'])
       self.chunks.clear()
-      self._previous_segment = ''
       self._dirty = True
     elif kind == 'error':
       self._reset()
