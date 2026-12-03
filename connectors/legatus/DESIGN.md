@@ -173,7 +173,9 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
 - **Rule:** when a turn ends with no answer text and at least one `approval.decided{denied: true}` was recorded in that turn, the reply is a fixed sentence built from the last recorded denial (wording by Chris #6826):
   - "Stopped: this host's `<setting>` setting doesn't allow `<action>`. Ask the host owner for more access, or ask again without that step."
   - `<setting>` is the **turn's effective policy** (13.12), not the host's: `read_only` reads "read-only", and `deny_all` reads "no-tools".
-  - A guest turn uses its own sentence instead: "Stopped: guest messages can only read here. Ask again without that step." (Chris #6833)
+  - A guest turn uses its own sentence instead (Chris #6833, Boris #6859):
+    - under `deny_all`: "Stopped: guest messages cannot run tools here. Ask again without that step.";
+    - under `read_only`: "Stopped: guest messages can only read here. Ask again without that step."
   - `<action>` by tool kind:
     - `execute`: "running commands";
     - `edit`: "editing files";
@@ -204,7 +206,11 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
 
 - **Purpose:** a migrated agent keeps its Lyra identity, with its chats, history, roles and task assignments. No new invite.
 - **Command:** `legatus adopt <handle> --from <lyra-link state dir>`.
-  i. Read `credentials.json` and `config.json` for `<handle>` from the given lyra-link state directory. Both must be owner-only.
+  i. Read the agent's current credentials from `--from`, which may be either layout (Boris #6859):
+     - a standard lyra-link root: `<root>/<handle>/credentials.json` plus `config.json`;
+     - a flat single-handle directory: `credentials.json` holding `token`, `server_url` and `principal`, with no `config.json`.
+
+     Directory symlinks are resolved first, and the owner-only check applies to the resolved target. Missing `images` or `files` settings default to true.
   ii. Call `GET /api/v1/me` with that token. Refuse unless the returned handle equals `<handle>`.
   iii. Write the Legatus credentials (`server`, `token`, `principal_id`) into the Legatus state directory, owner-only. Also write the agent's own lyra-link root (13.6), in lyra-link's schema and layout.
   iv. Print the principal id. Never print the token.
@@ -250,8 +256,14 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
   - finishes or hands off its running turn;
   - writes a short handoff note in its workspace (open tasks, what it was doing, where its notes are).
 - **Per agent:**
-  i. Add the session to `host.json`: handle, provider `agy`, the agent's current project directory as `workspace`, and its existing agy profile as `profile_dir`.
-  ii. Run `check <handle>` on the interactive session; it must show `ledger_open: 0`, otherwise a message it already took would be redelivered. Then `unlink`, and wait at least 50 s (the server's check-in TTL is 45 s).
+  i. Add the session to `host.json`: handle, provider `agy`, `workspace` and its own `profile_dir`.
+     - **Per-session settings (Boris #6859):** a session may set its own `profile_dir`, plus optional extra `args` and `env` for the provider command. These override the provider entry, because agents on one host need isolated profiles.
+     - **Workspace:** a local, non-synced git checkout, never a cloud-synced folder, so `.lyra/attachments/` stays off synced storage.
+  ii. Stop the interactive session's Lyra side. Its in-flight turn must be finished, otherwise a message it already took would be redelivered.
+     - Standard connector: `check <handle>` must show `ledger_open: 0`, then `unlink`.
+     - Custom waiter or check-in daemon (Boris #6859): stop it, and confirm it holds no in-flight message.
+     - If another chat bridge (for example Lark) shares the session, pause it or confirm it continues before stopping.
+     - Then wait at least 50 s; the server's check-in TTL is 45 s.
   iii. `legatus adopt <handle> --from <lyra-link state dir>`.
   iv. Restart `legatus run` under a supervisor (a tmux session or a user service), so it survives the operator's shell.
   v. Check `legatus status` (idle, model shown, no error) and the board (online, `queue` and `jump`).
@@ -264,7 +276,8 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
 - 13.2: a fake-agent turn with a rejected permission and no text gives the denial sentence; with text it gives the text.
 - 13.3: narration, tool call, final text gives only the final text; a turn that ends on a tool call gives the last narration.
 - 13.4: a legacy pending reply that the server already accepted ends `acked` with one visible reply and no `reply_failed`.
-- 13.5: `adopt` with a matching and a mismatching handle; credentials are owner-only; the token never appears in output.
+- 13.5: `adopt` from a standard root and from a flat directory behind a symlink, with a matching and a mismatching handle. Credentials are owner-only, and the token never appears in output. Per-session `profile_dir`, `args` and `env` override the provider entry.
+- 13.11: a tag split across two chunks never appears in progress.
 - 13.6:
   - the CLI `send` and `history` work against the loopback server from a Legatus state directory;
   - `stream` refuses there;
@@ -284,7 +297,7 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
 
 - Each ACP session gets a random tag when `session/new` opens it. The tag is stored with the session id in owner-only state and reused on `session/load`, so genuine headers still match after a restart (Dario #6829).
 - The one-time introduction states the tag. Every genuine per-turn header carries it, and the body is closed by `--- End message body <tag> ---` (Serg #6845).
-- Legatus strips the tag from progress and replies, so it never reaches a chat.
+- Legatus strips the tag from progress and replies, so it never reaches a chat. While streaming, it holds back a trailing partial match of the tag until the next chunk, so a tag split across chunks can't leak in part (Boris #6859).
 
 ### 13.12 Guest turns run read-only (R1, Dario #6825)
 
