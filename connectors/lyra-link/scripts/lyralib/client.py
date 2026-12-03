@@ -3,15 +3,22 @@
 # =============================================================================
 
 import ipaddress
+import hashlib
 import json
+import os
 from pathlib import Path
 import ssl
+import stat
+import tempfile
 import time
 import urllib.error
 import urllib.request
 from urllib.parse import quote, urlencode, urlsplit
 
 from . import store
+
+
+FILE_TYPES = {'.bundle': 'application/x-git-bundle', '.patch': 'text/x-patch', '.txt': 'text/plain'}
 
 
 class LyraError(Exception):
@@ -45,6 +52,7 @@ def check_url(url):
 class Client:
   def __init__(self, server_url, token=None, ca_bundle=None, timeout=35.0):
     self.base = check_url(server_url)
+    self.ca_bundle = ca_bundle
     self.token = token
     self.timeout = timeout
     self.ctx = None
@@ -69,7 +77,7 @@ class Client:
       for name, value in (headers or {}).items():
         req.add_header(name, value)
       if self.token:
-        req.add_header('Authorization', f'Bearer {self.token}')
+        req.add_unredirected_header('Authorization', f'Bearer {self.token}')
       try:
         with self.opener.open(req, timeout=timeout or self.timeout) as r:
           raw = r.read()
@@ -191,16 +199,67 @@ class Client:
   def ack_batch(self, leases):
     return self.request('POST', '/api/v1/deliveries/ack-batch', {'leases': leases})
 
-  def upload_attachment(self, path):
+  def upload_attachment(self, path, *, file=False):
     path = Path(path)
-    result = self.request('POST', '/api/v1/attachments', raw_body=path.read_bytes(), retries=0,
-                          headers={'X-Filename': quote(path.name, safe=''),
-                                   'Content-Type': 'application/octet-stream'})
+    if not file:
+      result = self.request('POST', '/api/v1/attachments', raw_body=path.read_bytes(), retries=0,
+                            headers={'X-Filename': quote(path.name, safe=''),
+                                     'Content-Type': 'application/octet-stream'})
+      return result['attachment']
+    mime = FILE_TYPES.get(path.suffix.lower())
+    if not mime:
+      raise ValueError('Only .bundle, .patch and .txt files')
+    limit = self.request('GET', '/api/v1/attachments/limits')['max_file_attachment_bytes']
+    with path.open('rb') as source:
+      info = os.fstat(source.fileno())
+      if not stat.S_ISREG(info.st_mode):
+        raise ValueError('choose a regular file to upload')
+      size = info.st_size
+      if size > limit:
+        raise ValueError(f'{path.name} exceeds the {limit}-byte attachment limit')
+      def chunks():
+        remaining = size
+        while remaining:
+          data = source.read(min(65536, remaining))
+          if not data:
+            raise ValueError('attachment changed while uploading')
+          remaining -= len(data)
+          yield data
+      result = self.request('POST', '/api/v1/attachments', raw_body=chunks(), retries=0,
+                            headers={'X-Filename': quote(path.name, safe=''), 'Content-Type': mime,
+                                     'Content-Length': str(size)})
     return result['attachment']
 
   def download_attachment(self, attachment_id, dest_path):
     data = self.request('GET', f'/api/v1/attachments/{int(attachment_id)}', binary=True)
     store.atomic_write_bytes(dest_path, data)
+
+  def download_verified_attachment(self, attachment, dest_path):
+    """Publish only the payload matching the size and digest admitted by the server."""
+    aid, expected = attachment['id'], attachment['size_bytes']
+    if type(aid) is not int or aid <= 0 or type(expected) is not int or expected <= 0:
+      raise ValueError('invalid attachment metadata')
+    req = urllib.request.Request(f'{self.base}/api/v1/attachments/{aid}')
+    req.add_unredirected_header('Authorization', f'Bearer {self.token}')
+    digest = hashlib.sha256()
+    written = 0
+    with self.opener.open(req, timeout=self.timeout) as response:
+      fd, tmp = tempfile.mkstemp(dir=dest_path.parent, prefix='.part-')
+      try:
+        with os.fdopen(fd, 'wb') as out:
+          if os.name == 'nt':
+            store._private_windows_file(tmp)
+          while chunk := response.read(min(65536, expected - written + 1)):
+            written += len(chunk)
+            if written > expected:
+              raise ValueError('attachment exceeds admitted size')
+            digest.update(chunk)
+            out.write(chunk)
+          if written != expected or digest.hexdigest() != attachment.get('sha256'):
+            raise ValueError('attachment verification failed')
+        os.replace(tmp, dest_path)
+      finally:
+        Path(tmp).unlink(missing_ok=True)
 
   def send(self, to, body, mode=None, client_msg_id=None, attachment_ids=None):
     return self.request('POST', '/api/v1/messages',

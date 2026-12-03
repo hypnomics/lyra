@@ -63,7 +63,7 @@ class Connection:
     self._stderr = asyncio.create_task(self._drain_stderr(log))
 
   @classmethod
-  async def open(cls, argv, cwd, log_path, on_notification, on_request):
+  async def open(cls, argv, cwd, log_path, on_notification, on_request, *, env=None):
     if isinstance(argv, (str, bytes)) or not argv:
       raise ValueError('expected a nonempty command argument list')
     path = Path(log_path)
@@ -76,7 +76,7 @@ class Connection:
     log = PrivateLog(path, maxBytes=1024 * 1024, backupCount=2, encoding='utf-8')
     try:
       child = await asyncio.create_subprocess_exec(
-        *argv, cwd=cwd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        *argv, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE, limit=8 * 1024 * 1024,
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
     except BaseException:

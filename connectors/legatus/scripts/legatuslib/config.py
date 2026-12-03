@@ -54,24 +54,39 @@ def load():
     cfg = json.loads(path.read_text(encoding="utf-8"))
     server = check_url(cfg["server"])
     policy = cfg.get("permission_policy", "read_only")
-    if policy not in ("read_only", "deny_all", "allow_all"):
-        raise ValueError("unknown permission_policy")
+    teammate_policy = cfg.get("teammate_policy", "allow_all")
+    guest_policy = cfg.get("guest_policy", "deny_all")
+    if any(value not in ("read_only", "deny_all", "allow_all") for value in (policy, teammate_policy, guest_policy)):
+        raise ValueError("unknown permission_policy, teammate_policy or guest_policy")
     roots = [Path(p).expanduser().resolve(strict=True) for p in cfg["workspaces"]]
     sessions = {}
     for row in cfg["sessions"]:
         handle = store.memory_handle(row["handle"])
         if handle in sessions:
             raise ValueError("duplicate session handle")
-        workspace = Path(row["workspace"]).expanduser().resolve(strict=True)
+        workspace = local_path(row["workspace"]).resolve(strict=True)
         if not workspace.is_dir() or not any(workspace.is_relative_to(root) for root in roots):
             raise ValueError("workspace outside configured roots")
         provider = cfg["providers"][row["provider"]]
         argv = provider["command"]
         if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x for x in argv):
             raise ValueError("provider command must be a nonempty argv list")
-        profile = local_path(provider["profile_dir"]) if provider.get("profile_dir") else None
-        sessions[handle] = dict(handle=handle, provider=row["provider"], argv=argv, workspace=workspace,
-                                permission_policy=policy, profile_dir=profile, server=server, ca_bundle=cfg.get("ca_bundle"))
+        args = row.get("args", provider.get("args", []))
+        env = row.get("env", provider.get("env", {}))
+        if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+            raise ValueError("provider args must be a string list")
+        if not isinstance(env, dict) or not all(isinstance(k, str) and k and "=" not in k and isinstance(v, str)
+                                               and "\x00" not in k + v for k, v in env.items()):
+            raise ValueError("provider env must contain environment variable names and string values")
+        profile_dir = row.get("profile_dir", provider.get("profile_dir"))
+        profile = local_path(profile_dir) if profile_dir else None
+        capabilities = {k: row.get(k, cfg.get(k)) for k in ("images", "files") if k in row or k in cfg}
+        if any(type(v) is not bool for v in capabilities.values()):
+            raise ValueError("images and files must be booleans")
+        sessions[handle] = dict(handle=handle, provider=row["provider"], argv=argv + args, env=env,
+                                workspace=workspace, **capabilities,
+                                permission_policy=policy, teammate_policy=teammate_policy, guest_policy=guest_policy,
+                                profile_dir=profile, server=server, ca_bundle=cfg.get("ca_bundle"))
     if not sessions:
         raise ValueError("no configured sessions")
     state = local_path(os.environ.get("LYRA_LEGATUS_STATE_DIR", "~/.local/share/lyra-legatus"))

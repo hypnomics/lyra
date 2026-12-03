@@ -10,6 +10,7 @@ import socket
 import threading
 
 from .config import check_private
+from .attachments import prepare_workspace
 from .connector import store
 from .session import Session
 
@@ -65,6 +66,8 @@ async def run(root, configs, once=False):
     with exclusive(root / "host.lock"):
         stop = asyncio.Event()
         sessions = {h: Session(cfg, stop) for h, cfg in configs.items()}
+        for handle, cfg in configs.items():
+            await asyncio.to_thread(prepare_workspace, cfg["workspace"], handle)
         token = secrets.token_urlsafe(32) if os.name == "nt" else ""
         path = root / ("control.json" if os.name == "nt" else "control.sock")
         clients = set()

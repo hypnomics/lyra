@@ -4,7 +4,7 @@ import asyncio
 import subprocess
 import sys
 
-from legatuslib import config, host, session
+from legatuslib import config, host, identity, session
 from legatuslib.connector import LyraError, store
 
 
@@ -14,6 +14,10 @@ def main(argv=None):
     join = sub.add_parser("join")
     join.add_argument("handle")
     join.add_argument("--invite", choices=["-"], required=True, help="read the one-time invite from stdin")
+    adopt = sub.add_parser("adopt")
+    adopt.add_argument("handle")
+    adopt.add_argument("--from", dest="source", required=True, help="existing lyra-link state directory")
+    adopt.add_argument("--ca-bundle", help="CA bundle for the existing Lyra server")
     sub.add_parser("run").add_argument("--once", action="store_true", help="claim at most one message per session")
     sub.add_parser("status")
     sub.add_parser("interrupt").add_argument("handle")
@@ -24,7 +28,11 @@ def main(argv=None):
         handle = getattr(args, "handle", None)
         if handle and handle not in configs:
             raise ValueError("unknown session handle")
-        if args.command == "join":
+        if args.command == "adopt":
+            with host.exclusive(store.hdir(handle) / "join.lock"):
+                principal_id = identity.adopt(configs[handle], args.source, args.ca_bundle)
+                print(f"Adopted {handle} (principal_id={principal_id})")
+        elif args.command == "join":
             with host.exclusive(store.hdir(handle) / "join.lock"):
                 principal_id = session.join(configs[handle], sys.stdin.readline().strip())
                 print(f"Joined {handle} (principal_id={principal_id})")

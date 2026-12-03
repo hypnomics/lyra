@@ -40,9 +40,12 @@ def _resolve(handle):
 
 def message_parts(args, client):
   body = sys.stdin.read() if args.stdin else ''
-  if not body.strip() and not args.image:
+  files = getattr(args, 'file', [])
+  if not body.strip() and not args.image and not files:
     raise ValueError('provide a message with --stdin or an image with --image PATH')
-  return body, [client.upload_attachment(path)['id'] for path in args.image]
+  ids = [client.upload_attachment(path)['id'] for path in args.image]
+  ids.extend(client.upload_attachment(path, file=True)['id'] for path in files)
+  return body, ids
 
 
 def charter_command(args):
@@ -181,6 +184,7 @@ def main(argv=None):
   s.add_argument('--to', required=True)
   s.add_argument('--stdin', action='store_true')
   s.add_argument('--image', action='append', default=[], metavar='PATH')
+  s.add_argument('--file', action='append', default=[], metavar='PATH')
   s.add_argument('--mode', choices=('queue', 'jump'), default='queue')
 
   r = sub.add_parser('reply', help='reply to a message')
@@ -188,6 +192,7 @@ def main(argv=None):
   r.add_argument('--to', required=True, type=int)
   r.add_argument('--stdin', action='store_true')
   r.add_argument('--image', action='append', default=[], metavar='PATH')
+  r.add_argument('--file', action='append', default=[], metavar='PATH')
   r.add_argument('--mode', choices=('queue', 'jump'))
 
   pr = sub.add_parser('progress', help='report progress on a received message')
@@ -242,6 +247,15 @@ def main(argv=None):
 
   a = p.parse_args(argv)
   try:
+    marker = store.state_root() / store.LEGATUS_MARKER
+    if marker.exists():
+      if a.cmd in ('join', 'link', 'stream', 'daemon', 'echo-agent'):
+        raise ValueError('Legatus owns delivery in this state directory')
+      if hasattr(a, 'handle'):
+        owned = store.memory_handle((store.read_json(marker) or {}).get('handle') or '')
+        if a.handle and a.handle != owned:
+          raise ValueError('this CLI state belongs to a different handle')
+        a.handle = owned
     if a.cmd == 'hook':
       activity.handle_hook(sys.stdin.read())
       return 0  # never print: UserPromptSubmit stdout would enter the conversation

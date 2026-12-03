@@ -18,10 +18,12 @@ class AcpSession:
   CANCEL_GRACE = 10
   TERMINATE_GRACE = 5
 
-  def __init__(self, workspace, on_event, policy='read_only', control_timeout=30, prepare_prompt=None, hide_tag=None):
+  def __init__(self, workspace, on_event, policy='read_only', control_timeout=30, prepare_prompt=None,
+               hide_tag=None, env=None):
     self.workspace = Path(workspace).resolve()
     self.prepare_prompt = prepare_prompt
     self.hide_tag = hide_tag
+    self.env = env
     self.on_event = on_event
     if policy not in ('read_only', 'deny_all', 'allow_all'):
       raise ValueError('unknown permission policy')
@@ -62,7 +64,8 @@ class AcpSession:
     if self._launch is None:
       raise TransportError('session_closed')
     command, log_path = self._launch
-    self.connection = await Connection.open(command, self.workspace, log_path, self._notification, self._request)
+    self.connection = await Connection.open(command, self.workspace, log_path, self._notification, self._request,
+                                            env=self.env)
     try:
       init = await self._control('initialize', {
         'protocolVersion': 1, 'clientCapabilities': {

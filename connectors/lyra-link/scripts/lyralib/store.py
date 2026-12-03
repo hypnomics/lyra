@@ -12,6 +12,7 @@ import time
 
 
 LEDGER_LIMIT = 500
+LEGATUS_MARKER = '.legatus-owned'
 
 
 def state_root():

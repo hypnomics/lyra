@@ -1,0 +1,101 @@
+"""Keep board attachments inside the workspace and out of Git."""
+import os
+import re
+import stat
+import subprocess
+import time
+from http.client import HTTPException
+from pathlib import Path
+
+from .connector import LyraError, store
+
+
+EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}
+MAX_AGE = 7 * 24 * 3600
+
+
+def redirected(path):
+    info = path.lstat()
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def directory(workspace, handle, mid=None, *, create=False):
+    parts = [".lyra", "attachments", store.memory_handle(handle)]
+    if mid is not None:
+        if type(mid) is not int or mid <= 0:
+            raise ValueError("invalid message ID")
+        parts.append(str(mid))
+    path = workspace
+    for name in parts:
+        path = path / name
+        if create:
+            path.mkdir(exist_ok=True, mode=0o700)
+        if redirected(path) or not path.is_dir():
+            raise ValueError("invalid attachment directory")
+    return path
+
+
+def prepare_workspace(workspace, handle):
+    if any(os.path.lexists(parent / ".git") for parent in (workspace, *workspace.parents)):
+        result = subprocess.run(["git", "-C", str(workspace), "rev-parse", "--path-format=absolute",
+                                 "--git-common-dir"], capture_output=True, text=True, check=True,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        info = Path(result.stdout.strip()) / "info"
+        info.mkdir(exist_ok=True)
+        exclude = info / "exclude"
+        if redirected(info) or (os.path.lexists(exclude) and (redirected(exclude) or not exclude.is_file())):
+            raise ValueError("invalid Git exclude path")
+        with exclude.open("a+b") as f:
+            f.seek(0)
+            if b".lyra/" not in f.read().splitlines():
+                f.write(b"\n.lyra/\n")
+    try:
+        root = directory(workspace, handle)
+    except (FileNotFoundError, ValueError):
+        return
+    cutoff = time.time() - MAX_AGE
+    for folder in root.iterdir():
+        if not folder.name.isdecimal() or redirected(folder) or not folder.is_dir():
+            continue
+        for path in folder.iterdir():
+            if re.fullmatch(r"[0-9]+\.[a-z0-9]{1,12}|\.part-[\w-]+", path.name):
+                try:
+                    if not redirected(path) and path.is_file() and path.stat().st_mtime < cutoff:
+                        path.unlink()
+                except FileNotFoundError:
+                    pass
+        try:
+            folder.rmdir()
+        except OSError:
+            pass  # Another session may still have attachments here.
+
+
+def receive(client, workspace, handle, msg):
+    paths = []
+    items = msg.get("attachments") or ()
+    if not items:
+        return paths
+    try:
+        limits = client.request("GET", "/api/v1/attachments/limits")
+    except LyraError as exc:
+        if exc.status not in (404, 405):
+            return ["attachment unavailable"] * len(items)
+        limits = {}  # Older boards expose only the admitted byte count on the message.
+    for item in items:
+        try:
+            aid = item["id"]
+            if type(aid) is not int or aid <= 0:
+                raise ValueError("invalid attachment ID")
+            key = "max_file_attachment_bytes" if item.get("kind") == "file" else "max_attachment_bytes"
+            if key in limits and item["size_bytes"] > limits[key]:
+                raise ValueError("attachment exceeds the server limit")
+            ext = EXTENSIONS.get(item.get("mime_type"))
+            if ext is None:
+                suffix = Path(item.get("filename") or "").suffix.lower().lstrip(".")
+                ext = suffix if re.fullmatch(r"[a-z0-9]{1,12}", suffix) else "bin"
+            path = directory(workspace, handle, msg["id"], create=True) / f"{aid}.{ext}"
+            client.download_verified_attachment(item, path)
+            paths.append(path.relative_to(workspace).as_posix())
+        except (KeyError, TypeError, ValueError, OSError, HTTPException):
+            paths.append("attachment unavailable")
+    return paths
