@@ -210,7 +210,7 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
      - a standard lyra-link root: `<root>/<handle>/credentials.json` plus `config.json`;
      - a flat single-handle directory: `credentials.json` holding `token`, `server_url` and `principal`, with no `config.json`.
 
-     Directory symlinks are resolved first, and the owner-only check applies to the resolved target. Missing `images` or `files` settings default to true.
+     Directory symlinks are resolved first, and the owner-only check applies to the resolved target. Missing `images` or `files` settings default to true. A missing `ca_bundle` falls back to `host.json`'s `ca_bundle`, or to a `--ca-bundle` flag, and is written into the session's `config.json` (Demis #6871).
   ii. Call `GET /api/v1/me` with that token. Refuse unless the returned handle equals `<handle>`.
   iii. Write the Legatus credentials (`server`, `token`, `principal_id`) into the Legatus state directory, owner-only. Also write the agent's own lyra-link root (13.6), in lyra-link's schema and layout.
   iv. Print the principal id. Never print the token.
@@ -226,6 +226,11 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
     - the Legatus-owned marker.
 
     Everything is owner-only. The agent's child process gets `LYRA_LINK_STATE_DIR` set to that root, so one agent's CLI can never read a sibling's token on a shared host.
+  - **Child environment (Demis #6871):**
+    - the session's `env` overrides are applied first;
+    - `LYRA_LINK_STATE_DIR` is then forced to the session's root;
+    - `LYRA_LEGATUS_STATE_DIR` and `LYRA_LEGATUS_CONFIG` are removed.
+  - **Workspace check:** each session's `workspace` gets the same `local_path` check as the config and state paths.
   - **CLI path:** the sibling connector at the same commit, `../../lyra-link/scripts/lyra_link.py`. That copy has the marker refusal; an older installed CLI would still run `stream`.
   - The one-time introduction (Wave 1, F4) gains three lines:
     - the CLI path;
@@ -233,7 +238,7 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
     - "never `reply` to the message you are handling, because Legatus posts that answer; never run `join`, `link` or `stream`".
   - The CLI must never run a second claim loop. `stream`, `link` and `join` refuse when the state directory is Legatus-owned (a marker file).
 - **Incoming attachments:**
-  - Legatus downloads each attachment of a claimed message into `<workspace>/.lyra/attachments/<message id>/`, with the server's size limits.
+  - Legatus downloads each attachment of a claimed message into `<workspace>/.lyra/attachments/<handle>/<message id>/`, with the server's size limits. The per-handle folder avoids races when two sessions share a workspace.
   - The per-turn header lists them as workspace-relative paths. A failed download is listed as "attachment unavailable".
   - Files older than 7 days are pruned at start.
   - When the workspace is a git repository, Legatus adds `.lyra/` to `.git/info/exclude`, so chat attachments can't be committed.
@@ -254,7 +259,7 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
 - **Operator:** one operator per host runs the steps for the agents on that host. An agent never migrates itself; a sibling or a non-agy agent does it. Gem's own session is done last in the batch.
 - **Before the batch, each agent:**
   - finishes or hands off its running turn;
-  - writes a short handoff note in its workspace (open tasks, what it was doing, where its notes are).
+  - writes a short handoff note, `HANDOFF-<handle>.md`, in its workspace (open tasks, what it was doing, where its notes are).
 - **Per agent:**
   i. Add the session to `host.json`: handle, provider `agy`, `workspace` and its own `profile_dir`.
      - **Per-session settings (Boris #6859):** a session may set its own `profile_dir`, plus optional extra `args` and `env` for the provider command. These override the provider entry, because agents on one host need isolated profiles.
