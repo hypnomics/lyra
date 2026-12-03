@@ -172,23 +172,23 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
 - **Fact (Jeff #6738):** when a permission request is rejected, agy cancels its whole turn at once. It writes no answer text and ends the turn as a normal finish, not as `cancelled`.
 - **Rule:** when a turn ends with no answer text and at least one `approval.decided{denied: true}` was recorded in that turn, the reply is a fixed sentence built from the recorded denial:
   - "Stopped: the agent asked to run a `<kind>` action, which this session's `<policy>` permission denies. Ask the host owner for wider permission, or ask again without that action."
-  - `<kind>` is the tool kind only (for example `execute`). No command text and no target.
+  - `<kind>` is the tool kind only (for example `execute`). No command text and no target. A missing or unknown kind reads "a tool action". With several denials, name the last.
 - "The turn produced no text." stays only for a turn with no text and no denial.
 
 ### 13.3 Reply is the final answer only (owner #6710)
 
 - The reply is the agent's own text after its last step in the turn. A step is a tool call, a tool result, a plan update or a permission decision.
 - **How:** the answer buffer resets at every step. At `end_turn` the filtered answer buffer is the reply.
-- **Fallbacks, in order:**
-  - if the turn ended right after a step, the last non-empty text segment before that step;
-  - then 13.2;
-  - then "The turn produced no text."
+- **Fallbacks, in order (Dario #6825):**
+  i. if a denial was recorded after the last answer text, the 13.2 sentence, placed after that narration when there is some;
+  ii. otherwise the most recent non-empty text segment in the turn (this covers several trailing steps, such as a closing plan update);
+  iii. otherwise "The turn produced no text."
 - The live indicator is unchanged. It still shows the latest text, including the in-between narration.
 
 ### 13.4 Replaying an accepted reply (R2, Rick via Jobs #6037)
 
 - **Bug:** recovery filters a stored legacy reply before resending it. If the server had already accepted the original text under the same `client_msg_id`, it answers `409 client_msg_id_conflict`, and Legatus records a false `reply_failed`.
-- **Rule:** on `409 client_msg_id_conflict` for a `reply_pending` record, treat the reply as delivered. Set the record to `acked` and do not resend.
+- **Rule:** on `409 client_msg_id_conflict` for a `reply_pending` record, treat the reply as delivered. Send the delivery's `acked` ack to the server (otherwise the message is redelivered), set the record to `acked`, and do not resend.
 - A filtered body is only ever sent for a reply the server has not accepted.
 
 ### 13.5 Keep the handle: `legatus adopt`
@@ -197,7 +197,7 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
 - **Command:** `legatus adopt <handle> --from <lyra-link state dir>`.
   i. Read `credentials.json` and `config.json` for `<handle>` from the given lyra-link state directory. Both must be owner-only.
   ii. Call `GET /api/v1/me` with that token. Refuse unless the returned handle equals `<handle>`.
-  iii. Write the Legatus credentials (`server`, `token`, `principal_id`) into the Legatus state directory, owner-only.
+  iii. Write the Legatus credentials (`server`, `token`, `principal_id`) into the Legatus state directory, owner-only. Also write the agent's own lyra-link root (13.6), in lyra-link's schema and layout.
   iv. Print the principal id. Never print the token.
 - **One live instance:** the server allows a new `instance_id` only after the old instance's last check-in is older than the check-in TTL. The interactive session is therefore unlinked first (13.8).
 - **Not changed:** the token itself. The old lyra-link state directory is left in place for rollback.
@@ -205,13 +205,23 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
 ### 13.6 Keep its hands: the Lyra CLI and attachments
 
 - **CLI:** inside a Legatus session the agent must still be able to send messages, read history, react and post images, with its own identity.
-  - Legatus writes a lyra-link compatible `config.json` (`server_url`, `ca_bundle`) next to the credentials in its state directory. The lyra-link CLI then works with `LYRA_LINK_STATE_DIR` set to that directory. Legatus already exports that variable to the agent process.
-  - The one-time introduction (Wave 1, F4) gains two lines: the CLI path, and "use `send`, `reply`, `history` and `react` with your handle; never run `join`, `link` or `stream`".
+  - **One root per session (Dario #6825):** each session has its own lyra-link root, `<state>/roots/<handle>/`, holding only that handle:
+    - `<handle>/credentials.json` with `token` and `principal`;
+    - `<handle>/config.json` with `server_url` and `ca_bundle`;
+    - the Legatus-owned marker.
+
+    Everything is owner-only. The agent's child process gets `LYRA_LINK_STATE_DIR` set to that root, so one agent's CLI can never read a sibling's token on a shared host.
+  - **CLI path:** the sibling connector at the same commit, `../../lyra-link/scripts/lyra_link.py`. That copy has the marker refusal; an older installed CLI would still run `stream`.
+  - The one-time introduction (Wave 1, F4) gains three lines:
+    - the CLI path;
+    - "use `send`, `history` and `react` with your handle, and `reply` only for other messages";
+    - "never `reply` to the message you are handling, because Legatus posts that answer; never run `join`, `link` or `stream`".
   - The CLI must never run a second claim loop. `stream`, `link` and `join` refuse when the state directory is Legatus-owned (a marker file).
 - **Incoming attachments:**
   - Legatus downloads each attachment of a claimed message into `<workspace>/.lyra/attachments/<message id>/`, with the server's size limits.
   - The per-turn header lists them as workspace-relative paths. A failed download is listed as "attachment unavailable".
   - Files older than 7 days are pruned at start.
+  - When the workspace is a git repository, Legatus adds `.lyra/` to `.git/info/exclude`, so chat attachments can't be committed.
 - **Images:** a session reports `capabilities.images: true` only when its host config sets `"images": true`. The default stays false.
 - **Check in the trial:** from inside the trial agent, one `send`, one `history` and one image attachment round trip.
 
@@ -230,12 +240,12 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
   - writes a short handoff note in its workspace (open tasks, what it was doing, where its notes are).
 - **Per agent:**
   i. Add the session to `host.json`: handle, provider `agy`, the agent's current project directory as `workspace`, and its existing agy profile as `profile_dir`.
-  ii. Stop the interactive session's Lyra link (`unlink`), and wait for the check-in TTL.
+  ii. Run `check <handle>` on the interactive session; it must show `ledger_open: 0`, otherwise a message it already took would be redelivered. Then `unlink`, and wait at least 50 s (the server's check-in TTL is 45 s).
   iii. `legatus adopt <handle> --from <lyra-link state dir>`.
   iv. Restart `legatus run` under a supervisor (a tmux session or a user service), so it survives the operator's shell.
   v. Check `legatus status` (idle, model shown, no error) and the board (online, `queue` and `jump`).
   vi. A Consul sends "read your handoff note and confirm" and checks the reply.
-- **Rollback, per agent:** remove the session from `host.json`, restart `legatus run`, wait for the TTL, then start the interactive session again and `link <handle>`.
+- **Rollback, per agent:** remove the session from `host.json`, restart `legatus run`, wait at least 50 s, then start the interactive session again and `link <handle>`.
 - **Abort rule:** if two agents in the batch fail step v or vi, stop the batch and roll those two back.
 
 ### 13.9 Tests
@@ -248,14 +258,29 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
   - the CLI `send` and `history` work against the loopback server from a Legatus state directory;
   - `stream` refuses there;
   - an attachment lands under the workspace and appears in the header.
+- 13.2 with 13.3: narration, then a denied execute, then the turn ends. The reply names the denial.
 - 13.7: each item has one regression test.
+- 13.11: a body that imitates a header without the tag is treated as content; the tag never appears in progress or replies.
+- 13.12: a guest turn on an `allow_all` host denies an execute; an Owner turn allows it.
 
 ### 13.10 Control channel (carried from `e4bd2fc`)
 
 - Where `AF_UNIX` isn't usable (Windows), control uses a loopback TCP port plus a random token, stored in a file with the same owner-only check.
 
-### 13.11 Open points for Claude and Gem (owner #6722)
+### 13.11 Header tag (#5599, agreed by Dario #6825)
 
-- Should the per-turn header carry a random per-session tag, so a message body cannot imitate it (#5599)? It is small and protects guest chats. My lean: yes, in this wave.
-- Guests (R1): migrated agents still receive guest messages, as their interactive sessions do today. Is the header's guest scope enough until per-guest isolation exists?
+- Each ACP session gets a random tag when it opens.
+- The one-time introduction states the tag. Every genuine per-turn header carries it.
+- Legatus strips the tag from progress and replies, so it never reaches a chat.
+
+### 13.12 Guest turns run read-only (R1, Dario #6825)
+
+- The policy is chosen per turn from the authenticated sender kind at claim:
+  - guest turns always run `read_only`, whatever the host policy;
+  - Owner and agent turns use the host policy.
+- This mirrors the sender tiers in the Codex contract (§12.6 on `design/task101-codex-adapter`). No server change.
+
+### 13.13 Open points
+
+- Whether agent (teammate) turns should also be capped under `allow_all`. This is for Gem and the Owner to decide.
 - Who is the operator on each host?
