@@ -97,7 +97,8 @@ class Session:
         creds = store.read_json(credentials) or {}
         if creds.get("server") != cfg["server"] or not creds.get("token"):
             raise ValueError(f"no credentials for the configured server in {credentials}")
-        self.client = ACPClient(cfg["server"], creds["token"], creds.get("ca_bundle") or cfg["ca_bundle"])
+        self.ca_bundle = creds.get("ca_bundle") or cfg["ca_bundle"]
+        self.client = ACPClient(cfg["server"], creds["token"], self.ca_bundle)
         self.capabilities = identity.capabilities(cfg, creds.get("capabilities", {}))
         self.state_path = self.directory / "acp-session.json"
         tag = (store.read_json(self.state_path) or {}).get("header_tag")
@@ -276,7 +277,7 @@ class Session:
             creds["principal_id"] = principal_id
             store.atomic_write_bytes(credentials, json.dumps(creds).encode(), private_acl=True)
         await asyncio.to_thread(identity.prepare_cli, self.cfg, self.client.token, self.principal,
-                                self.client.ca_bundle, self.capabilities)
+                                self.ca_bundle, self.capabilities)
         await self.open_adapter()
         self.models = model_adapter.ModelControl(self.handle, {}, discover=self.catalog, apply=self.switch)
         await asyncio.to_thread(self.client.model_catalog, self.models.pending)

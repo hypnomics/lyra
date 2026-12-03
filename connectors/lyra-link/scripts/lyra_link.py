@@ -40,12 +40,9 @@ def _resolve(handle):
 
 def message_parts(args, client):
   body = sys.stdin.read() if args.stdin else ''
-  files = getattr(args, 'file', [])
-  if not body.strip() and not args.image and not files:
+  if not body.strip() and not args.image:
     raise ValueError('provide a message with --stdin or an image with --image PATH')
-  ids = [client.upload_attachment(path)['id'] for path in args.image]
-  ids.extend(client.upload_attachment(path, file=True)['id'] for path in files)
-  return body, ids
+  return body, [client.upload_attachment(path)['id'] for path in args.image]
 
 
 def charter_command(args):
@@ -184,7 +181,6 @@ def main(argv=None):
   s.add_argument('--to', required=True)
   s.add_argument('--stdin', action='store_true')
   s.add_argument('--image', action='append', default=[], metavar='PATH')
-  s.add_argument('--file', action='append', default=[], metavar='PATH')
   s.add_argument('--mode', choices=('queue', 'jump'), default='queue')
 
   r = sub.add_parser('reply', help='reply to a message')
@@ -192,7 +188,6 @@ def main(argv=None):
   r.add_argument('--to', required=True, type=int)
   r.add_argument('--stdin', action='store_true')
   r.add_argument('--image', action='append', default=[], metavar='PATH')
-  r.add_argument('--file', action='append', default=[], metavar='PATH')
   r.add_argument('--mode', choices=('queue', 'jump'))
 
   pr = sub.add_parser('progress', help='report progress on a received message')

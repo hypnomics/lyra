@@ -90,7 +90,7 @@ class Adoption(Isolated, fixture.ServerCase):
         cfg = store.read_json(identity.cli_root(self.handle) / self.handle / "config.json")
         self.assertTrue(cfg["supports_files"] and cfg["supports_images"])
 
-    def test_file_round_trip(self):
+    def test_incoming_file(self):
         from lyra_server import attachments as server_attachments
         if not hasattr(server_attachments, "FILE_TYPES"):
             self.skipTest("requires the Task 94 file-capable server")
@@ -110,11 +110,9 @@ class Adoption(Isolated, fixture.ServerCase):
                 self.assertTrue(await worker.step(once=True))
                 file = attachments.directory(self.workspace, self.handle, sent["message"]["id"]) / f"{aid}.txt"
                 self.assertEqual(file.read_bytes(), payload)
-                outgoing = self.link_cli("send", self.handle, "--to", "owner", "--file", str(file),
-                                         "--stdin", body="Reviewed")
-                self.assertEqual(outgoing.returncode, 0, outgoing.stdout)
-                attached = json.loads(outgoing.stdout)["message"]["attachments"][0]
-                self.assertEqual(attached["sha256"], res["attachment"]["sha256"])
+                trace = [json.loads(line) for line in self.trace.read_text().splitlines()]
+                prompt = next(row["params"]["prompt"][0]["text"] for row in trace if row.get("method") == "session/prompt")
+                self.assertIn(file.relative_to(self.workspace).as_posix(), prompt.split("--- Message body ---")[0])
             finally:
                 await worker.adapter.close()
         asyncio.run(verify())

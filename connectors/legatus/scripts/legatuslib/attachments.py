@@ -1,11 +1,14 @@
 """Keep board attachments inside the workspace and out of Git."""
+import hashlib
 import os
 import re
 import stat
 import subprocess
+import tempfile
 import time
 from http.client import HTTPException
 from pathlib import Path
+from urllib.request import Request
 
 from .connector import LyraError, store
 
@@ -70,6 +73,34 @@ def prepare_workspace(workspace, handle):
             pass  # Another session may still have attachments here.
 
 
+def download_verified_attachment(client, attachment, dest_path):
+    """Publish only the payload matching the size and digest admitted by the server."""
+    aid, expected = attachment["id"], attachment["size_bytes"]
+    if type(aid) is not int or aid <= 0 or type(expected) is not int or expected <= 0:
+        raise ValueError("invalid attachment metadata")
+    request = Request(f"{client.base}/api/v1/attachments/{aid}")
+    request.add_unredirected_header("Authorization", f"Bearer {client.token}")
+    digest = hashlib.sha256()
+    written = 0
+    with client.opener.open(request, timeout=client.timeout) as response:
+        fd, tmp = tempfile.mkstemp(dir=dest_path.parent, prefix=".part-")
+        try:
+            with os.fdopen(fd, "wb") as out:
+                if os.name == "nt":
+                    store._private_windows_file(tmp)
+                while chunk := response.read(min(65536, expected - written + 1)):
+                    written += len(chunk)
+                    if written > expected:
+                        raise ValueError("attachment exceeds admitted size")
+                    digest.update(chunk)
+                    out.write(chunk)
+                if written != expected or digest.hexdigest() != attachment.get("sha256"):
+                    raise ValueError("attachment verification failed")
+            os.replace(tmp, dest_path)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+
+
 def receive(client, workspace, handle, msg):
     paths = []
     items = msg.get("attachments") or ()
@@ -94,7 +125,7 @@ def receive(client, workspace, handle, msg):
                 suffix = Path(item.get("filename") or "").suffix.lower().lstrip(".")
                 ext = suffix if re.fullmatch(r"[a-z0-9]{1,12}", suffix) else "bin"
             path = directory(workspace, handle, msg["id"], create=True) / f"{aid}.{ext}"
-            client.download_verified_attachment(item, path)
+            download_verified_attachment(client, item, path)
             paths.append(path.relative_to(workspace).as_posix())
         except (KeyError, TypeError, ValueError, OSError, HTTPException):
             paths.append("attachment unavailable")
