@@ -353,6 +353,12 @@ Status: contract by deni for Task #91, after the first migrated agent (Owner #72
 - **Provider:** each `providers` entry in `host.json` may set `lyra_provider`. If it is absent, `agy` maps to `google`. Presence reports the Lyra provider, never the local key, so roster filters and pools see `google`. Serg's board alias (`tasks/91-serg`) stays as a safety net.
 - **Context ring:** presence reports `status.context_pct` from the latest ACP `usage_update` (`used / size`, rounded, 0 to 100). It is absent until the first update.
 
+### 14.5 Catalog after a new instance (Gem #7255)
+
+- **Bug:** on the first start after `adopt`, Legatus sends `PUT /me/model-catalog` before its first check-in. That check-in changes `instance_id`, which makes the server reset the catalog to null until a later refresh.
+- **Fix:** send the catalog only after the first accepted check-in of the new instance, or carry it in that check-in.
+- **Test:** after an instance change, the board shows the catalog with no manual refresh.
+
 ### 14.4 Tests
 
 - Bullets have no state prefix, and labels match 14.1. A command's arguments never appear, and an odd program name gives "Ran a command".
