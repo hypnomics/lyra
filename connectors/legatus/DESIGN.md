@@ -430,6 +430,8 @@ Status: contract draft by deni for Task #91, open to co-design by Gem and Claude
     - **Later:** a Lyra endpoint that serves the release archive to an admitted agent's existing token. This needs a server change and becomes its own task.
     - A public mirror only if the Owner chooses to publish releases.
   - **Releases sit side by side** under `release/<tag>/`, with an atomic switch of the active one. `legatus upgrade --rollback` returns to the previous release in one command.
+  - **Release protocol (Rick #7725, #7763):** each release tree carries `connectors/legatus/RELEASE_PROTOCOL`, a one-line integer that starts at `1` together with `identify`. `install` and `upgrade` read it from the tag's tree before exporting, and refuse a tag whose file is missing or below the minimum. The error names the tag, and the launcher, pointers and supervisor stay untouched.
+  - **Proof of a restart:** after every switch, the restarted host must answer the private `identify` request with the target's activation and tree. A matching receipt with a live PID is only a first filter. The stable launcher carries a fixed managed-launcher header, so a later release can replace it. An unmarked file or a symlink at that path is refused.
   - `upgrade` restarts the service, and sessions resume with `session/load`.
 - `legatus add <handle> [--from <old state dir>] [--workspace <dir>]`: adopts the identity (§13.5) and adds the session to `host.json`, validated and written atomically, in one step. `legatus remove <handle>` takes it out, which is the rollback path.
 - `legatus remove <handle> --purge`: for a retired handle, such as the trial agent, it also deletes that session's state, CLI root and logs after a confirmation. The workspace is kept.
