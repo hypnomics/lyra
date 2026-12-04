@@ -73,6 +73,9 @@ def load():
             raise ValueError("workspace outside configured roots")
         provider_key = row["provider"]
         provider = cfg["providers"][provider_key]
+        enforces_reads = provider.get("enforces_read_permission", False)
+        if type(enforces_reads) is not bool:
+            raise ValueError("enforces_read_permission must be a boolean")
         lyra_provider = provider.get("lyra_provider", DEFAULT_LYRA_PROVIDERS.get(provider_key))
         if "lyra_provider" in provider and (not isinstance(lyra_provider, str) or not lyra_provider.strip()
                                             or len(lyra_provider) > 40 or not lyra_provider.isprintable()):
@@ -97,7 +100,7 @@ def load():
             raise ValueError("show_program_names must be a boolean")
         sessions[handle] = dict(handle=handle, provider=provider_key, lyra_provider=lyra_provider,
                                 argv=argv + args, env=env, show_program_names=show_program_names,
-                                workspace=workspace, **capabilities,
+                                workspace=workspace, enforces_read_permission=enforces_reads, **capabilities,
                                 permission_policy=policy, teammate_policy=teammate_policy, guest_policy=guest_policy,
                                 profile_dir=profile, server=server, ca_bundle=cfg.get("ca_bundle"))
     if not sessions:

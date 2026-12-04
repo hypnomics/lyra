@@ -209,6 +209,8 @@ class Adoption(Isolated, fixture.ServerCase):
         self.assertEqual(list(attachments.directory(self.workspace, self.handle, mid + 1).iterdir()), [])
 
     def test_sender_permissions(self):
+        # This provider double asks permission for each tool, including reads.
+        self.definition["providers"]["agy"]["enforces_read_permission"] = True
         self.definition.update(permission_policy="allow_all", teammate_policy="read_only")
         self.save_config()
         self.adopt()

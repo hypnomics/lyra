@@ -67,6 +67,19 @@ class Isolated:
 
 
 class UnitTests(Isolated, unittest.TestCase):
+    def test_read_permission_attestation_is_a_provider_boolean(self):
+        self.assertIs(config.load()[1]["agy-test"]["enforces_read_permission"], False)
+        provider = self.definition["providers"]["agy"]
+        for value in (False, True, "true", 1, None):
+            with self.subTest(value=value):
+                provider["enforces_read_permission"] = value
+                self.save_config()
+                if type(value) is bool:
+                    self.assertIs(config.load()[1]["agy-test"]["enforces_read_permission"], value)
+                else:
+                    with self.assertRaisesRegex(ValueError, "enforces_read_permission"):
+                        config.load()
+
     def test_program_names_default_on_with_host_and_session_overrides(self):
         self.assertTrue(config.load()[1]["agy-test"]["show_program_names"])
         self.definition["show_program_names"] = False
@@ -213,6 +226,69 @@ class Loopback(Isolated, fixture.ServerCase):
         self.cli("run", "--once")
         self.assertEqual(self.answers(msg), ["The host restarted before the turn could finish."])
         self.assertEqual(store.ledger_get(self.h, msg["id"])["state"], "acked")
+
+    def test_deny_all_blocks_unattested_provider_before_prompt(self):
+        refusal = "Stopped: guest messages cannot run tools here. Ask again without that step."
+
+        async def verify(kind, host_policy, attested, blocked):
+            self.definition["permission_policy"] = host_policy
+            provider = self.definition["providers"]["agy"]
+            if attested is None:
+                provider.pop("enforces_read_permission", None)
+            else:
+                provider["enforces_read_permission"] = attested
+            self.save_config()
+            original = self.send("Hello")
+            mid = original["id"]
+            claim = self.claim(self.agent_client, wait=0)
+            message = claim["message"]
+            message["sender"] = dict(message["sender"], kind=kind)
+            worker = self.session()
+            if not blocked:
+                await worker.connect()
+            try:
+                worker.client.progress(mid, "working")
+                with patch.object(worker.adapter, "prompt", wraps=worker.adapter.prompt) as prompt, \
+                        patch.object(worker.client, "progress", wraps=worker.client.progress) as progress:
+                    await worker.handle_claim(message, claim["lease_id"])
+                    self.assertEqual(prompt.await_count, 0 if blocked else 1)
+                    if blocked:
+                        progress.assert_any_call(mid, "done")
+                self.assertEqual(self.answers(original), [refusal if blocked else "hello world"])
+                self.assertEqual(store.ledger_get(self.h, mid)["state"], "acked")
+                self.assertEqual(self.app.message_view(mid)["state"], "delivered")
+                self.assertIsNone(self.app.message_view(mid)["progress"])
+            finally:
+                await worker.adapter.close()
+
+        for case in (("guest", "allow_all", None, True), ("owner", "deny_all", False, True),
+                     ("owner", "read_only", None, False), ("owner", "allow_all", False, False),
+                     ("guest", "allow_all", True, False)):
+            with self.subTest(case=case):
+                asyncio.run(verify(*case))
+
+    def test_blocked_turn_recovers_progress_without_a_second_reply(self):
+        self.definition["permission_policy"] = "deny_all"
+        self.save_config()
+        original = self.send("Hello")
+        mid = original["id"]
+        claim = self.claim(self.agent_client, wait=0)
+
+        async def verify():
+            worker = self.session()
+            with patch.object(worker.client, "progress", side_effect=LyraError(503, "unavailable")):
+                with self.assertRaises(LyraError):
+                    await worker.handle_claim(claim["message"], claim["lease_id"])
+            self.assertTrue(store.ledger_get(self.h, mid)["progress_done_pending"])
+            replacement = self.session()
+            with patch.object(replacement.client, "progress", wraps=replacement.client.progress) as progress:
+                replacement.recover()
+                progress.assert_called_once_with(str(mid), "done")
+
+        asyncio.run(verify())
+        self.assertEqual(len(self.answers(original)), 1)
+        self.assertFalse(store.ledger_get(self.h, mid)["progress_done_pending"])
+        self.assertEqual(self.app.message_view(mid)["reactions"], [])
 
     def test_exhausted_handing_lease_posts_one_notice_after_ack_outage(self):
         msg = self.send("last attempt, ack unavailable")

@@ -14,7 +14,7 @@ import time
 from .connector import Client, LyraError, model_adapter, store
 from . import attachments, config, identity
 from .acp import AcpSession
-from .events import NO_REPLY, NO_TEXT, Summary
+from .events import NO_REPLY, NO_TEXT, Summary, guest_denial
 from .jsonrpc import RpcError, TransportError
 from .models import ModelChoices
 
@@ -362,7 +362,12 @@ class Session:
             except LyraError as exc:
                 if exc.status != 409 or exc.code not in ("stale_lease", "message_final", "lease_closed"):
                     raise
+        self.finish_reply(mid, record)
+
+    def finish_reply(self, mid, record):
         store.ledger_set(self.handle, mid, state="acked", reply=None)
+        if record.get("progress_done_pending"):
+            self.close_progress(mid)
 
     def deliver(self, mid, record):
         key = f"legatus-{self.handle}-{mid}"
@@ -404,7 +409,7 @@ class Session:
                 if attempts < REPLY_ATTEMPTS:
                     raise
                 break
-            store.ledger_set(self.handle, mid, state="acked", reply=None)
+            self.finish_reply(mid, record)
             return
         # A lost response can mean the server accepted the idempotent reply.
         store.ledger_set(self.handle, mid, state="reply_unconfirmed", reply_error="retry_limit")
@@ -419,6 +424,9 @@ class Session:
             except LyraError as exc:
                 logging.getLogger(__name__).warning("No-reply reaction failed for message %s (HTTP %s)", mid, exc.status)
             store.ledger_set(self.handle, mid, state="acked", progress_done_pending=True)
+        self.close_progress(mid)
+
+    def close_progress(self, mid):
         try:
             self.client.progress(mid, "done")
         except LyraError as exc:
@@ -462,13 +470,13 @@ class Session:
                 last_error = self.deliver(mid, rec) or last_error
         return last_error
 
-    async def turn(self, msg):
+    async def _provider_turn(self, msg, policy):
         mid = msg["id"]
         cancelled = self.claim_cancel = self.claim_cancel or threading.Event()
         self.save(phase="working", message_id=mid, last_error=None, stop_reason=None)
         self.summary = Summary(workspace=self.cfg["workspace"], guest=msg["sender"]["kind"] == "guest")
         self.summary.text.header_tag = self.header_tag
-        self.adapter.policy = turn_policy(self.cfg, msg["sender"]["kind"])
+        self.adapter.policy = policy
 
         async def prompt():
             paths = []
@@ -575,6 +583,21 @@ class Session:
         store.ledger_set(self.handle, mid, state="handing", lease_id=lease)
         await asyncio.to_thread(self.client.ack, lease, "delivered")
         store.ledger_set(self.handle, mid, state="handed")
+        await self.turn(msg)
+        return True
+
+    async def turn(self, msg):
+        mid = msg["id"]
+        policy = turn_policy(self.cfg, msg["sender"]["kind"])
+        if policy == "deny_all" and self.cfg.get("enforces_read_permission") is not True:
+            # Deny before reconciliation, attachments or any provider prompt.
+            rec = store.ledger_set(self.handle, mid, state="reply_pending", reply=guest_denial(policy),
+                                   progress_done_pending=True)
+            self.save(phase="reply_pending", message_id=mid, stop_reason="denied", last_error=None)
+            error = await asyncio.to_thread(self.deliver, mid, rec)
+            self.save(phase="idle", message_id=None, last_error=error)
+            return
+        self.claim_cancel = self.claim_cancel or threading.Event()
         # Reconcile after the ack. A clean stop here still owes the sender a reply.
         failures = 0
         while not self.stop.is_set() and not self.claim_cancel.is_set():
@@ -593,10 +616,9 @@ class Session:
             self.save(phase="reply_pending", message_id=mid, stop_reason="cancelled")
             error = await asyncio.to_thread(self.deliver, mid, rec)
             self.save(phase="idle", message_id=None, last_error=error)
-            return True
-        await self.turn(msg)
+            return
+        await self._provider_turn(msg, policy)
         await self.beat(False)
-        return True
 
     async def retry_delay(self, failures):
         try:

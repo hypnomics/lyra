@@ -32,6 +32,11 @@ UNIX_ROOTS = frozenset(('applications', 'bin', 'boot', 'cores', 'dev', 'etc', 'h
                         'snap', 'srv', 'sys', 'system', 'tmp', 'users', 'usr', 'var', 'volumes'))
 
 
+def guest_denial(policy):
+  allowed = 'cannot run tools' if policy == 'deny_all' else 'can only read'
+  return f'Stopped: guest messages {allowed} here. Ask again without that step.'
+
+
 def _posix_roots():
   if os.name == 'posix':
     try:
@@ -460,8 +465,7 @@ class Summary:
     if self.last_denial and (denied_marker or narration_step < self._denial_step):
       tool, policy = self.last_denial
       if self.guest:
-        allowed = 'cannot run tools' if policy == 'deny_all' else 'can only read'
-        ending = f'Stopped: guest messages {allowed} here. Ask again without that step.'
+        ending = guest_denial(policy)
       else:
         action = DENIED_ACTIONS.get(tool, 'that tool action')
         setting = POLICY_LABELS.get(policy, 'current')
