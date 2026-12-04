@@ -78,6 +78,21 @@ class UnitTests(Isolated, unittest.TestCase):
         self.assertEqual(choices.resolve(None, "Max", "hi"), "max")
         self.assertIsNone(choices.resolve("plain", "High", "hi"))
 
+    def test_model_choices_preserve_standalone_ids_across_name_collisions(self):
+        entries = [{"modelId": raw, "name": label} for raw, label in (
+            ("n-high", "Neon (High)"), ("Neon", "Classic"), ("Classic", "Compact"))]
+        def check(order):
+            choices = ModelChoices(order)
+            rows = {m["label"]: m["id"] for m in choices.catalog("n-high")}
+            self.assertEqual(set(rows), {"Neon", "Classic", "Compact"})
+            self.assertEqual((rows["Neon"], rows["Compact"]), ("Neon", "Classic"))
+            for raw, label in (("Neon", "Classic"), ("Classic", "Compact")):
+                self.assertEqual(choices.selection(raw), (rows[label], None))
+                self.assertEqual(choices.resolve(rows[label], None, "n-high"), raw)
+            return rows
+
+        self.assertEqual(check(entries), check(reversed(entries)))
+
     def test_provider_alias_keeps_local_session_identity(self):
         provider = self.definition["providers"].pop("agy")
         self.definition["providers"]["work-profile"] = provider
@@ -927,6 +942,49 @@ class Loopback(Isolated, fixture.ServerCase):
             finally:
                 await worker.adapter.close()
         asyncio.run(verify())
+
+    def check_model_only_restart(self, requested_raw, observed_raw, expected_status):
+        labels = {"solo": "Solo", "n-low": "Neon (Low)", "Neon": "Classic", "Classic": "Compact"}
+        self.model_script("solo", tuple(labels), labels)
+
+        async def verify():
+            previous = self.session()
+            await previous.connect()
+            try:
+                path = f"/api/v1/admin/principals/{self.pid}/model-config"
+                requested, _ = previous.choices.selection(requested_raw)
+                st, result = self.owner_client.call("PUT", path, {"model": requested})
+                self.assertEqual(st, 200, result)
+                rid = result["model_config"]["request_id"]
+                previous.client.model_config_ack(rid, "applying")
+                previous.models._remember(rid, {"status": "applying", "model": requested, "effort": None,
+                                                "started_at": 0})
+            finally:
+                await previous.adapter.close()
+            self.model_script(observed_raw, tuple(labels), labels)
+            restarted = self.session()
+            await restarted.connect()
+            try:
+                status = self.app.presence_view(self.pid)["status"]
+                ack = self.app.model_config_view(self.pid)
+                self.assertEqual(ack["status"], expected_status)
+                self.assertEqual((status["model"], status.get("effort")), restarted.choices.selection(observed_raw))
+                if expected_status == "applied":
+                    self.assertEqual(status["effort"], "Low")
+                    self.assertEqual((ack["applied_model"], ack["applied_effort"]), (status["model"], status["effort"]))
+                    self.assertEqual(restarted.models.ledger()[rid]["effort"], "Low")
+            finally:
+                await restarted.adapter.close()
+
+        asyncio.run(verify())
+        methods = [json.loads(line).get("method") for line in self.trace.read_text(encoding="utf-8").splitlines()]
+        self.assertNotIn("session/set_model", methods)
+
+    def test_observed_effort_is_acknowledged_after_model_only_restart(self):
+        self.check_model_only_restart("n-low", "n-low", "applied")
+
+    def test_colliding_label_cannot_confirm_a_different_model_after_restart(self):
+        self.check_model_only_restart("Neon", "Classic", "failed")
 
     def test_restart_reconciles_replaced_switch_before_prompt(self):
         self.model_script("small", ("small", "medium", "large"))

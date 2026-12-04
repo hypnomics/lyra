@@ -26,9 +26,25 @@ class ModelChoices:
             names[raw] = (match[1] if effort else name, effort)
 
         grouped = {name for name, effort in names.values() if effort is not None}
+        logical_ids = {raw: name if name in grouped else raw for raw, (name, _) in names.items()}
+        reserved = set(logical_ids.values())
+        # A group owns its base name. Allocate aliases for displaced standalone
+        # IDs only after reserving every other model's ID, regardless of order.
+        for raw in sorted(grouped.intersection(names)):
+            name, _ = names[raw]
+            if name in grouped:
+                continue
+            alias = name
+            number = 2
+            while alias in reserved:
+                suffix = f"#{number}"
+                alias = raw[:128 - len(suffix)] + suffix
+                number += 1
+            logical_ids[raw] = alias
+            reserved.add(alias)
+
         for raw, (name, effort) in names.items():
-            # Keep standalone IDs unless the ID is needed for a different named group.
-            model = name if name in grouped or raw in grouped else raw
+            model = logical_ids[raw]
             self.labels.setdefault(model, name)
             self.by_raw[raw] = (model, effort)
             self.variants.setdefault(model, {}).setdefault(effort, raw)

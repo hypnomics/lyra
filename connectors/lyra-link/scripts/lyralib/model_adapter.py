@@ -413,7 +413,7 @@ class ModelControl:
   """
 
   def __init__(self, handle, cfg, discover=discover_catalog, apply=apply_config, clock=time.time, log=None,
-               is_busy=None, turn_lock=None, current_status=None):
+               is_busy=None, turn_lock=None, current_status=None, *, accept_model_labels=True):
     """`is_busy()` reads the live turn state; `turn_lock()` returns activity.turn_lock for the
     owner. Without them (tests, other runtimes) the switch relies on the check-in's busy flag.
     `current_status()` reads the session's model and effort now (the statusline snapshot), used
@@ -425,6 +425,7 @@ class ModelControl:
     self._is_busy = is_busy or (lambda: False)
     self._turn_lock = turn_lock or (lambda: contextlib.nullcontext(activity.Gate(True)))
     self._current_status = current_status or (lambda: None)
+    self._accept_model_labels = accept_model_labels
     self.pending = self._discover(self.cfg)         # reported with the first check-in
     self.sent = None
     self.discovered_at = clock()
@@ -553,12 +554,13 @@ class ModelControl:
       now = None
     current = now if isinstance(now, dict) and now.get('model') else (reported if isinstance(reported, dict) else {})
     names = {model}
-    for catalog in (self.sent, self.pending):
-      entry = next((m for m in (catalog or {}).get('models') or [] if m.get('id') == model), None)
-      if entry:
-        names.add(entry.get('label'))
+    if self._accept_model_labels:
+      for catalog in (self.sent, self.pending):
+        entry = next((m for m in (catalog or {}).get('models') or [] if m.get('id') == model), None)
+        if entry:
+          names.add(entry.get('label'))
     if current.get('model') in names and (effort is None or current.get('effort') == effort):
-      return {'status': 'applied', 'error': None, 'model': model, 'effort': effort}
+      return {'status': 'applied', 'error': None, 'model': model, 'effort': current.get('effort')}
     return {'status': 'failed', 'model': None, 'effort': None, 'error': error}
 
   def _recover(self, client, rid, req, reported, *, superseded=False):
