@@ -517,6 +517,11 @@ class Summary:
     if kind == 'plan':
       states = {'pending': 'pending', 'in_progress': 'active', 'completed': 'done'}
       self.plan = []
+      self._dirty = True
+      # Discard unverified text on arrival so a later command update cannot
+      # release a plan or headline that echoed its arguments.
+      if self.steps.unresolved_commands:
+        return
       for entry in event['entries']:
         if not isinstance(entry, dict) or not isinstance(entry.get('content'), str):
           continue
@@ -528,10 +533,12 @@ class Summary:
           self.plan.append({'state': states[status], 'text': _bounded(line, 200)})
           if len(self.plan) == 4:
             break
-      self._dirty = True
     elif kind == 'activity.notice' or (kind == 'activity.headline' and not self.has_notice):
-      self.has_notice = kind == 'activity.notice'
-      self.headline = self.text.clean(event['text']).strip()[:80]
+      if self.steps.unresolved_commands:
+        self.has_notice, self.headline = False, ''
+      else:
+        self.has_notice = kind == 'activity.notice'
+        self.headline = self.text.clean(event['text']).strip()[:80]
       self._dirty = True
     elif kind == 'message.delta':
       self.chunks.append(event['text'])
@@ -598,21 +605,26 @@ class Summary:
         return None
       self._last, self._sent = now, payload
       return payload
-    # Filter across ACP chunk boundaries before clipping. A cropped path can look relative.
-    snippet = self.headline
+    # Shared text has no call ID. Use the same turn-local evidence as tagged
+    # cards, including after a call that never supplied its command finishes.
+    if self.steps.unresolved_commands:
+      snippet, plan = 'Working', []
+    else:
+      snippet, plan = self.headline, list(self.plan)
     if snippet == '':
       snippet = 'Working'
     if snippet is None:
+      # Filter across ACP chunks before clipping. A cropped path can look relative.
       visible = self._final_progress
       if visible is None:
         visible = self.text.clean(''.join(self.chunks), partial=True)
       snippet = _bounded(visible.strip(), 300, tail=True)
-    payload = {'phase': 'working', 'bullets': list(self.plan)}
+    payload = {'phase': 'working', 'bullets': plan}
     tail = ''
     if snippet:
       payload['summary'] = _bounded(snippet, 200)
       tail = snippet[len(payload['summary']):]
-    slots = 12 - len(self.plan) - bool(tail)
+    slots = 12 - len(plan) - bool(tail)
     for status, label in list(self.tools.values())[-slots:]:
       payload['bullets'].append({'state': 'active' if status == 'active' else 'done',
                                 'text': _bounded(label + (' (failed)' if status == 'failed' else ''), 200)})

@@ -19,7 +19,7 @@ import test_server as fixture
 from legatuslib import attachments, config, host
 from legatuslib.acp import AcpSession
 from legatuslib.connector import LyraError, model_adapter, store
-from legatuslib.events import Summary, ThoughtHeadline, normalize
+from legatuslib.events import ThoughtHeadline, normalize
 from legatuslib.models import ModelChoices
 from legatuslib.session import INTRODUCTION_VERSION, NO_TEXT, REPLY_ATTEMPTS, Session, TRUNCATED
 
@@ -812,13 +812,26 @@ class Loopback(Isolated, fixture.ServerCase):
                     self.assertEqual(packets[-1]["bullets"], [{"state":"done","text":"Ran `grep`"}])
 
     def test_late_command_is_private_in_every_published_packet(self):
+        for flag in (True, False, None):
+            with self.subTest(progress_bullet_tag=flag):
+                self.check_late_command_packets(flag)
+
+    def check_late_command_packets(self, flag):
         msg = self.send("Check the fixture")
         self.claim(self.agent_client, wait=0)
         clock = 0
-        summary = Summary(clock=lambda: clock, workspace=self.workspace, tagged=True)
         thought = ThoughtHeadline()
         packets = []
         original_body = fixture.web.Ctx.body
+        original_checkin = self.app.checkin
+
+        def checkin(*args):
+            result = original_checkin(*args)
+            if flag is None:
+                result.pop("progress_bullet_tag", None)
+            else:
+                result["progress_bullet_tag"] = flag
+            return result
 
         def capture(ctx, *args):
             body = original_body(ctx, *args)
@@ -828,6 +841,7 @@ class Loopback(Isolated, fixture.ServerCase):
 
         def publish(worker, update_type, ident=None, **fields):
             nonlocal clock
+            summary = worker.summary
             update = dict(fields, sessionUpdate=update_type)
             if ident is not None:
                 update["toolCallId"] = ident
@@ -836,12 +850,25 @@ class Loopback(Isolated, fixture.ServerCase):
             clock += 3
             packet = summary.progress()
             if packet:
-                worker.publish_progress(msg["id"], packet["summary"], packet["bullets"])
+                worker.publish_progress(msg["id"], packet.get("summary"), packet["bullets"])
 
         async def run():
-            nonlocal clock
+            nonlocal clock, msg
             worker = self.session()
+            with patch.object(self.app, "checkin", checkin):
+                try:
+                    await worker.connect()
+                finally:
+                    await worker.adapter.close()
+            summary = worker.summary
+            self.assertIs(summary.tagged, flag is True)
+            summary.clock = lambda: clock
             with patch.object(fixture.web.Ctx, "body", capture):
+                publish(worker, "notice", title="Prepare the fixture")
+                publish(worker, "plan", entries=[{"content": "Prepare the input", "status": "pending"}])
+                self.assertEqual(packets[-1]["summary"], "Prepare the fixture")
+                self.assertEqual(packets[-1]["bullets"][0]["text"], "Prepare the input")
+                packets.clear()
                 publish(worker, "tool_call", "late", kind="execute", rawInput={"toolSummary": "Verify OrangeToken"})
                 publish(worker, "notice", title="Verify OrangeToken")
                 publish(worker, "plan", entries=[{"content": "Find OrangeToken", "status": "in_progress"}])
@@ -854,6 +881,7 @@ class Loopback(Isolated, fixture.ServerCase):
                 publish(worker, "agent_thought_chunk", messageId="after", content={
                     "type": "text", "text": "**AfterHeadlineToken**\n"})
                 publish(worker, "plan", entries=[{"content": "AfterPlanToken", "status": "in_progress"}])
+                publish(worker, "agent_message_chunk", content={"type": "text", "text": "PreviewToken "})
                 publish(worker, "tool_call", "tail", kind="search")
                 summary.consume({"kind": "tool.finished", "id": "tail", "ok": True})
                 summary.consume({"kind": "message.final", "text": "Finished."})
@@ -863,21 +891,45 @@ class Loopback(Isolated, fixture.ServerCase):
                 self.assertIsNotNone(final)
                 worker.publish_progress(msg["id"], final["summary"], final["bullets"])
                 worker.close_progress(msg["id"])
+                first_turn = list(packets)
+                packets.clear()
+                msg = self.send("Next turn")
+                self.claim(self.agent_client, wait=0)
+                summary.consume({"kind": "turn.started"})
+                publish(worker, "notice", title="Check the index")
+                publish(worker, "plan", entries=[{"content": "Read the index", "status": "pending"}])
+                publish(worker, "tool_call", "known", kind="execute", rawInput={"command": "grep IndexToken"})
+                worker.close_progress(msg["id"])
+                return first_turn, list(packets)
 
-        asyncio.run(run())
+        packets, next_turn = asyncio.run(run())
+        for packet in (packets[-1], next_turn[-1]):
+            self.assertEqual(packet["phase"], "done")
+            self.assertIsNone(packet.get("summary"))
+            self.assertIsNone(packet.get("bullets"))
+        normal = next_turn[-2]
+        self.assertEqual(normal["summary"], "Check the index")
+        self.assertEqual(normal["bullets"][0]["text"], "Read the index")
         for packet in packets:
-            for token in ("OrangeToken", "UnknownToken", "AfterNoticeToken", "AfterHeadlineToken", "AfterPlanToken"):
+            for token in ("OrangeToken", "UnknownToken", "AfterNoticeToken", "AfterHeadlineToken", "AfterPlanToken",
+                          "Prepare the fixture", "Prepare the input", "PreviewToken"):
                 self.assertNotIn(token, str(packet))
         self.assertEqual(len(packets), 8)
-        self.assertEqual([p["summary"] for p in packets[:3]], ["Working", "Working", "Check the headings"])
         self.assertEqual(packets[0]["bullets"], [{"text": "Ran a command", "state": "active"}])
+        if flag is not True:
+            for packet in packets + next_turn:
+                for row in packet.get("bullets") or ():
+                    self.assertNotIn("tag", row)
+            self.assertTrue(all(p["summary"] == "Working" for p in packets[:-1]))
+            self.assertEqual(packets[1]["bullets"], [{"text": "Ran `grep`", "state": "active"}])
+            self.assertEqual(normal["bullets"][-1], {"text": "Ran `grep`", "state": "active"})
+            return
+        self.assertEqual(normal["bullets"][-1]["tag"], "grep")
+        self.assertEqual([p["summary"] for p in packets[:3]], ["Working", "Working", "Check the headings"])
         self.assertEqual(packets[1]["bullets"], [{"tag": "grep", "text": "Ran a command", "state": "active"}])
         self.assertEqual(packets[2]["bullets"], [{"tag": "grep", "text": "Check the headings", "state": "done"}])
         self.assertEqual(packets[4]["bullets"][-1], {"text": "Ran a command", "state": "done"})
         self.assertEqual(packets[-2]["bullets"][-1], {"tag": "search", "text": "Searched", "state": "done"})
-        self.assertEqual(packets[-1]["phase"], "done")
-        self.assertIsNone(packets[-1].get("summary"))
-        self.assertIsNone(packets[-1].get("bullets"))
 
     def test_headlines_reach_board_without_thought_body_or_command_arguments(self):
         msg = self.send("inspect")
@@ -945,8 +997,9 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual(self.answers(replay), ["Recovered <outside workspace>."])
         view = next(p for p in payloads if p.get("phase") == "working" and p.get("summary"))
         self.assertEqual(view["summary"], "Working")
-        self.assertIn({"state": "active", "text": "Review inside.md and <outside workspace>"}, view["bullets"])
-        self.assertIn({"state": "done", "text": "Permission denied for `execute` (read-only)"}, view["bullets"])
+        # This execute supplied only unstructured input. Its denial cannot
+        # release the earlier plan while the command is still unresolved.
+        self.assertEqual(view["bullets"], [{"state": "done", "text": "Permission denied for `execute` (read-only)"}])
         wire = str(payloads).casefold()
         for secret in (str(self.root), "private-key", "synthetic-login", "imaginary-host", sensitive):
             self.assertNotIn(secret.casefold(), wire)
