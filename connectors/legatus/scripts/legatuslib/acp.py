@@ -130,7 +130,10 @@ class AcpSession:
       raise TransportError('unsupported')
     if self._chunks is not None:
       raise RuntimeError('model switching requires an idle session')
+    connection = self.connection
     await self._control('session/set_model', {'sessionId': self.session_id, 'modelId': model_id})
+    if self.connection is not connection or connection.closed:
+      raise TransportError('model_connection_changed')
     self.models['currentModelId'] = model_id
 
   async def set_config_option(self, config_id, value):
@@ -138,9 +141,12 @@ class AcpSession:
       raise RuntimeError('model switching requires an idle session')
     if not isinstance(value, str):
       raise TypeError('config option value must be a string')
+    connection = self.connection
     category = self._option_category(config_id)
     result = await self._control('session/set_config_option', {
       'sessionId': self.session_id, 'configId': config_id, 'value': value})
+    if self.connection is not connection or connection.closed:
+      raise TransportError('model_connection_changed')
     if isinstance(result, dict) and isinstance(result.get('configOptions'), list):
       self.config_options = list(result['configOptions'])
     if category == 'model':

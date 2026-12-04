@@ -249,6 +249,32 @@ class ModelChoices:
             return (raw, None)
         return model_id, self._canon_for(model_id, _current_value(effort_opt))
 
+    def confirms_absence(self, catalog, config_options, model, effort):
+        """Only a complete model (and, when needed, effort) list establishes removal."""
+        if (catalog.get("partial") or catalog.get("hasMore") or catalog.get("nextCursor")
+                or catalog.get("complete") is False or catalog.get("isComplete") is False):
+            return False
+        current = catalog.get("currentModelId")
+        if self.mode == "set_model":
+            entries = catalog.get("availableModels")
+            return (isinstance(entries, list) and bool(entries) and current in self.by_raw
+                    and len(entries) == len(self.by_raw))
+        model_opt, effort_opt = self._active_options(config_options)
+        rows = (model_opt or {}).get("options")
+        if not isinstance(rows, list) or not rows or not all(_model_from_option(row) for row in rows):
+            return False
+        if self.selection(current, config_options)[0] not in self.variants:
+            return False
+        if model not in self.variants or effort is None:
+            return True
+        for entry in catalog.get("availableModels") or []:
+            if isinstance(entry, dict) and entry.get("modelId") == model:
+                meta = entry.get("_meta")
+                if isinstance(meta, dict) and isinstance(meta.get("reasoningEfforts"), list):
+                    return all(_effort_wire(row) for row in meta["reasoningEfforts"])
+        efforts = (effort_opt or {}).get("options")
+        return isinstance(efforts, list) and bool(efforts) and all(_effort_wire(row) for row in efforts)
+
     def catalog(self, current, config_options=None):
         active_model, active_effort = self.selection(current, config_options)
         return [{"id": model, "label": self.labels[model],
