@@ -34,6 +34,10 @@ INTERRUPTED = "Stopped on request."
 INTRODUCTION_VERSION = 3
 
 
+def transient_board_error(exc):
+    return exc.status in (0, 408, 429) or 500 <= exc.status < 600
+
+
 def turn_policy(cfg, sender_kind):
     levels = ("deny_all", "read_only", "allow_all")
     host = cfg["permission_policy"]
@@ -90,12 +94,15 @@ def join(cfg, invite):
 
 
 class ACPClient(Client):
-    def ack(self, lease_id, outcome, reason=None):
+    def request(self, *args, **kwargs):
         try:
-            return super().ack(lease_id, outcome, reason, timeout=ACK_TIMEOUT)
+            return super().request(*args, **kwargs)
         except (HTTPException, OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-            # A damaged status line, headers or body can follow a committed ack.
-            raise LyraError(0, "unreachable", "Unreadable delivery acknowledgement") from exc
+            # The board may have committed the write before its response broke.
+            raise LyraError(0, "unreachable", "Unreadable board response") from exc
+
+    def ack(self, lease_id, outcome, reason=None):
+        return super().ack(lease_id, outcome, reason, timeout=ACK_TIMEOUT)
 
     def progress(self, message_id, phase, summary=None, bullets=None):
         working = phase == "working"
@@ -133,12 +140,16 @@ class Session:
         self.capabilities = identity.capabilities(cfg, creds.get("capabilities", {}))
         self.progress_bullet_tag = False
         self.state_path = self.directory / "acp-session.json"
-        tag = (store.read_json(self.state_path) or {}).get("header_tag")
+        saved = store.read_json(self.state_path) or {}
+        tag = saved.get("header_tag")
         self.header_tag = None
         if isinstance(tag, str) and re.fullmatch(r"[0-9a-f]{32}", tag):
             config.check_private(self.state_path)
             self.header_tag = tag
         self.identity = [cfg["provider"], cfg["argv"], str(cfg["profile_dir"] or ""), str(cfg["workspace"])]
+        selection = saved.get("selection") if saved.get("identity") == self.identity else None
+        self.selection = selection if isinstance(selection, dict) and isinstance(selection.get("target_id"), str) else None
+        self.selection_pending = False
         self.status_path = self.directory / "status.json"
         previous = store.read_json(self.status_path) or {}
         self.status = dict(phase="starting", message_id=None, model=None, effort=None, last_error=previous.get("last_error"),
@@ -176,17 +187,20 @@ class Session:
 
     def persist_session(self):
         sid = self.adapter.session_id
-        marker = (sid, self.introduction_version, self.header_tag)
+        marker = (sid, self.introduction_version, self.header_tag, self.selection)
         if sid and marker != self.saved_id:
             state = {"id": sid, "identity": self.identity, "introduced": self.introduction_version > 0,
-                     "introduction_version": self.introduction_version, "header_tag": self.header_tag}
+                     "introduction_version": self.introduction_version, "header_tag": self.header_tag,
+                     "selection": self.selection}
             store.atomic_write_bytes(self.state_path, json.dumps(state).encode(), private_acl=True)
             self.saved_id = marker
 
     def on_event(self, event):
         kind = event["kind"]
         if kind == "session.opened":
-            self.choices = ModelChoices(self.adapter.models.get("availableModels") or [])
+            self.selection_pending = True
+            entries = self.adapter.models.get("availableModels")
+            self.choices = ModelChoices(entries if isinstance(entries, list) else [])
             self.context_pct = None
             self.profile_verified_at = None
             saved = store.read_json(self.state_path) or {}
@@ -303,19 +317,25 @@ class Session:
                     task.cancel()
             await asyncio.gather(work, stopping, return_exceptions=True)
 
-    async def apply_model(self, model, effort, *, on_target=None):
-        raw = self.choices.resolve(model, effort, self.adapter.models.get("currentModelId"))
+    async def apply_model(self, model, effort, *, on_target=None, target_id=None):
+        raw = target_id or self.choices.resolve(model, effort, self.adapter.models.get("currentModelId"))
         if raw is None:
             return dict(ok=False, error="unsupported")
         if on_target is not None:
             on_target(raw)
+        self.selection_pending = False
         # Only unfinished, admitted work needs reconciliation during a drain.
         wake = self.cancel_wakeup if self.claim_cancel is not None else self.stop
+        conn = self.adapter.connection
         try:
             await self.while_awake(self.adapter.set_model(raw), wake)
+            if self.adapter.connection is not conn:
+                return dict(ok=False, error="provider connection changed")
         except (asyncio.TimeoutError, TimeoutError):
             # The old child can still complete this RPC. Close and reap it before
             # trusting another model report. The claim loop is awaiting this result.
+            if self.adapter.connection is not conn:
+                return dict(ok=False, error="provider connection changed")
             await self.adapter.close()
             failures = 0
             while await self.retry_delay(failures, wake):
@@ -326,6 +346,9 @@ class Session:
                     failures += 1
                     continue
                 current = self.adapter.models.get("currentModelId")
+                # This replacement is verifying the outstanding switch. It must
+                # not start another restore, even when the provider chose its default.
+                self.selection_pending = False
                 if current != raw or (effort is not None and self.choices.selection(current)[1] != effort):
                     return dict(ok=False, error="model_switch_timeout: replacement did not report the requested model")
                 break
@@ -339,7 +362,40 @@ class Session:
         if self.models is not None:
             self.models.pending = self.catalog()
         selected = self.choices.selection(raw)
+        self.remember_selection(raw)
         return dict(ok=True, model=selected[0], effort=selected[1])
+
+    def remember_selection(self, raw):
+        if raw not in self.choices.by_raw or self.adapter.models.get("currentModelId") != raw:
+            return
+        model, effort = self.choices.selection(raw)
+        self.selection = dict(model=model, effort=effort, target_id=raw)
+        self.persist_session()
+        if self.status.get("model_warning"):
+            self.save(model_warning=None)
+
+    async def restore_selection(self):
+        self.selection_pending = False
+        raw = self.adapter.models.get("currentModelId")
+        if not self.selection:
+            self.remember_selection(raw)
+            return
+        target = self.selection["target_id"]
+        model, effort = self.choices.selection(target)
+        if target not in self.choices.by_raw or effort != self.selection.get("effort"):
+            catalog = self.adapter.models
+            entries = catalog.get("availableModels")
+            complete = (isinstance(entries, list) and bool(entries) and raw in self.choices.by_raw
+                        and len(entries) == len(self.choices.by_raw) and not catalog.get("hasMore")
+                        and not catalog.get("nextCursor") and not catalog.get("partial")
+                        and catalog.get("complete") is not False and catalog.get("isComplete") is not False)
+            self.save(model_warning="saved model unavailable" if complete else "saved model catalog incomplete")
+        elif raw == target:
+            self.remember_selection(raw)
+        else:
+            result = await self.apply_model(model, effort, target_id=target)
+            if not result["ok"]:
+                self.save(model_warning="saved model restore failed")
 
     async def open_adapter(self):
         previous = store.read_json(self.state_path) or {}
@@ -410,17 +466,32 @@ class Session:
         self.catalog_connection = live
         control = answer.get("model_control")
         request = (control or {}).get("request") or {}
+        rid = request.get("request_id")
+        prior = self.models.ledger().get(rid, {}) if rid and self.selection_pending else {}
         await asyncio.to_thread(self.models.after_checkin, self.client, answer, busy,
                                 "model_catalog" in payload, observed, settle_replaced=True)
+        ledger = self.models.ledger()
+        if self.selection_pending and rid and not busy and live is self.adapter.connection:
+            outcome = ledger.get(rid, {}).get("status")
+            if outcome == "failed":
+                self.selection_pending = False
+            elif outcome == "applied" and prior.get("status") == "applying":
+                # Recovery matched this child's raw ID against the interrupted request.
+                self.remember_selection(prior.get("target_id"))
+                self.selection_pending = False
         # A replacement can also arrive while the board is acknowledging its
         # predecessor. Recheck an active directive until the board reports none.
         self.awaiting_reconciliation = bool(request) or any(
-            rec["status"] in ("queued", "applying") for rec in self.models.ledger().values())
+            rec["status"] in ("queued", "applying") for rec in ledger.values())
+        if self.selection_pending and not busy and not self.awaiting_reconciliation and live is not None and not live.closed:
+            await self.restore_selection()
         raw = self.adapter.models.get("currentModelId") if self.adapter.connection else None
         model, effort = self.choices.selection(raw)
         if (model, effort) != (self.status["model"], self.status["effort"]):
             self.save(model=model, effort=effort)
         self.next_beat = time.monotonic() + max(1, min(10, answer.get("checkin_interval_sec", 10)))
+        if raw != observed["target_id"]:
+            self.next_beat = 0
 
     async def interrupt(self, reason="interrupt"):
         if reason == "shutdown":
@@ -483,8 +554,7 @@ class Session:
             body = NO_TEXT
         attempts = record.get("reply_attempts", 0)
         fallback_used = record.get("reply_fallback", False)
-        while attempts < REPLY_ATTEMPTS:
-            attempts += 1
+        while True:
             store.ledger_set(self.handle, mid, state="reply_pending", reply=body,
                              reply_attempts=attempts, reply_fallback=fallback_used)
             try:
@@ -495,9 +565,9 @@ class Session:
                     pending = store.ledger_set(self.handle, mid, state="reply_ack_pending", reply=None)
                     self.ack_accepted_reply(mid, pending)
                     return
-                if exc.status == 401 or (exc.status == 403 and exc.code != "not_member"):
-                    store.ledger_set(self.handle, mid, reply_attempts=attempts - 1)
+                if transient_board_error(exc) or exc.status == 401 or (exc.status == 403 and exc.code != "not_member"):
                     raise
+                attempts += 1
                 size_rejected = exc.status == 413 or (exc.status == 422 and exc.code in
                     ("body_too_long", "body_too_large", "message_too_long"))
                 if size_rejected and attempts < REPLY_ATTEMPTS and not (exc.status == 422 and fallback_used):
@@ -508,18 +578,11 @@ class Session:
                         body = fallback
                         fallback_used = True
                         continue
-                if 400 <= exc.status < 500 and exc.status not in (408, 429):
-                    store.ledger_set(self.handle, mid, state="reply_failed", reply=None,
-                                     reply_status=exc.status, reply_error=exc.code)
-                    return f"reply_failed: message {mid}, {exc.status} {exc.code}"
-                if attempts < REPLY_ATTEMPTS:
-                    raise
-                break
+                store.ledger_set(self.handle, mid, state="reply_failed", reply=None,
+                                 reply_status=exc.status, reply_error=exc.code)
+                return f"reply_failed: message {mid}, {exc.status} {exc.code}"
             self.finish_reply(mid, record)
             return
-        # A lost response can mean the server accepted the idempotent reply.
-        store.ledger_set(self.handle, mid, state="reply_unconfirmed", reply_error="retry_limit")
-        return f"reply_unconfirmed: message {mid}, retry limit reached"
 
     def finish_no_reply(self, mid, record):
         # handle_claim already acknowledged the lease before starting ACP. Both
@@ -583,7 +646,8 @@ class Session:
             if state in ("handing", "handed"):
                 rec = store.ledger_set(self.handle, mid, state="reply_pending",
                                        reply=INTERRUPTED if rec.get("cancel_reason") == "interrupt" else RESTARTED)
-            if rec.get("state") == "reply_pending":
+            if rec.get("state") == "reply_pending" or (state == "reply_unconfirmed" and rec.get("reply") and
+                                                       rec.get("reply_error") == "retry_limit"):
                 last_error = self.deliver(mid, rec) or last_error
         return last_error
 
@@ -638,6 +702,11 @@ class Session:
             if msg.get("attachments") and not cancelled.is_set() and not self.force_due():
                 paths = await asyncio.to_thread(attachments.receive, self.client, self.cfg["workspace"],
                                                 self.handle, msg, cancelled=cancelled)
+            # Downloads may outlive a child. Reconcile its replacement here,
+            # while this claim still owns the turn and before prompt dispatch.
+            conn = self.adapter.connection
+            if conn is None or conn.closed or self.selection_pending:
+                await self.prepare_claim_model()
             if self.force_due():
                 await self.interrupt("shutdown")
             if cancelled.is_set():
@@ -675,7 +744,9 @@ class Session:
                 if now >= self.next_beat:
                     try:
                         await self.beat(True)
-                    except LyraError:
+                    except LyraError as exc:
+                        if exc.status in (401, 403):
+                            raise
                         self.next_beat = now + 3
             self.claim_cancel = None
             error = None
@@ -716,6 +787,11 @@ class Session:
                 raise TransportError("agent_exited")
             if refresh or time.monotonic() >= self.next_beat or conn is not self.catalog_connection or self.awaiting_reconciliation:
                 await self.beat(False)
+            if self.adapter.connection is None or self.adapter.connection.closed:
+                raise TransportError("agent_exited")
+            if self.catalog_connection is not self.adapter.connection:
+                refresh = True
+                continue
             if not self.awaiting_reconciliation:
                 return True
             await self.retry_delay(0, wake)
@@ -757,7 +833,7 @@ class Session:
                 outcome = await asyncio.to_thread(self.confirm_handoff, lease)
                 break
             except LyraError as exc:
-                transient = exc.status in (0, 408, 429) or 500 <= exc.status < 600
+                transient = transient_board_error(exc)
                 once_exhausted = once and not self.stop.is_set() and (exc.status != 0 or failures > 0)
                 if not transient or last_attempt or once_exhausted:
                     raise
@@ -795,27 +871,7 @@ class Session:
             self.save(phase="idle", message_id=None, last_error=error)
             return
         self.claim_cancel = self.claim_cancel or threading.Event()
-        # A planned stop still runs this acknowledged turn, including reconciliation.
-        failures = 0
-        reopen = False
-        while not self.force_due() and not self.claim_cancel.is_set():
-            try:
-                if reopen:
-                    await self.while_awake(self.open_adapter(), self.cancel_wakeup)
-                    reopen = False
-                await self.ready_for_turn(refresh=True)
-                break
-            except (TransportError, RpcError, OSError, asyncio.TimeoutError):
-                await self.adapter.close()
-                reopen = True
-            except LyraError as exc:
-                if self.cancel_reason or self.force_due():
-                    break
-                if exc.status not in (0, 408, 429) and not 500 <= exc.status < 600:
-                    raise
-            if not await self.retry_delay(failures, self.cancel_wakeup):
-                break
-            failures += 1
+        await self.prepare_claim_model()
         if self.force_due():
             await self.interrupt("shutdown")
         if self.cancel_reason:
@@ -833,12 +889,45 @@ class Session:
                 if not self.stop.is_set():
                     raise
 
+    async def prepare_claim_model(self):
+        # A planned stop still runs this acknowledged turn, including reconciliation.
+        failures = 0
+        reopen = False
+        while not self.force_due() and not self.claim_cancel.is_set():
+            try:
+                if reopen:
+                    await self.while_awake(self.open_adapter(), self.cancel_wakeup)
+                    reopen = False
+                await self.ready_for_turn(refresh=True)
+                break
+            except (TransportError, RpcError, OSError, asyncio.TimeoutError):
+                await self.adapter.close()
+                reopen = True
+            except LyraError as exc:
+                if self.cancel_reason or self.force_due():
+                    break
+                if not transient_board_error(exc):
+                    raise
+            if not await self.retry_delay(failures, self.cancel_wakeup):
+                break
+            failures += 1
+
     async def retry_delay(self, failures, wake=None):
         try:
             await asyncio.wait_for((wake or self.stop).wait(), timeout=(1, 2, 4, 30)[min(failures, 3)])
         except (asyncio.TimeoutError, TimeoutError):
             return True
         return False
+
+    async def disconnect(self):
+        await self.adapter.close()
+        if self.catalog_connection is not None:
+            self.catalog_connection = None
+            try:
+                async with self.presence_lock:
+                    await asyncio.to_thread(self.client.checkin, self.presence(False, False))
+            except LyraError:
+                pass
 
     async def run(self, once=False):
         try:
@@ -853,7 +942,11 @@ class Session:
                     recovery_error = await asyncio.to_thread(self.recover)
                     if recovery_error:
                         self.save(last_error=recovery_error)
-                    await self.connect(recovery_error)
+                    if self.adapter.connection is None:
+                        await self.connect(recovery_error)
+                    else:
+                        await self.beat(False)
+                        self.save(phase="idle", message_id=None, last_error=recovery_error)
                     while not self.stop.is_set():
                         handled = await self.step(once)
                         if handled:
@@ -863,23 +956,19 @@ class Session:
                                 self.save(last_error=recovery_error)
                                 return False
                             return not handled or self.status["last_error"] is None
-                except (RpcError, TransportError, LyraError, asyncio.TimeoutError, TimeoutError,
+                except LyraError as exc:
+                    self.save(phase="board unavailable", last_error=exc.code)
+                    if once or self.stop.is_set() or exc.status in (401, 403):
+                        return False
+                except (RpcError, TransportError, asyncio.TimeoutError, TimeoutError,
                         OSError, ValueError, KeyError) as exc:
                     self.save(phase="offline", last_error=getattr(exc, "kind", type(exc).__name__), message_id=None)
-                    if once or self.stop.is_set() or isinstance(exc, LyraError) and exc.status in (401, 403):
+                    if once or self.stop.is_set():
                         return False
-                finally:
-                    await self.adapter.close()
-                    if self.catalog_connection is not None:
-                        # Only announce a detach for an instance the board accepted.
-                        self.catalog_connection = None
-                        try:
-                            async with self.presence_lock:
-                                await asyncio.to_thread(self.client.checkin, self.presence(False, False))
-                        except LyraError:
-                            pass
+                    await self.disconnect()
                 if await self.retry_delay(failures):
                     failures += 1
         finally:
+            await self.disconnect()
             self.save(phase="stopped", message_id=None)
         return True

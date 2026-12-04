@@ -107,7 +107,10 @@ class AcpSession:
       raise TransportError('unsupported')
     if self._chunks is not None:
       raise RuntimeError('model switching requires an idle session')
+    connection = self.connection
     await self._control('session/set_model', {'sessionId': self.session_id, 'modelId': model_id})
+    if self.connection is not connection or connection.closed:
+      raise TransportError('model_connection_changed')
     self.models['currentModelId'] = model_id
 
   def _request(self, method, params):
