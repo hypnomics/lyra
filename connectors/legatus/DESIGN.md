@@ -522,7 +522,7 @@ iv. Otherwise, the §14.1 label without the tag ("Ran a command", "Read a file")
 
 - it contains a path that is not workspace-relative;
 - it contains shell metacharacters (`|`, `;`, `&`, `$`, `<`, `>`, a backtick), or a token starting with `-`;
-- it contains the raw command line, or any argument token of it longer than 3 characters;
+- it contains a sensitive value or host detail that §17.8.1 cannot redact (this replaced the earlier rule that rejected any argument token longer than 3 characters);
 - it is empty or longer than 80 characters after trimming.
 
 Raw arguments, tool output, file contents and paths outside the workspace never leave the host.
@@ -537,6 +537,8 @@ iii. the active plan entry;
 iv. the latest step abstract that came from source i, ii or iii.
 
 It falls back to "Working" only when none of these exist.
+
+§17.8.3 replaces this order.
 
 ### 17.5 Collapse repeats
 
@@ -556,6 +558,61 @@ It falls back to "Working" only when none of these exist.
 - Repeats collapse with a count.
 - Guest turns carry no tag, no abstract, no program name and no headline.
 - The header order in §17.4.
+
+### 17.8 Wave 1f: readable abstracts and a live header (Owner #8680, #8682, #8683, via Gem #8685)
+
+This is local string work only: no extra model call and no added provider latency.
+
+#### 17.8.1 Redact, don't block
+
+Ordinary words shared with the command (`pool`, `quota`, `status`, `test`) no longer reject an abstract. The other §17.3 rules stay: outside paths, shell metacharacters, a token starting with `-`, and the 80-character cap.
+
+- **What the filter keeps from each command line**, for the rest of the turn, is only its sensitive values:
+  - the value after a flag whose name contains `token`, `secret`, `password`, `passwd`, `key`, `auth` or `credential`;
+  - the value of an environment assignment whose name contains the same words, such as `GH_TOKEN=…`;
+  - the value of an `Authorization` header;
+  - any token of 20 or more characters from the base64 or hex alphabet that has both letters and digits.
+- **Always redacted, from any source:**
+  - those values;
+  - the local host name and user name;
+  - URLs, `user@host` and IP addresses;
+  - host-shaped words, meaning two or more dots and an alphabetic last label (such as `api.example.com`), unless the word names an existing workspace path;
+  - paths outside the workspace.
+- Redaction replaces the span with `…`. If fewer than two words remain afterwards, the next source is tried.
+- **A parse failure stays local to its call.** A command that `shlex` cannot split, such as a multi-line one, is still scanned for sensitive values with the plain word pattern. That call gets no §17.8.2 label. Later calls in the turn are unaffected, because there is no turn-wide opaque state.
+- The sensitive set holds at most 2048 values per turn. On overflow, the turn's remaining abstracts use the §14.1 labels.
+
+#### 17.8.2 A command label when there is no intent
+
+For an `execute` step with no usable intent, source iv becomes "Ran <program> <subcommand> <target>" on owner and teammate turns. Examples: "Ran git status", "Ran python3 test_legatus.py".
+- **program:** as for the tag (§17.2).
+- **subcommand:** the first argument, if it is a plain word (`[a-z][a-z0-9_-]{0,23}`), not a flag, and not sensitive.
+- **target:** the first argument that names a workspace-relative path, shown relative, up to 40 characters.
+- Nothing else is shown: no flag values, no environment assignments, no URLs, hosts or outside paths. The label passes §17.8.1 and the 80-character cap.
+- Only the derived label is stored on the step, never the command line.
+- Guests keep "Ran a command" (§17.6).
+
+#### 17.8.3 The header follows the live step
+
+The summary line uses the first of these that is available:
+
+i. the newest **active** step's abstract or §17.8.2 label, but not a bare §14.1 label;
+ii. the thought headline;
+iii. an ACP `notice` title;
+iv. the active plan entry;
+v. "Thinking" when the provider's latest update was a thought, otherwise "Working".
+
+A finished step never becomes the header. Guests keep "Working".
+
+#### 17.8.4 Tests
+
+- **Shared words pass:** a `toolSummary` of "Check pool quota status" for `legatus pool quota --status` is shown unchanged.
+- **Secrets are redacted:** a value passed as `--token X`, `GH_TOKEN=X` or in an `Authorization` header is redacted from a later summary in the same turn.
+- **Host details are redacted:** host name, user name, URL, `user@host`, IP address and outside path.
+- **A parse failure stays local:** after a multi-line command that `shlex` cannot split, the next call's summary is intact.
+- **Command labels:** with no intent, the label is "Ran git status". A secret flag value or outside path never appears. Guests get "Ran a command".
+- **The owner's case:** one `read`, then five commands with summaries. The header follows each active command and never shows the finished `read`. After all finish, it is the thought headline or "Working".
+- **No new calls:** no extra provider or network call (count them on a patched transport).
 
 ## 18. Grok provider (Task #125, Demis #7870, #7906, #7944)
 
