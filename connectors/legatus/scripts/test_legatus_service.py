@@ -245,7 +245,9 @@ class LegacyLayout(common.Isolated, unittest.TestCase):
     def test_doctor_reports_migration_or_collision_without_writing(self):
         from legatuslib import config, identity, layout
 
-        handle = self.definition["sessions"][0]["handle"]
+        handle = "alpha"
+        self.definition["sessions"][0]["handle"] = handle
+        self.save_config()
         server = self.definition["server"]
         old = config.private_directory(self.state / handle)
         cli = config.private_directory(self.state / "roots" / handle)
@@ -283,6 +285,7 @@ class LegacyLayout(common.Isolated, unittest.TestCase):
             self.assertIn(f"OK\t{handle}\tCLI root and marker", note)
             dest = config.private_directory(self.state / "sessions" / handle)
             identity.private_json(dest / "ledger.json", {"copy": "new"})
+            identity.private_json(dest.parent / "ledger.json", {"copy": "legacy sessions handle"})
             failure = doctor(1)
             self.assertIn(f"FAIL\thost\tsession layout\tboth old and new state exist for {handle}", failure)
 
@@ -402,6 +405,17 @@ with patch("legatuslib.health.process_commands", return_value=[]):
             self.assertEqual(changed.returncode, 1, changed.stdout + changed.stderr)
             failures = [line for line in changed.stdout.splitlines() if line.startswith("FAIL\t")]
             self.assertEqual(failures, ["FAIL\thost\trelease trees\tinstalled lyra-link tree mismatch"])
+            probe.write_bytes(b"fixture\n")
+            old = health.config.private_directory(self.state / handle)
+            sessions = self.state / "sessions"
+            common.store.write_json(old / "ledger.json", {"copy": "old"})
+            common.store.write_json(sessions / "ledger.json", {"copy": "legacy sessions handle"})
+            evidence = [old / "ledger.json", sessions / "ledger.json", sessions / handle / "credentials.json"]
+            before = [path.read_bytes() for path in evidence]
+            duplicate = doctor()
+            self.assertEqual(duplicate.returncode, 1, duplicate.stdout + duplicate.stderr)
+            self.assertIn(f"FAIL\thost\tsession layout\tboth old and new state exist for {handle}", duplicate.stdout)
+            self.assertEqual([path.read_bytes() for path in evidence], before)
         finally:
             if proc.poll() is None:
                 self.cli("stop", check=False)

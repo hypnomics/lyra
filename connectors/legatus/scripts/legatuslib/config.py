@@ -91,6 +91,8 @@ def read_host():
 
 
 def validate(cfg, *, allow_empty=False):
+    from .layout import session_handle
+
     server = check_url(cfg["server"])
     policy = cfg.get("permission_policy", "read_only")
     teammate_policy = cfg.get("teammate_policy", "allow_all")
@@ -100,7 +102,7 @@ def validate(cfg, *, allow_empty=False):
     roots = [Path(p).expanduser().resolve(strict=True) for p in cfg["workspaces"]]
     sessions = {}
     for row in cfg["sessions"]:
-        handle = store.memory_handle(row["handle"])
+        handle = session_handle(row["handle"])
         if handle in sessions:
             raise ValueError("duplicate session handle")
         workspace = local_path(row["workspace"]).resolve(strict=True)

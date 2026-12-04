@@ -3,7 +3,7 @@ import json
 import os
 from pathlib import Path
 
-from . import config
+from . import config, layout
 from .connector import Client, LyraError, store
 
 
@@ -63,7 +63,7 @@ def source_identity(handle, source):
 
 
 def adopt(cfg, source, ca_bundle=None, *, existing_ok=False):
-    handle = cfg["handle"]
+    handle = layout.session_handle(cfg["handle"])
     dest = store.creds_path(handle)
     if os.path.lexists(dest) and not existing_ok:
         raise ValueError("this handle already has credentials")

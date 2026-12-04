@@ -253,12 +253,51 @@ class Roster(Isolated, unittest.TestCase):
         self.assertEqual(store.read_json(dest / "ledger.json"), {"inflight": "handed"})
         self.assertEqual(store.read_json(dest / "model_control.json")["req"]["result_path"], str(dest / "switch/x.json"))
 
-    def test_legacy_handle_named_sessions_can_move_into_the_new_layout(self):
+    def test_legacy_state_with_reserved_name_is_left_in_place(self):
         root = config.private_directory(self.state)
         old = config.private_directory(root / "sessions")
         identity.private_json(old / "ledger.json", {"kept": True})
-        config.load(migrate=True)
-        self.assertEqual(store.read_json(root / "sessions/sessions/ledger.json"), {"kept": True})
+        with self.assertRaisesRegex(ValueError, "reserved Legatus session handle: sessions"):
+            config.load(migrate=True)
+        self.assertEqual(store.read_json(old / "ledger.json"), {"kept": True})
+        self.assertFalse((old / "sessions").exists())
+        self.assertFalse((root / "host.lock").exists())
+
+    def test_roster_and_enrollment_refuse_reserved_handles(self):
+        original = self.cfg.read_bytes()
+        row = self.definition["sessions"][0]
+        for name in ("roots", "release", "sessions"):
+            with self.subTest(handle=name):
+                doc = {**self.definition, "sessions": [dict(row, handle="cli"), dict(row, handle=name)]}
+                reason = f"reserved Legatus session handle: {name}"
+                with self.assertRaisesRegex(ValueError, reason):
+                    config.validate(doc)
+                for command in (("add", name), ("adopt", name, "--from", str(self.root / "unused"))):
+                    result = self.cli(*command, check=False)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(reason, result.stderr)
+        self.assertEqual(self.cfg.read_bytes(), original)
+        self.assertFalse(self.state.exists())
+
+    def test_only_matching_marked_cli_roots_are_migrated(self):
+        root = config.private_directory(self.state)
+        results = config.private_directory(root / "roots" / "switch") / "result.json"
+        identity.private_json(results, {"model": "saved"})
+        cli = config.private_directory(root / "roots" / "cli")
+        marker = cli / store.LEGATUS_MARKER
+        identity.private_json(marker, {"handle": "switch"})
+        with self.assertRaisesRegex(ValueError, "CLI marker does not match cli"):
+            layout.prepare(root, ["switch", "cli"], migrate=True)
+        self.assertFalse((root / "sessions").exists())
+        identity.private_json(marker, {"handle": "cli"})
+        before = results.stat()
+        self.assertEqual(layout.check(root, ["switch", "cli"]), {"cli": (None, cli)})
+        layout.prepare(root, ["switch", "cli"], migrate=True)
+        self.assertEqual(store.read_json(root / "sessions/cli/cli" / store.LEGATUS_MARKER), {"handle": "cli"})
+        self.assertFalse((root / "sessions/switch").exists())
+        self.assertEqual(store.read_json(results), {"model": "saved"})
+        self.assertEqual((results.stat().st_mode, results.stat().st_mtime_ns),
+                         (before.st_mode, before.st_mtime_ns))
 
     def test_staged_cli_collision_is_detected_before_migration(self):
         handle = "agy-test"

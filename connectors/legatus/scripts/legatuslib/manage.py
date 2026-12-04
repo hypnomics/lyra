@@ -57,7 +57,7 @@ def bootstrap(args, handle):
 
 
 def add(root, args):
-    h = store.memory_handle(args.handle)
+    h = layout.session_handle(args.handle)
     doc = config.read_host() if config.config_path().exists() else bootstrap(args, h)
     if args.server and check_url(args.server) != check_url(doc["server"]):
         raise ValueError("server differs from host configuration")
@@ -174,6 +174,7 @@ def remove_row(doc, h):
 
 
 def enroll(args, join):
+    layout.session_handle(args.handle)
     root = config.private_directory(config.state_dir())
     with host.exclusive(root / "manage.lock"):
         _, rows = config.load(migrate=True)
@@ -196,6 +197,7 @@ def run(args):
                              source=args.source, tag=args.tag, tree=args.tree)
         print(f"Active {pin['tag']} {pin['tree']}\nLauncher: {root / 'legatus.py'}")
     else:
+        layout.session_handle(args.handle)
         config.private_directory(root)
         with host.exclusive(root / "manage.lock"):
             if args.command == "add":
