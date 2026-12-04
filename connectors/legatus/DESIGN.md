@@ -457,7 +457,9 @@ Status: contract draft by deni for Task #91, open to co-design by Gem and Claude
   - A second signal or the drain timeout interrupts what is left. Each such turn replies "The host restarted before the turn could finish. Please send it again.", the same sentence that crash recovery uses.
   - **The first outcome wins:** once a turn's reply or no-reply is decided and recorded, a later signal or timeout never replaces it. The recorded outcome is delivered idempotently, and again at the next start if the board was unavailable.
   - "Stopped on request." stays reserved for a requested interrupt (§18.4). A host stop is never reported as one.
-  - Generated service files allow the drain: systemd `TimeoutStopSec` and launchd `ExitTimeOut` are `drain_seconds` plus 30.
+  - Generated service files allow the drain: systemd `TimeoutStopSec` and launchd `ExitTimeOut` are `drain_seconds` plus 30. (John #8389)
+    - When moving from a release with the older service definition, upgrade while idle and run `legatus service install` once to refresh the existing unit or LaunchAgent. Repeat after changing the host's `drain_seconds`.
+    - On Windows, the managed restart requests a cooperative stop and waits for the scheduled task to exit. Use `legatus stop` for a planned shutdown of the log-on task.
   - Tests: a stop during a turn lets it finish and posts its real reply; a stop between the ack and the prompt still runs the turn; the timeout and a second signal post the restart sentence; no new claim starts while draining; a lease returned after the deadline is not acked.
   - **Two handles, one drain:** one finishes normally and the other reaches the deadline. After the restart, each message has exactly one outcome, no provider prompt repeats, and no reply is posted twice. The service stop timeout leaves room for cleanup only; it never extends the drain.
 
