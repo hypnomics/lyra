@@ -30,13 +30,15 @@ def main(argv=None):
             return roster_commands.run(args)
         if args.command in ("adopt", "join"):
             return roster_commands.enroll(args, session.join)
-        if args.command == "status" and not config.config_path().exists():
+        if args.command in ("interrupt", "stop"):
+            # The running host can still own a worker removed from host.json.
+            root = config.state_dir()
+            config.check_private(root, directory=True)
+            handle = store.memory_handle(args.handle) if args.command == "interrupt" else None
+        elif args.command == "status" and not config.config_path().exists():
             root, configs = config.state_dir(), {}
         else:
             root, configs = config.load(migrate=args.command == "run", allow_empty=args.command == "status")
-        handle = getattr(args, "handle", None)
-        if handle and handle not in configs:
-            raise ValueError("unknown session handle")
         if args.command == "run":
             return 0 if asyncio.run(host.run(root, configs, args.once)) else 1
         elif args.command == "status":

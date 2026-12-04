@@ -1,10 +1,12 @@
 import json
+import os
 import subprocess
 import sys
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from test_legatus_host import Isolated, fixture
+import legatus
 from legatuslib import config, host, identity, manage, release
 from legatuslib.connector import store
 
@@ -85,6 +87,26 @@ class Releases(Isolated, unittest.TestCase):
         self.assertNotIn("before_restart", release.read_pointers(self.state))
         self.assertEqual(self.launch(), "v2")
 
+    def test_interrupted_commit_preserves_already_serving_activation(self):
+        self.install()
+        def started():
+            pending = release.read_pointers(self.state)
+            identity.private_json(self.state / "serving.json", {
+                "activation": pending["activation"], "tree": self.v2, "pid": os.getpid()
+            })
+            raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            release.change(self.state, upgrade=True, source=self.repo, tag="v2", tree=self.v2, restart=started)
+        pending = release.read_pointers(self.state)
+        self.assertTrue(release.is_serving(self.state, pending))
+        restart = Mock()
+        release.change(self.state, upgrade=True, source=self.repo, tag="v2", tree=self.v2, restart=restart)
+        restart.assert_not_called()
+        final = release.read_pointers(self.state)
+        self.assertEqual(final["activation"], pending["activation"])
+        self.assertNotIn("before_restart", final)
+        self.assertEqual(self.launch(), "v2")
+
 
 class Roster(Isolated, unittest.TestCase):
     def test_empty_roster_can_be_listed_but_cannot_start_a_host(self):
@@ -92,6 +114,11 @@ class Roster(Isolated, unittest.TestCase):
         self.cli("remove", "agy-test")
         self.assertEqual(self.cli("list").stdout, self.cli("status").stdout)
         self.assertIn("no configured sessions", self.cli("run", "--once", check=False).stderr)
+        with patch.object(config, "load", side_effect=AssertionError("control read the roster")), \
+             patch.object(host, "request", return_value={"ok": True}) as control:
+            self.assertEqual(legatus.main(["interrupt", "agy-test"]), 0)
+            self.assertEqual(legatus.main(["stop"]), 0)
+        self.assertEqual(control.call_args_list, [call(self.state, "interrupt", "agy-test"), call(self.state, "stop", None)])
 
     def test_list_uses_the_status_table(self):
         self.assertEqual(self.cli("list").stdout, self.cli("status").stdout)

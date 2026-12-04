@@ -236,10 +236,11 @@ def write_pointers(root, pointers):
 def finish_restart(root, pending, restart):
     original = pending["before_restart"]
     try:
-        if restart is None:
-            restart_service(root, pending)
-        else:
-            restart()
+        if not is_serving(root, pending):
+            if restart is None:
+                restart_service(root, pending)
+            else:
+                restart()
     except Exception as exc:
         write_pointers(root, original)
         if pending["was_serving"] and not is_serving(root, original):
