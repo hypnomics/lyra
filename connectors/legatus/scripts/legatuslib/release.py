@@ -18,9 +18,12 @@ from .host import exclusive
 
 
 COMPONENTS = ("legatus", "lyra-link")
+PROTOCOL_FILE = "connectors/legatus/RELEASE_PROTOCOL"
+MANAGER_FILE = "connectors/legatus/scripts/legatuslib/release.py"
 HEX = re.compile(r"[0-9a-f]{40}")
 TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 LAUNCHER = '''#!/usr/bin/env python3
+# legatus-managed-launcher
 import json, os, runpy, sys
 from pathlib import Path
 root = Path(__file__).resolve().parent
@@ -39,12 +42,34 @@ runpy.run_path(str(script), run_name="__main__", init_globals={"_legatus_selecti
 '''
 
 
+def launcher_needs_update(path):
+    if not os.path.lexists(path):
+        return True
+    config.check_private(path)  # must be an owner-only regular file, never a link
+    if path.resolve() != path:
+        raise ValueError("redirected stable launcher")
+    expected = LAUNCHER.encode()
+    with path.open("rb") as stream:
+        header = stream.readline(256)
+        if header.startswith(b"#!"):
+            header = stream.readline(256)
+        if header.rstrip(b"\r\n") != b"# legatus-managed-launcher":
+            raise ValueError("stable launcher path is already occupied")
+        stream.seek(0)
+        return stream.read(len(expected) + 1) != expected
+
+
 def valid_tag(tag):
     if not isinstance(tag, str) or not TAG.fullmatch(tag) or tag.endswith(".") or Path(tag).is_reserved():
         raise ValueError("expected a single portable release tag")
     if tag.casefold() == "active.json":
         raise ValueError("reserved release tag")
     return tag
+
+
+def check_protocol(tag, value):
+    if not re.fullmatch(rb"[0-9]+(?:\r?\n)?", value) or not value.rstrip(b"\r\n").lstrip(b"0"):
+        raise ValueError(f"release {tag} requires RELEASE_PROTOCOL of at least 1")
 
 
 def git(source, *args, data=None):
@@ -112,6 +137,9 @@ def verify_at(path, pin):
             raise ValueError(f"installed {component} tree mismatch")
     if not (path / "connectors/legatus/scripts/legatus.py").is_file():
         raise ValueError("missing Legatus entry point")
+    if not (path / MANAGER_FILE).is_file() or not (path / PROTOCOL_FILE).is_file():
+        raise ValueError(f"release {pin['tag']} lacks the Wave 2 manager or RELEASE_PROTOCOL")
+    check_protocol(pin["tag"], (path / PROTOCOL_FILE).read_bytes())
     return pin
 
 
@@ -201,7 +229,7 @@ def export_connectors(source, tree, staged, executable):
             target.chmod(0o755)
 
 
-def stage(source, tag, tree, parent):
+def check_source(source, tag, tree):
     valid_tag(tag)
     if not isinstance(tree, str) or not HEX.fullmatch(tree):
         raise ValueError("--tree requires the full published Git tree ID")
@@ -209,6 +237,14 @@ def stage(source, tag, tree, parent):
     actual = git(source, "rev-parse", "--verify", ref + "^{tree}").decode().strip()
     if actual != tree:
         raise ValueError("tag tree differs from the published pin")
+    for name in (MANAGER_FILE, PROTOCOL_FILE):
+        entry = git(source, "ls-tree", tree, "--", name)
+        if not entry.startswith((b"100644 blob ", b"100755 blob ")):
+            raise ValueError(f"release {tag} lacks a regular {name}")
+    check_protocol(tag, git(source, "cat-file", "blob", tree + ":" + PROTOCOL_FILE))
+
+
+def stage(source, tag, tree, parent):
     pin = {"tag": tag, "tree": tree, "executable": []}
     for key, refspec in (("root_proof", tree), ("connectors_proof", tree + ":connectors")):
         pin[key] = base64.b64encode(git(source, "cat-file", "tree", refspec)).decode("ascii")
@@ -272,8 +308,17 @@ def finish_restart(root, pending, restart):
 
 def change(root, *, upgrade, rollback=False, source=None, tag=None, tree=None, restart=None):
     from . import layout
+    if rollback:
+        if not upgrade or any((source, tag, tree)):
+            raise ValueError("rollback requires no source or pins")
+    else:
+        if not all((source, tag, tree)):
+            raise ValueError("supply --from, --tag and --tree")
+        check_source(source, tag, tree)
     config.private_directory(root)
     with exclusive(root / "manage.lock"):
+        launcher = root / "legatus.py"
+        update_launcher = launcher_needs_update(launcher)
         if layout.is_old_session(root / "release"):
             doc = config.read_host() if config.config_path().exists() else {"sessions": []}
             layout.prepare(root, [row["handle"] for row in doc["sessions"]], migrate=True)
@@ -290,13 +335,11 @@ def change(root, *, upgrade, rollback=False, source=None, tag=None, tree=None, r
         if upgrade and not active:
             raise ValueError("no active release to upgrade")
         if rollback:
-            if not upgrade or any((source, tag, tree)) or not state.get("previous"):
+            if not state.get("previous"):
                 raise ValueError("rollback requires a previous release and no source or pins")
             pin = state["previous"]
             verify_at(parent / valid_tag(pin["tag"]), pin)
         else:
-            if not all((source, tag, tree)):
-                raise ValueError("supply --from, --tag and --tree")
             if active and not upgrade and (active["tag"], active["tree"]) != (tag, tree):
                 raise ValueError("use upgrade to change an installed release")
             if active and active["tag"] == tag and active["tree"] != tree:
@@ -304,10 +347,7 @@ def change(root, *, upgrade, rollback=False, source=None, tag=None, tree=None, r
             pin = stage(source, tag, tree, parent)
         doc = config.read_host() if config.config_path().exists() else {"sessions": []}
         layout.prepare(root, [row["handle"] for row in doc["sessions"]], migrate=True)
-        launcher = root / "legatus.py"
-        if launcher.is_symlink() or (launcher.exists() and launcher.read_bytes() != LAUNCHER.encode()):
-            raise ValueError("stable launcher path is already occupied")
-        if not launcher.exists():
+        if update_launcher:
             store.atomic_write_bytes(launcher, LAUNCHER.encode(), mode=0o700, private_acl=True)
         if pin == active:
             return pin
