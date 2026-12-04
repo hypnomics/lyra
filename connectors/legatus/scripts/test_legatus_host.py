@@ -598,7 +598,8 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual(record["state"], "acked")
         self.assertTrue(record["lease_id"])
         self.assertEqual(self.app.message_view(mid)["state"], "delivered")
-        self.assertEqual(self.answers(msg), ["Stopped on request."])
+        shutdown_reply = "The host restarted before the turn could finish. Please send it again."
+        self.assertEqual(self.answers(msg), [shutdown_reply])
         self.assertEqual(self.prompt_count(), 0)
 
         # Exercise server-side expiry before recovery. No spare attempt remains.
@@ -606,7 +607,7 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertIsNone(self.claim(self.agent_client)["message"])
         self.cli("run", "--once")
         self.cli("run", "--once")
-        self.assertEqual(self.answers(msg), ["Stopped on request."])
+        self.assertEqual(self.answers(msg), [shutdown_reply])
         self.assertEqual(self.app.message_view(mid)["state"], "delivered")
         self.assertEqual(store.ledger_get(self.h, mid)["state"], "acked")
         self.assertEqual(self.prompt_count(), 0)
@@ -690,7 +691,7 @@ class Loopback(Isolated, fixture.ServerCase):
         self.cli("stop")
         self.assertEqual(proc.wait(timeout=22), 0)
         self.assertEqual(self.app.recipient_modes(self.pid), ["queue"])
-        self.assertEqual(self.answers(normal), ["Stopped on request."])
+        self.assertEqual(self.answers(normal), ["The host restarted before the turn could finish. Please send it again."])
         self.assertEqual(self.prompt_count(), 3)
 
     def test_prompt_identity_once_per_session_and_guest_envelope(self):
@@ -1100,7 +1101,7 @@ class Loopback(Isolated, fixture.ServerCase):
         self.wait_for(lambda: (self.app.message_view(fresh["id"]).get("progress") or {}).get("phase") == "working")
         self.cli("stop")
         self.assertEqual(proc.wait(timeout=22), 0)
-        self.assertEqual(self.answers(fresh), ["Stopped on request."])
+        self.assertEqual(self.answers(fresh), ["The host restarted before the turn could finish. Please send it again."])
         trace = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines()]
         methods = [m.get("method") for m in trace]
         self.assertLess(methods.index("session/cancel"), methods.index("session/set_model"))
@@ -2085,6 +2086,114 @@ class Loopback(Isolated, fixture.ServerCase):
                 await first.adapter.close()
                 await second.adapter.close()
         asyncio.run(verify())
+
+    def test_cancel_causes_for_interrupt_and_shutdown_during_and_before_prompt(self):
+        shutdown_reply = "The host restarted before the turn could finish. Please send it again."
+
+        # 1 & 2: During an active turn (interrupt vs forced host shutdown).
+        for action, expected in (("interrupt", "Stopped on request."), ("shutdown", shutdown_reply)):
+            with self.subTest(phase="during_turn", action=action):
+                self.fake([{"update": {"sessionUpdate": "plan", "entries": []}}, {"wait_cancel": True}])
+                msg = self.send(f"active-{action}")
+                async def run_during():
+                    runner = asyncio.create_task(host.run(*config.load()))
+                    try:
+                        await asyncio.to_thread(self.wait_for, lambda:
+                            (self.app.message_view(msg["id"]).get("progress") or {}).get("phase") == "working")
+                        if action == "interrupt":
+                            self.assertEqual(await asyncio.to_thread(host.request, self.state, "interrupt", self.h),
+                                             {"ok": True})
+                            await asyncio.to_thread(self.wait_for, lambda: self.answers(msg))
+                        else:
+                            await asyncio.to_thread(host.request, self.state, "stop")
+                            await asyncio.wait_for(runner, 22)
+                    finally:
+                        if not runner.done():
+                            await asyncio.to_thread(host.request, self.state, "stop")
+                            await asyncio.wait_for(runner, 22)
+                asyncio.run(run_during())
+                self.assertEqual(self.answers(msg), [expected])
+                self.assertEqual(store.read_json(self.state / "sessions" / self.h / "status.json")["stop_reason"],
+                                 "cancelled")
+
+        # 3 & 4: Before prompt dispatch (during post-claim reconciliation and during attachment download).
+        prompts_before = self.prompt_count()
+        for action, expected in (("interrupt", "Stopped on request."), ("shutdown", shutdown_reply)):
+            with self.subTest(phase="before_prompt_reconciliation", action=action):
+                msg = self.send(f"reconcile-{action}")
+                async def run_reconcile():
+                    worker = self.session()
+                    await worker.connect()
+                    entered = asyncio.Event()
+                    original_ready = worker.ready_for_turn
+
+                    async def stalled_ready(refresh=False):
+                        if not refresh:
+                            return await original_ready(refresh=False)
+                        entered.set()
+                        while not worker.stop.is_set() and not (worker.claim_cancel and worker.claim_cancel.is_set()):
+                            await asyncio.sleep(0.01)
+                        return False
+
+                    try:
+                        with patch.object(worker, "ready_for_turn", side_effect=stalled_ready):
+                            turn_task = asyncio.create_task(worker.step(once=True))
+                            await asyncio.wait_for(entered.wait(), 6)
+                            if action == "interrupt":
+                                self.assertTrue(await worker.interrupt())
+                            else:
+                                worker.stop.set()
+                            self.assertTrue(await asyncio.wait_for(turn_task, 6))
+                    finally:
+                        await worker.adapter.close()
+                asyncio.run(run_reconcile())
+                self.assertEqual(self.answers(msg), [expected])
+                self.assertEqual(self.prompt_count(), prompts_before)
+
+        payload = b"\x89PNG\r\n\x1a\n" + bytes(24)
+        for action, expected in (("interrupt", "Stopped on request."), ("shutdown", shutdown_reply)):
+            with self.subTest(phase="before_prompt_download", action=action):
+                status, upload = self.owner_client.call("POST", "/api/v1/attachments", payload,
+                    {"Content-Type": "application/octet-stream", "X-Filename": "delay.png"})
+                self.assertEqual(status, 200, upload)
+                aid = upload["attachment"]["id"]
+                started, release = threading.Event(), threading.Event()
+                read = HTTPResponse.read
+
+                def delayed_read(response, amt=None):
+                    if getattr(response, "url", None) == f"{self.base}/api/v1/attachments/{aid}":
+                        started.set()
+                        if not release.wait(20):
+                            raise TimeoutError("fixture download was never released")
+                    return read(response, amt)
+
+                async def run_download():
+                    runner = asyncio.create_task(host.run(*config.load()))
+                    try:
+                        await asyncio.to_thread(self.wait_for, lambda:
+                            (store.read_json(self.state / "sessions" / self.h / "status.json") or {}).get("phase") == "idle")
+                        status, sent = self.owner_client.call("POST", "/api/v1/messages",
+                            {"to": self.h, "body": f"download-{action}", "attachment_ids": [aid]})
+                        self.assertEqual(status, 200, sent)
+                        msg = sent["message"]
+                        self.assertTrue(await asyncio.to_thread(started.wait, 10))
+                        if action == "interrupt":
+                            self.assertEqual(await asyncio.to_thread(host.request, self.state, "interrupt", self.h),
+                                             {"ok": True})
+                            await asyncio.to_thread(self.wait_for, lambda: self.answers(msg))
+                        else:
+                            await asyncio.to_thread(host.request, self.state, "stop")
+                            await asyncio.wait_for(runner, 22)
+                        return msg
+                    finally:
+                        release.set()
+                        if not runner.done():
+                            await asyncio.to_thread(host.request, self.state, "stop")
+                            await asyncio.wait_for(runner, 22)
+                with patch.object(HTTPResponse, "read", delayed_read):
+                    msg = asyncio.run(run_download())
+                self.assertEqual(self.answers(msg), [expected])
+                self.assertEqual(self.prompt_count(), prompts_before)
 
 if __name__ == "__main__":
     unittest.main()

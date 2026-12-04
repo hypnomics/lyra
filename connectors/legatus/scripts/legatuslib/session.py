@@ -14,7 +14,7 @@ import time
 from .connector import Client, LyraError, model_adapter, store
 from . import attachments, config, identity
 from .acp import AcpSession
-from .events import NO_REPLY, NO_TEXT, Summary, guest_denial
+from .events import CANCEL_REPLIES, NO_REPLY, NO_TEXT, Summary, guest_denial
 from .jsonrpc import RpcError, TransportError
 from .models import ModelChoices
 
@@ -138,6 +138,7 @@ class Session:
         self.summary.text.header_tag = self.header_tag
         self.turn_active = False
         self.claim_cancel = None
+        self.claim_cancel_cause = None
         self.catalog_connection = None
         self.choices = ModelChoices([])
         self.context_pct = None
@@ -394,14 +395,26 @@ class Session:
             self.save(model=model, effort=effort)
         self.next_beat = time.monotonic() + max(1, min(10, answer.get("checkin_interval_sec", 10)))
 
-    async def interrupt(self):
+    async def cancel(self, cause="interrupt"):
+        if cause not in CANCEL_REPLIES:
+            raise ValueError("unknown cancel cause")
         if self.claim_cancel is not None:
+            if self.claim_cancel_cause is None:
+                self.claim_cancel_cause = cause
             self.claim_cancel.set()
             return True
         if not self.turn_active:
             return False
-        await self.adapter.cancel()
+        await self.adapter.cancel(cause=cause)
         return True
+
+    async def interrupt(self):
+        return await self.cancel("interrupt")
+
+    def _cancel_turn_reply(self, msg, cause):
+        summary = Summary(workspace=self.cfg["workspace"], guest=msg["sender"]["kind"] == "guest")
+        summary.consume({"kind": "turn.finished", "stop_reason": "cancelled", "cancel_cause": cause})
+        return summary.reply
 
     def ack_accepted_reply(self, mid, record):
         # Older pending records can lack a lease. A duplicate claim is acknowledged in step().
@@ -521,7 +534,10 @@ class Session:
 
     async def _provider_turn(self, msg, policy):
         mid = msg["id"]
-        cancelled = self.claim_cancel = self.claim_cancel or threading.Event()
+        if self.claim_cancel is None:
+            self.claim_cancel = threading.Event()
+            self.claim_cancel_cause = None
+        cancelled = self.claim_cancel
         self.save(phase="working", message_id=mid, last_error=None, stop_reason=None)
         self.summary = Summary(workspace=self.cfg["workspace"], guest=msg["sender"]["kind"] == "guest")
         self.summary.text.header_tag = self.header_tag
@@ -533,10 +549,13 @@ class Session:
                 paths = await asyncio.to_thread(attachments.receive, self.client, self.cfg["workspace"],
                                                 self.handle, msg, cancelled=cancelled)
             if cancelled.is_set() or self.stop.is_set():
+                if self.claim_cancel_cause is None:
+                    self.claim_cancel_cause = "shutdown" if self.stop.is_set() else "interrupt"
                 cancelled.set()
                 return
             # ACP owns cancellation from turn.started, emitted before prompt() first yields.
             self.claim_cancel = None
+            self.claim_cancel_cause = None
             return await self.adapter.prompt(self.envelope(msg, paths))
         task = asyncio.create_task(prompt())
         next_progress = 0
@@ -546,7 +565,7 @@ class Session:
                 await asyncio.wait((task,), timeout=0.2)
                 now = time.monotonic()
                 if self.stop.is_set() and not task.done():
-                    await self.interrupt()
+                    await self.cancel("shutdown")
                 if cancelled.is_set():
                     break
                 if now >= next_progress:
@@ -570,11 +589,16 @@ class Session:
                         await self.beat(True)
                     except LyraError:
                         self.next_beat = now + 3
-            self.claim_cancel = None
             error = None
             if cancelled.is_set():
-                reason, body = "cancelled", "Stopped on request."
+                cause = self.claim_cancel_cause or ("shutdown" if self.stop.is_set() else "interrupt")
+                self.claim_cancel = None
+                self.claim_cancel_cause = None
+                self.summary.consume({"kind": "turn.finished", "stop_reason": "cancelled", "cancel_cause": cause})
+                reason, body = "cancelled", self.summary.reply
             else:
+                self.claim_cancel = None
+                self.claim_cancel_cause = None
                 try:
                     reason = task.result()["stopReason"]
                     if reason != "cancelled":
@@ -595,6 +619,7 @@ class Session:
             self.save(phase="idle", message_id=None, last_error=delivery_error or error)
         finally:
             self.claim_cancel = None
+            self.claim_cancel_cause = None
             self.turn_active = False
             # Reply promptly, then drain the download before this handle claims again.
             if not task.done() and not cancelled.is_set():
@@ -625,10 +650,12 @@ class Session:
             await asyncio.to_thread(self.client.ack, lease, "delivered")
             return False
         self.claim_cancel = threading.Event()
+        self.claim_cancel_cause = None
         try:
             return await self.handle_claim(got["message"], lease)
         finally:
             self.claim_cancel = None
+            self.claim_cancel_cause = None
 
     async def handle_claim(self, msg, lease):
         mid = msg["id"]
@@ -649,7 +676,9 @@ class Session:
             error = await asyncio.to_thread(self.deliver, mid, rec)
             self.save(phase="idle", message_id=None, last_error=error)
             return
-        self.claim_cancel = self.claim_cancel or threading.Event()
+        if self.claim_cancel is None:
+            self.claim_cancel = threading.Event()
+            self.claim_cancel_cause = None
         # Reconcile after the ack. A clean stop here still owes the sender a reply.
         failures = 0
         while not self.stop.is_set() and not self.claim_cancel.is_set():
@@ -663,8 +692,11 @@ class Session:
                     break
                 failures += 1
         if self.stop.is_set() or self.claim_cancel.is_set():
+            cause = self.claim_cancel_cause or ("shutdown" if self.stop.is_set() else "interrupt")
             self.claim_cancel = None
-            rec = store.ledger_set(self.handle, mid, state="reply_pending", reply="Stopped on request.")
+            self.claim_cancel_cause = None
+            body = self._cancel_turn_reply(msg, cause)
+            rec = store.ledger_set(self.handle, mid, state="reply_pending", reply=body)
             self.save(phase="reply_pending", message_id=mid, stop_reason="cancelled")
             error = await asyncio.to_thread(self.deliver, mid, rec)
             self.save(phase="idle", message_id=None, last_error=error)

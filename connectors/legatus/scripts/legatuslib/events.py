@@ -19,6 +19,16 @@ TAG_REDACTION = '<redacted>'
 NO_TEXT = 'The turn produced no text.'
 NO_REPLY = '<no-reply>'
 STEP_END = 'Ended after a tool step, without a final answer.'
+CANCEL_REPLIES = {
+  'interrupt': 'Stopped on request.',
+  'shutdown': 'The host restarted before the turn could finish. Please send it again.',
+}
+
+
+def cancel_reply(cause):
+  if cause not in CANCEL_REPLIES:
+    raise ValueError('unknown cancel cause')
+  return CANCEL_REPLIES[cause]
 DENIED_ACTIONS = {'execute': 'running commands', 'edit': 'editing files', 'delete': 'deleting files',
                   'move': 'moving files', 'fetch': 'fetching web pages'}
 POLICY_LABELS = {'read_only': 'read-only', 'deny_all': 'no-tools', 'allow_all': 'allow-all'}
@@ -476,12 +486,12 @@ class Summary:
         return self.text.clean(segment).rstrip()
     return ''
 
-  def _resolve_reply(self, transcript, *, local_cancel=False, stop_reason=None):
-    # One decision order for all providers: local cancel, then recorded denial,
+  def _resolve_reply(self, transcript, *, cancel_cause=None, stop_reason=None):
+    # One decision order for all providers: recorded cancel cause, then recorded denial,
     # then final answer text or the section 13.3 fallback.
-    if local_cancel:
+    if cancel_cause is not None:
       self._has_final_answer = False
-      return 'Stopped on request.'
+      return cancel_reply(cancel_cause)
     transcript, offsets = self.text.redact_turn(transcript, self._step_offsets)
     self._final_progress = self.text.clean(transcript)
     if self.last_denial is not None:
@@ -568,7 +578,7 @@ class Summary:
         self._tool(event['id'], 'done' if event['ok'] else 'failed', label)
     elif kind == 'message.final':
       self._final_transcript = event['text']
-      self.reply = self._resolve_reply(self._final_transcript)
+      self._final_progress = self.text.clean(self._final_transcript)
       self.chunks.clear()
       self._dirty = True
     elif kind == 'error':
@@ -576,16 +586,16 @@ class Summary:
       self._closed = True
       self.reply = 'The agent could not complete this turn.'
     elif kind == 'turn.finished':
-      local_cancel = event.get('local_cancel')
-      if local_cancel is None:
-        local_cancel = event.get('stop_reason') == 'cancelled'
-      if local_cancel:
+      cause = event.get('cancel_cause')
+      if cause is not None:
+        if cause not in CANCEL_REPLIES:
+          raise ValueError('unknown cancel cause')
         self._reset()
         self._closed = True
-        self.reply = self._resolve_reply('', local_cancel=True, stop_reason=event.get('stop_reason'))
+        self.reply = self._resolve_reply('', cancel_cause=cause, stop_reason=event.get('stop_reason'))
       else:
         transcript = ''.join(self.chunks) if self._final_transcript is None else self._final_transcript
-        self.reply = self._resolve_reply(transcript, local_cancel=False, stop_reason=event.get('stop_reason'))
+        self.reply = self._resolve_reply(transcript, cancel_cause=None, stop_reason=event.get('stop_reason'))
         self.chunks.clear()
         self._closed = True
 

@@ -322,7 +322,8 @@ class FilterTests(IsolatedHome, unittest.TestCase):
     self.assertIn('<outside workspace>', view)
     self.assertNotIn('secret', view)
     for terminal in ({'kind': 'turn.started'}, {'kind': 'error', 'error_kind': 'agent_exited'},
-                     {'kind': 'turn.finished', 'stop_reason': 'cancelled'}):
+                     {'kind': 'turn.finished', 'stop_reason': 'cancelled', 'cancel_cause': 'interrupt'},
+                     {'kind': 'turn.finished', 'stop_reason': 'cancelled', 'cancel_cause': 'shutdown'}):
       chunk('previous-turn ')
       summary.consume(terminal)
       self.assertIsNone(summary.progress())
@@ -534,6 +535,8 @@ class FilterTests(IsolatedHome, unittest.TestCase):
     self.assertIsNone(deliver(dict(sessionUpdate='agent_thought_chunk', messageId='other', content=private)))
     self.assertEqual(deliver(dict(notice, title='x' * 4200))['summary'], 'Working')
     summary.consume({'kind': 'message.final', 'text': 'Answer.'})
+    self.assertIsNone(summary.reply)
+    summary.consume({'kind': 'turn.finished', 'stop_reason': 'end_turn', 'cancel_cause': None})
     self.assertEqual(summary.reply, 'Answer.')
 
   def test_late_command_input_only_updates_an_active_execute_call(self):
@@ -568,6 +571,8 @@ class FilterTests(IsolatedHome, unittest.TestCase):
     summary.consume({'kind': 'message.delta', 'text': 'The answer.'})
     self.assertEqual(summary.progress()['summary'], (prefix + '<redacted> 😀😀😀😀😀😀😀😀😀😀')[:80])
     summary.consume({'kind': 'message.final', 'text': 'The answer.'})
+    self.assertIsNone(summary.reply)
+    summary.consume({'kind': 'turn.finished', 'stop_reason': 'end_turn', 'cancel_cause': None})
     self.assertEqual(summary.reply, 'The answer.')
     summary.consume({'kind': 'turn.started'})
     self.assertIsNone(summary.progress())
@@ -577,10 +582,13 @@ class FilterTests(IsolatedHome, unittest.TestCase):
     summary.consume({'kind': 'approval.decided', 'id': '1', 'tool': 'fetch', 'denied': True, 'policy': 'read_only'})
     summary.consume({'kind': 'approval.decided', 'id': '2', 'tool': 'raw command', 'denied': True, 'policy': 'deny_all'})
     summary.consume({'kind': 'message.final', 'text': ''})
+    self.assertIsNone(summary.reply)
+    summary.consume({'kind': 'turn.finished', 'stop_reason': 'end_turn', 'cancel_cause': None})
     self.assertEqual(summary.reply, "Stopped: this host's no-tools setting doesn't allow that tool action. "
                                     "Ask the host owner for more access, or ask again without that step.")
     summary.consume({'kind': 'turn.started'})
     summary.consume({'kind': 'message.final', 'text': ''})
+    summary.consume({'kind': 'turn.finished', 'stop_reason': 'end_turn', 'cancel_cause': None})
     self.assertEqual(summary.reply, 'The turn produced no text.')
 
   def test_guest_denial_uses_guest_wording(self):
@@ -589,6 +597,7 @@ class FilterTests(IsolatedHome, unittest.TestCase):
         summary = Summary(guest=True)
         summary.consume({'kind': 'approval.decided', 'id': '1', 'tool': 'execute', 'denied': True, 'policy': policy})
         summary.consume({'kind': 'message.final', 'text': ''})
+        summary.consume({'kind': 'turn.finished', 'stop_reason': 'end_turn', 'cancel_cause': None})
         self.assertEqual(summary.reply, f'Stopped: guest messages {allowed} here. Ask again without that step.')
 
   def test_header_tag_is_hidden_in_live_text_plans_targets_and_final(self):
@@ -605,6 +614,8 @@ class FilterTests(IsolatedHome, unittest.TestCase):
     self.assertEqual(view['summary'], 'Echo <redacted> done.')
     self.assertNotIn(tag, str(view))
     summary.consume({'kind': 'message.final', 'text': 'Echo ' + tag + ' done. '})
+    self.assertIsNone(summary.reply)
+    summary.consume({'kind': 'turn.finished', 'stop_reason': 'end_turn', 'cancel_cause': None})
     self.assertEqual(summary.reply, 'Echo <redacted> done. ')
 
   def test_summary_limits_and_safe_replies(self):
@@ -617,12 +628,49 @@ class FilterTests(IsolatedHome, unittest.TestCase):
     self.assertEqual(len(bullets), 12)
     self.assertEqual(bullets[-1]['text'], 'Edited')
     s.consume({'kind': 'message.final', 'text': 'answer'})
-    self.assertEqual(s.reply, 'answer')
-    s.consume({'kind': 'turn.finished', 'stop_reason': 'refusal', 'local_cancel': False})
+    self.assertIsNone(s.reply)
+    s.consume({'kind': 'turn.finished', 'stop_reason': 'refusal', 'cancel_cause': None})
     self.assertEqual(s.reply, 'answer')
     s.consume({'kind': 'turn.started'})
     s.consume({'kind': 'error', 'error_kind': 'raw-secret'})
     self.assertNotIn('raw-secret', s.reply)
+
+  def test_ordinary_finish_resolves_reply_once(self):
+    summary = Summary(workspace=self.workspace)
+    with patch.object(summary, '_resolve_reply', wraps=summary._resolve_reply) as resolve:
+      summary.consume({'kind': 'turn.started'})
+      summary.consume({'kind': 'message.delta', 'text': 'final answer'})
+      summary.consume({'kind': 'message.final', 'text': 'final answer'})
+      self.assertEqual(resolve.call_count, 0)
+      self.assertIsNone(summary.reply)
+      summary.consume({'kind': 'turn.finished', 'stop_reason': 'end_turn', 'cancel_cause': None})
+      self.assertEqual(resolve.call_count, 1)
+      self.assertEqual(summary.reply, 'final answer')
+
+  def test_provider_cancelled_without_local_cause_is_not_an_interrupt(self):
+    denial = ("Stopped: this host's read-only setting doesn't allow running commands. "
+              "Ask the host owner for more access, or ask again without that step.")
+    for base in ({'kind': 'turn.finished', 'stop_reason': 'cancelled'},
+                 {'kind': 'turn.finished', 'stop_reason': 'cancelled', 'cancel_cause': None}):
+      with self.subTest(event=base):
+        summary = Summary()
+        summary.consume({'kind': 'turn.started'})
+        summary.consume({'kind': 'message.final', 'text': 'partial answer'})
+        summary.consume(dict(base))
+        self.assertEqual(summary.reply, 'partial answer')
+
+        denied = Summary()
+        denied.consume({'kind': 'turn.started'})
+        denied.consume({'kind': 'approval.decided', 'id': '1', 'tool': 'execute', 'denied': True, 'policy': 'read_only'})
+        denied.consume({'kind': 'message.final', 'text': 'trailing'})
+        denied.consume(dict(base))
+        self.assertEqual(denied.reply, denial)
+
+        empty = Summary()
+        empty.consume({'kind': 'turn.started'})
+        empty.consume({'kind': 'message.final', 'text': ''})
+        empty.consume(dict(base))
+        self.assertEqual(empty.reply, 'The turn produced no text.')
 
 
 class AdapterTests(IsolatedHome, unittest.IsolatedAsyncioTestCase):
@@ -662,7 +710,7 @@ class AdapterTests(IsolatedHome, unittest.IsolatedAsyncioTestCase):
     self.assertEqual((await client.prompt('question'))['stopReason'], 'end_turn')
     self.assertEqual(client.unknown_updates['future_kind'], 1)
     self.assertEqual(self.events[-1], {'kind': 'turn.finished', 'stop_reason': 'end_turn', 'usage': {'used': 2, 'size': 100},
-                                       'local_cancel': False})
+                                       'cancel_cause': None})
     self.assertEqual(self.events[-2], {'kind': 'message.final', 'text': 'Hi 世界'})
     await client.set_model('m')
     msgs = self.messages()
@@ -865,6 +913,17 @@ sys.stdin.buffer.read()
       summary.consume(event)
     return summary.reply
 
+  async def test_ordinary_adapter_turn_resolves_summary_once(self):
+    client = await self.start({'steps': [
+      {'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'hello'}}},
+      {'stop': 'end_turn'}]})
+    summary = Summary(workspace=self.workspace)
+    with patch.object(summary, '_resolve_reply', wraps=summary._resolve_reply) as resolve:
+      client.on_event = summary.consume
+      await client.prompt('once')
+      self.assertEqual(resolve.call_count, 1)
+      self.assertEqual(summary.reply, 'hello')
+
   async def test_provider_cancel_keeps_the_answer(self):
     client = await self.start({'steps': [
       {'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'unfinished'}}},
@@ -872,14 +931,14 @@ sys.stdin.buffer.read()
     await client.prompt('first')
     self.assertEqual(self.events[-2], {'kind': 'message.final', 'text': 'unfinished'})
     self.assertEqual(self.events[-1]['stop_reason'], 'cancelled')
-    self.assertIs(self.events[-1]['local_cancel'], False)
+    self.assertIsNone(self.events[-1]['cancel_cause'])
     self.assertEqual(self._summary_reply(), 'unfinished')
     self.assertNotIn('Stopped on request.', [event.get('text') for event in self.events])
 
   async def test_provider_cancel_without_text_uses_section_13_3_fallback(self):
     client = await self.start({'steps': [{'stop': 'cancelled'}]})
     await client.prompt('first')
-    self.assertIs(self.events[-1]['local_cancel'], False)
+    self.assertIsNone(self.events[-1]['cancel_cause'])
     self.assertEqual(self._summary_reply(), 'The turn produced no text.')
 
   async def test_permission_denial_survives_provider_cancel_and_end_turn(self):
@@ -917,25 +976,32 @@ sys.stdin.buffer.read()
     permission = {'toolCall': {'toolCallId': 'exec-1', 'kind': 'execute'},
                   'options': [{'kind': 'reject_once', 'optionId': 'no'},
                               {'kind': 'allow_once', 'optionId': 'yes'}]}
-    client = await self.start({'steps': [
-      {'permission': permission},
-      {'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'after denial'}}},
-      {'wait_cancel': True}]})
-    turn = asyncio.create_task(client.prompt('cancel-after-denial'))
-    try:
-      async def wait_for_denied_chunk():
-        while not (any(e['kind'] == 'approval.decided' and e.get('denied') for e in self.events)
-                   and any(e['kind'] == 'message.delta' for e in self.events)):
-          await asyncio.sleep(.01)
-      await asyncio.wait_for(wait_for_denied_chunk(), 4)
-      await asyncio.wait_for(client.cancel(), 4)
-      self.assertEqual((await asyncio.wait_for(turn, 4))['stopReason'], 'cancelled')
-      self.assertIs(self.events[-1]['local_cancel'], True)
-      self.assertEqual(self._summary_reply(), 'Stopped on request.')
-    finally:
-      if not turn.done():
-        turn.cancel()
-      await asyncio.gather(turn, return_exceptions=True)
+    cases = [
+      ('interrupt', 'Stopped on request.'),
+      ('shutdown', 'The host restarted before the turn could finish. Please send it again.'),
+    ]
+    for cause, expected in cases:
+      with self.subTest(cause=cause):
+        client = await self.start({'steps': [
+          {'permission': permission},
+          {'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'after denial'}}},
+          {'wait_cancel': True}]})
+        turn = asyncio.create_task(client.prompt('cancel-after-denial'))
+        try:
+          async def wait_for_denied_chunk():
+            while not (any(e['kind'] == 'approval.decided' and e.get('denied') for e in self.events)
+                       and any(e['kind'] == 'message.delta' for e in self.events)):
+              await asyncio.sleep(.01)
+          await asyncio.wait_for(wait_for_denied_chunk(), 4)
+          await asyncio.wait_for(client.cancel(cause=cause), 4)
+          self.assertEqual((await asyncio.wait_for(turn, 4))['stopReason'], 'cancelled')
+          self.assertEqual(self.events[-1]['cancel_cause'], cause)
+          self.assertEqual(self._summary_reply(), expected)
+        finally:
+          if not turn.done():
+            turn.cancel()
+          await asyncio.gather(turn, return_exceptions=True)
+          await client.close()
 
   async def test_usage_fallback_uses_total_tokens_over_context_window(self):
     client = await self.start({

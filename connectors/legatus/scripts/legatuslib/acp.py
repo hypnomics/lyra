@@ -5,7 +5,7 @@ from collections import Counter
 from pathlib import Path
 import time
 
-from .events import DEFAULT_SHOW_PROGRAM_NAMES, ThoughtHeadline, normalize
+from .events import CANCEL_REPLIES, DEFAULT_SHOW_PROGRAM_NAMES, ThoughtHeadline, cancel_reply, normalize
 from .jsonrpc import Connection, RpcError, TransportError
 from .policy import permission_choice
 
@@ -47,7 +47,7 @@ class AcpSession:
     self._active = False
     self._turn_done = None
     self._local_stop = None
-    self._cancel_requested = False
+    self._cancel_cause = None
     self.config_options = []
 
   async def open(self, argv, *, log_path, profile_dir=None, profile_arg='--gemini-dir', resume_id=None):
@@ -219,15 +219,15 @@ class AcpSession:
     self.on_event({'kind': 'usage', 'usage': self._usage})
 
   def _finish(self, reason):
-    local_cancel = bool(self._cancel_requested)
-    if local_cancel:
-      reply = 'Stopped on request.'
+    cause = self._cancel_cause
+    if cause is not None:
+      reply = cancel_reply(cause)
       reason = 'cancelled'
     else:
       reply = ''.join(self._chunks)
     self.on_event({'kind': 'message.final', 'text': reply})
     self.on_event({'kind': 'turn.finished', 'stop_reason': reason, 'usage': self._usage,
-                   'local_cancel': local_cancel})
+                   'cancel_cause': cause})
 
   async def prompt(self, text):
     if self._launch is None or self._turn_done is not None:
@@ -237,7 +237,7 @@ class AcpSession:
     self._thought = ThoughtHeadline()
     self._usage = {}
     stop = self._local_stop = asyncio.Event()
-    self._cancel_requested = False
+    self._cancel_cause = None
     try:
       self.on_event({'kind': 'turn.started'})
       # Recover before a *new* turn. A prompt that may have run is never replayed.
@@ -267,7 +267,7 @@ class AcpSession:
       self._note_prompt_usage(result)
       self._finish(reason)
       self._failures = 0
-      return dict(result, stopReason='cancelled') if self._cancel_requested else result
+      return dict(result, stopReason='cancelled') if self._cancel_cause is not None else result
     except (RpcError, TransportError, OSError, asyncio.TimeoutError) as exc:
       if stop.is_set():
         return self._stopped()
@@ -287,8 +287,11 @@ class AcpSession:
     self._finish('cancelled')
     return {'stopReason': 'cancelled'}
 
-  async def cancel(self):
-    self._cancel_requested = True
+  async def cancel(self, cause='interrupt'):
+    if cause not in CANCEL_REPLIES:
+      raise ValueError('unknown cancel cause')
+    if self._cancel_cause is None:
+      self._cancel_cause = cause
     done = self._turn_done
     if done is None:
       return
