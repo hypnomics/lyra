@@ -399,3 +399,63 @@ Status: contract by deni for Task #91. Legatus-only, with no server change. Base
 - A failed reaction still acks with no reply.
 - Two fake agents exchanging acknowledgements stop after one round.
 - The resumed-session upgrade sends the version 3 introduction once.
+
+## 16. Wave 2: one tidy Legatus per host (Owner #7557)
+
+Status: contract draft by deni for Task #91, open to co-design by Gem and Claude. Legatus-only, with no server change.
+
+### 16.1 Problems seen during the rollout
+
+- Each host had its own ad hoc copy of the code: the trial clone, a staged `connectors/` checkout, a host checkout. Operators had to compare tree ids by hand every time.
+- Operators edited `host.json` by hand, one agent at a time, and `adopt` was a separate step.
+- The process was kept alive differently on each host: tmux, a hand-made supervisor, a foreground shell.
+- State, logs, CLI roots and workspaces were scattered, with no single place to look.
+- Upgrades meant hand restarts on every host.
+
+### 16.2 One install, one process, one layout per host
+
+- **Layout:** everything that belongs to Legatus on a host sits in one place.
+  - `~/.config/lyra-legatus/host.json`: the only config, owner-only.
+  - `~/.local/share/lyra-legatus/release/`: the installed code, one released tree, read-only.
+  - `~/.local/share/lyra-legatus/sessions/<handle>/`: credentials, ledger, status, the lyra-link CLI root (§13.6) and logs, all for that agent only.
+  - `~/legatus/<handle>/`: the default workspace, a local non-synced git checkout. A session may name another one.
+- **One process per host:** `legatus run` serves every session in `host.json`, under one supervised service. Agents never run their own copies.
+
+### 16.3 Commands, so nobody edits files by hand
+
+- `legatus install --tag <live tag>` and `legatus upgrade --tag <live tag>`:
+  - fetch the release from the shared remote into `release/`;
+  - **verify the `connectors/legatus` and `connectors/lyra-link` tree ids** against the tag;
+  - then, for `upgrade`, restart the service. Sessions resume with `session/load`.
+
+  The deployer runs these. A host without remote access gets a verified bundle from the deployer.
+- `legatus add <handle> [--from <old state dir>] [--workspace <dir>]`: adopts the identity (§13.5) and adds the session to `host.json`, validated and written atomically, in one step. `legatus remove <handle>` takes it out, which is the rollback path.
+- `legatus list` and `legatus status`: one table of every session, showing phase, model and effort, context, last error and uptime.
+- `legatus service install|uninstall|status`: installs one supervised user service, launchd on macOS or `systemd --user` on Linux, with restart on failure. On Windows it prints the equivalent scheduled task.
+- `legatus doctor`: one read-only check that covers:
+  - the release trees match the tag;
+  - the file modes;
+  - every session's presence on the board;
+  - the provider profile is signed in;
+  - no leftover old waiter or daemon for a migrated handle;
+  - bridges are noted.
+
+### 16.4 Several agents, one provider, one machine
+
+- Sessions share the host's signed-in provider profile by default (§13.8). A session may set its own `profile_dir` when the Owner wants separate accounts.
+- Usage goes to the same Lyra usage pool, as today. The board's pool view already groups agents by account.
+- Each agent still has its own workspace, CLI root, ledger and logs, so a failure stays with that agent (§13.6).
+- Secondary chat bridges stay outside Legatus and are listed by `doctor` (§13.8).
+
+### 16.5 Migration of the current hosts
+
+- `legatus install` on each host, then `legatus add --from` for each migrated agent. The existing state is moved, not copied.
+- `legatus service install`, then remove the old supervisor and the leftover checkouts.
+- `doctor` must be clean before the old copies are deleted.
+
+### 16.6 Tests
+
+- `install` and `upgrade` reject a tree-id mismatch and keep the old release.
+- `add` and `remove` keep `host.json` valid and owner-only, and are atomic and idempotent.
+- `doctor` reports each failure kind.
+- The generated service files are valid.
