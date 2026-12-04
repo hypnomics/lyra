@@ -8,7 +8,7 @@ import re
 import socket
 import time
 import unicodedata
-from .worksteps import PROGRAM, WorkSteps
+from .worksteps import POLICY_LABELS, PROGRAM, TOOL_KINDS, WorkSteps
 
 try:
   import pwd
@@ -22,9 +22,6 @@ NO_REPLY = '<no-reply>'
 STEP_END = 'Ended after a tool step, without a final answer.'
 DENIED_ACTIONS = {'execute': 'running commands', 'edit': 'editing files', 'delete': 'deleting files',
                   'move': 'moving files', 'fetch': 'fetching web pages'}
-POLICY_LABELS = {'read_only': 'read-only', 'deny_all': 'no-tools', 'allow_all': 'allow-all'}
-TOOL_KINDS = frozenset(('read', 'edit', 'delete', 'move', 'search', 'execute',
-                        'think', 'fetch', 'switch_mode', 'other'))
 
 
 GENERIC_ACCOUNTS = frozenset(('root', 'admin', 'administrator', 'user', 'ubuntu', 'debian', 'pi', 'guest', 'default'))

@@ -165,6 +165,9 @@ class WorkStepTests(unittest.TestCase):
       self.assertEqual([b['text'] for b in p['bullets']], ['Plan','Ran a command','Read a file'])
       self.assertNotIn('Private', str(p))
       self.assertTrue(all('tag' not in b for b in p['bullets']))
+      self.s.consume({'kind': 'approval.decided', 'id': 'x', 'denied': True,
+                      'tool': 'execute', 'policy': 'read_only'})
+      self.assertEqual(self.packet()['bullets'][1], {'state': 'done', 'text': 'Permission denied'})
     self.start(tagged=False)
     self.tool('x','execute',rawInput={'command':'grep secret','toolSummary':'Find the heading'})
     self.assertEqual(self.packet()['bullets'], [{'state':'active','text':'Ran `grep`'}])

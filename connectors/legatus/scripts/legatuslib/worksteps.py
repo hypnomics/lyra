@@ -14,6 +14,9 @@ import unicodedata
 
 
 PROGRAM = re.compile(r'[A-Za-z0-9._+-]{1,32}')
+POLICY_LABELS = {'read_only': 'read-only', 'deny_all': 'no-tools', 'allow_all': 'allow-all'}
+TOOL_KINDS = frozenset(('read', 'edit', 'delete', 'move', 'search', 'execute',
+                        'think', 'fetch', 'switch_mode', 'other'))
 KINDS = {'read', 'edit', 'search', 'fetch', 'think', 'plan'}
 COARSE = {'execute': 'Ran a command', 'read': 'Read a file', 'edit': 'Edited a file',
           'search': 'Searched', 'fetch': 'Fetched a page', 'think': 'Thinking', 'plan': 'Plan'}
@@ -105,6 +108,7 @@ class Step:
   target: str = ''
   plan: str = ''
   command_checked: bool = False
+  denial: tuple[str, str] | None = None
 
   def source_ready(self):
     return self.kind not in ('execute', 'other') or self.command_checked
@@ -227,8 +231,13 @@ class WorkSteps:
       if step and step.status == 'denied':
         return
       if kind == 'approval.decided' and event.get('denied'):
+        tool = event.get('tool')
+        if not isinstance(tool, str) or tool not in TOOL_KINDS:
+          tool = step.kind if step else 'other'
         if step is None:
-          step = Step(event.get('tool') or 'other', next(self.order))
+          step = Step(tool, next(self.order))
+        if not self.guest:
+          step.denial = (tool, POLICY_LABELS.get(event.get('policy'), 'current policy'))
         self.finish(ident, step, 'denied')
       elif step and step.status != 'active':
         return
@@ -262,6 +271,9 @@ class WorkSteps:
 
   def describe(self, step):
     if step.status == 'denied':
+      if step.denial:
+        tool, policy = step.denial
+        return tool, f'Permission denied ({policy})', ''
       return None, 'Permission denied', ''
     fallback = COARSE.get(step.kind, 'Used a tool')
     if self.guest or not step.source_ready():

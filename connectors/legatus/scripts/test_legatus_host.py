@@ -164,6 +164,20 @@ class UnitTests(Isolated, unittest.TestCase):
 class Loopback(Isolated, fixture.ServerCase):
     def setUp(self):
         super().setUp()
+        self.progress_bullet_tag = False
+        original_checkin = self.app.checkin
+
+        def checkin(*args, **kwargs):
+            reply = original_checkin(*args, **kwargs)
+            if self.progress_bullet_tag is None:
+                reply.pop("progress_bullet_tag", None)
+            else:
+                reply["progress_bullet_tag"] = self.progress_bullet_tag
+            return reply
+
+        capability = patch.object(self.app, "checkin", checkin)
+        capability.start()
+        self.addCleanup(capability.stop)
         self.h = "test-" + self._testMethodName.split("_")[1]
         self.definition["sessions"][0]["handle"] = self.h
         self.save_config()
@@ -443,6 +457,12 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual(self.prompt_count(), 1)
 
     def test_roundtrip_once_and_recovery(self):
+        for flag in (False, True):
+            with self.subTest(tagged=flag):
+                self.progress_bullet_tag = flag
+                self.check_roundtrip_once_and_recovery()
+
+    def check_roundtrip_once_and_recovery(self):
         msg = self.send("one")
         payloads = []
         original = fixture.web.Ctx.body
@@ -455,8 +475,13 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual(self.answers(msg), ["hello world"])
         self.assertEqual(self.app.message_view(msg["id"])["state"], "delivered")
         progress = [p for p in payloads if p.get("phase") == "working"]
-        self.assertTrue(any(p.get("bullets") for p in progress))
-        self.assertNotIn("RAW_", json.dumps(payloads))
+        rows = [row for p in progress for row in p.get("bullets", [])]
+        self.assertNotIn("RAW_CONTENT", json.dumps(payloads))
+        if self.progress_bullet_tag:
+            self.assertIn({"state": "active", "text": "RAW_TITLE", "tag": "read"}, rows)
+        else:
+            self.assertIn({"state": "active", "text": "Read sample.txt"}, rows)
+            self.assertNotIn("RAW_TITLE", json.dumps(payloads))
         self.assertNotIn(str(self.workspace), json.dumps(payloads))
         self.assertEqual(store.ledger_get(self.h, msg["id"])["state"], "acked")
         # A lost HTTP response after a successful reply must not duplicate it.
@@ -758,12 +783,11 @@ class Loopback(Isolated, fixture.ServerCase):
         plan = "p" * 182 + tag + "y" * 30
         prose = "x" * 20 + tag + " " + "z" * 280
         self.fake([{"update": {"sessionUpdate": "tool_call", "toolCallId": "read", "kind": "read",
+                               "title": "PRIVATE_TITLE | read",
                                "locations": [{"path": directory + tag + ".txt"}]}},
                    {"update": {"sessionUpdate": "plan", "entries": [{"status": "pending", "content": plan}]}},
                    {"update": {"sessionUpdate": "agent_message_chunk",
                                "content": {"type": "text", "text": prose + " "}}}])
-        self.send("check progress formatting")
-
         async def verify():
             worker = self.session()
             with patch("legatuslib.session.secrets.token_hex", return_value=tag), \
@@ -772,18 +796,27 @@ class Loopback(Isolated, fixture.ServerCase):
             # Inspect only the fields actually published to the loopback server.
             for call in publish.call_args_list:
                 self.assertNotIn(tag[:4], str(call.args[2:]))
+                self.assertNotIn("PRIVATE_TITLE", str(call.args[2:]))
             summary, bullets = publish.call_args.args[2:]
+            if self.progress_bullet_tag:
+                self.assertEqual(summary, "Working")
+                self.assertEqual(bullets, [{"state": "active", "tag": "read", "text": "Read a file"}])
+                return
             self.assertIn({"state": "active", "text": "Read " + directory + "<redacted>.txt"}, bullets)
             self.assertIn({"state": "pending", "text": plan.replace(tag, "<redacted>")[:200]}, bullets)
             self.assertEqual(summary + bullets[-1]["text"], prose.replace(tag, "<redacted>")[-300:])
 
-        asyncio.run(verify())
+        for flag in (False, True):
+            with self.subTest(tagged=flag):
+                self.progress_bullet_tag = flag
+                self.send("check progress formatting")
+                asyncio.run(verify())
 
     def test_tagged_progress_requires_explicit_checkin_support(self):
         original_body = fixture.web.Ctx.body
-        original_checkin = self.app.checkin
         for flag in (None, False, "true", True):
             with self.subTest(flag=flag):
+                self.progress_bullet_tag = flag
                 msg = self.send("Check the headings")
                 self.fake([{"update": {"sessionUpdate":"tool_call", "toolCallId":"t1", "kind":"execute",
                                        "status":"completed", "title":"grep NEVER_SEND",
@@ -796,12 +829,7 @@ class Loopback(Isolated, fixture.ServerCase):
                     if data.get("phase") == "working" and data.get("bullets"):
                         packets.append(data)
                     return data
-                def checkin(*args):
-                    result = original_checkin(*args)
-                    if flag is not None:
-                        result["progress_bullet_tag"] = flag
-                    return result
-                with patch.object(self.app, "checkin", checkin), patch.object(fixture.web.Ctx, "body", capture):
+                with patch.object(fixture.web.Ctx, "body", capture):
                     self.cli("run", "--once")
                 self.assertEqual(self.answers(msg), ["Finished."])
                 self.assertNotIn("NEVER_SEND", str(packets))
@@ -817,21 +845,13 @@ class Loopback(Isolated, fixture.ServerCase):
                 self.check_late_command_packets(flag)
 
     def check_late_command_packets(self, flag):
+        self.progress_bullet_tag = flag
         msg = self.send("Check the fixture")
         self.claim(self.agent_client, wait=0)
         clock = 0
         thought = ThoughtHeadline()
         packets = []
         original_body = fixture.web.Ctx.body
-        original_checkin = self.app.checkin
-
-        def checkin(*args):
-            result = original_checkin(*args)
-            if flag is None:
-                result.pop("progress_bullet_tag", None)
-            else:
-                result["progress_bullet_tag"] = flag
-            return result
 
         def capture(ctx, *args):
             body = original_body(ctx, *args)
@@ -855,11 +875,10 @@ class Loopback(Isolated, fixture.ServerCase):
         async def run():
             nonlocal clock, msg
             worker = self.session()
-            with patch.object(self.app, "checkin", checkin):
-                try:
-                    await worker.connect()
-                finally:
-                    await worker.adapter.close()
+            try:
+                await worker.connect()
+            finally:
+                await worker.adapter.close()
             summary = worker.summary
             self.assertIs(summary.tagged, flag is True)
             summary.clock = lambda: clock
@@ -932,6 +951,12 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual(packets[-2]["bullets"][-1], {"tag": "search", "text": "Searched", "state": "done"})
 
     def test_headlines_reach_board_without_thought_body_or_command_arguments(self):
+        for flag in (False, True):
+            with self.subTest(tagged=flag):
+                self.progress_bullet_tag = flag
+                self.check_headlines_reach_board()
+
+    def check_headlines_reach_board(self):
         msg = self.send("inspect")
         def chunk(kind, value, **fields):
             if kind == "agent_thought_chunk":
@@ -955,11 +980,20 @@ class Loopback(Isolated, fixture.ServerCase):
             self.cli("run", "--once")
         self.assertEqual(self.answers(msg), ["All clear."])
         view = next(p for p in payloads if p.get("summary") == "Review results")
-        self.assertEqual(view["bullets"], [{"state": "done", "text": "Ran `git`"}])
+        if self.progress_bullet_tag:
+            self.assertEqual(view["bullets"], [{"state": "done", "tag": "git", "text": "Ran a command"}])
+        else:
+            self.assertEqual(view["bullets"], [{"state": "done", "text": "Ran `git`"}])
         self.assertNotIn("PRIVATE", str(payloads))
         self.assertNotIn("PRIVATE", str(store.ledger_get(self.h, msg["id"])))
 
     def test_filtered_live_progress_final_and_replayed_ledger_reach_server(self):
+        for flag in (False, True):
+            with self.subTest(tagged=flag):
+                self.progress_bullet_tag = flag
+                self.check_filtered_live_progress_and_replay()
+
+    def check_filtered_live_progress_and_replay(self):
         msg = self.send("check files")
         work_file = str(self.workspace / "inside.md")
         outside = str(self.root / "private-key.txt")
@@ -999,7 +1033,10 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual(view["summary"], "Working")
         # This execute supplied only unstructured input. Its denial cannot
         # release the earlier plan while the command is still unresolved.
-        self.assertEqual(view["bullets"], [{"state": "done", "text": "Permission denied for `execute` (read-only)"}])
+        if self.progress_bullet_tag:
+            self.assertEqual(view["bullets"], [{"state": "done", "tag": "execute", "text": "Permission denied (read-only)"}])
+        else:
+            self.assertEqual(view["bullets"], [{"state": "done", "text": "Permission denied for `execute` (read-only)"}])
         wire = str(payloads).casefold()
         for secret in (str(self.root), "private-key", "synthetic-login", "imaginary-host", sensitive):
             self.assertNotIn(secret.casefold(), wire)
