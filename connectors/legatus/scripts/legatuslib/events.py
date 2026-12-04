@@ -454,6 +454,10 @@ def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SH
                 path = candidate
                 break
         target = relative_target(path, workspace, hide_tag=hide_tag) if isinstance(path, str) and path else ''
+        # Drop a known value before either display cache stores the path.
+        # The outside-workspace marker is not a path and must stay whole.
+        if steps is not None and target and target != '<outside workspace>':
+          target = steps.filter.redact_cleaned(target)
       # Free-form titles may contain shell commands, paths or output.
       event = {'kind': 'tool.started', 'id': ident, 'name': tool, 'tool_kind': tool, 'target': target}
       if command_checked:

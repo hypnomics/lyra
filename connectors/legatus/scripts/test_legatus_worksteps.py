@@ -677,6 +677,31 @@ class WorkStepTests(unittest.TestCase):
           self.s.consume({'kind': 'turn.finished', 'stop_reason': 'end_turn', 'cancel_reason': None})
           self.assertIn(credential, self.s.reply)
 
+  def test_known_value_is_absent_from_target_caches_on_arrival(self):
+    credential = 'MarkerCredentialValue'
+    head = 'structdir/' + ('abcdefg/' * 10) + 'ab/'
+    self.assertGreater(len(head), 80)
+    rel = head + credential + '.txt'
+    kept = head + '…' + '.txt'
+    for flag in (True, False, None):
+      with self.subTest(flag=flag):
+        self._open(flag)
+        self.tool('a', 'execute', rawInput={
+            'command': f'curl -H "Authorization: Bearer {credential}"'})
+        self.tool('p', 'read', locations=[{'path': rel}])
+        self.tool('o', 'read', locations=[{'path': '../private'}])
+        stored = self.s.steps.find('p').target
+        legacy = self.s.tools['p'][1]
+        self.assertEqual(stored, kept)
+        self.assertEqual(legacy, 'Read ' + kept)
+        for cached in (stored, legacy):
+          self.assertNotIn(credential, cached)
+          self.assertNotIn('MarkerCred', cached)
+          self.assertIn(head, cached)
+        self.assertGreater(len(stored), 80)
+        self.assertEqual(self.s.steps.find('o').target, '<outside workspace>')
+        self.assertEqual(self.s.tools['o'][1], 'Read <outside workspace>')
+
   def test_suppress_stops_at_the_same_id_bound_as_feed(self):
     thought = ThoughtHeadline()
     for i in range(256):
