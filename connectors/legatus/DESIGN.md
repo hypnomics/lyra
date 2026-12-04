@@ -628,12 +628,17 @@ Since the cutover, Legatus check-ins carry neither `usage` nor `account`, so the
 - Legatus reads only the email field. Token fields are never read into memory beyond the JSON parse, never logged and never sent.
 - `account_secret` comes from the credentials or the check-in reply. It is stored with the handle's credentials (`0600`) and never logged. `doctor` shows only the key's first 8 hex characters.
 - `label` is omitted, so the server keeps the pool's label. `subscription` is omitted, because `/quota` has no plan tier.
-- **Enable per host:** `account_report` defaults to `false`. Before setting it to `true`, the operator checks that `doctor`'s key prefix matches the agent's current pool. Otherwise the server would move the agent into a new pool.
+- **Enable per handle (Rick #8452):** `account_report` is a per-session setting and defaults to `false`. The server does not reveal a pool's key, so the check runs after the first report:
+  - Enable one handle per pool first. After its first check-in with `account`, Legatus reads `/api/v1/me`.
+  - **Same pool id:** the handle is verified, and the owner's pool view shows the member as `detected`. The pool's other handles follow one at a time.
+  - **Pool id changed:** Legatus stops sending `account` for that handle at once and records the move in `status`. `doctor` says the owner must move it back or merge the pools.
+- **Missing or changed identity:** that handle sends no `account`, and its pool stays on the sidecar. `doctor` says why without printing the email, the key or a token. Only a verified key's first 8 hex characters may appear.
 
 ### 19.3 Quota
 
 - The provider entry names a zero-token `quota_cmd`. For agy this is `agy -p /quota --output-format json`, run with the session's profile (`profile_arg` / `profile_env`).
-- It runs **once per distinct profile** every `quota_interval_seconds` (default 180, minimum 60). It runs in a worker thread off the turn and check-in path, with a 30 s timeout. It never starts a provider turn.
+- It runs **once per distinct verified account** every `quota_interval_seconds` (default 180, minimum 60). It runs in a worker thread off the turn and check-in path, with a 30 s timeout. It never starts a provider turn.
+- **Cache per verified account (Rick #8452):** the identity is read before and after each run. If it differs, the result is discarded. If a profile's account changes, its cached sample is dropped and never attached to the new key, and nothing moves silently. A profile without a verified identity is polled on its own and never shares a sample.
 - **agy parser:** `command.data.groups[].buckets[]` maps to `usage.metrics` as follows. The names match the sidecar's, so the board does not change at cutover.
   - `gemini-weekly` gives "Gemini Weekly", and `gemini-5h` gives "Gemini 5-hour", both in group "Gemini".
   - `3p-weekly` gives "Claude/GPT Weekly", and `3p-5h` gives "Claude/GPT 5-hour", both in group "Claude/GPT".
@@ -642,11 +647,16 @@ Since the cutover, Legatus check-ins carry neither `usage` nor `account`, so the
   - `resets_at` is the bucket's `reset_time`, omitted when it is empty or starts with `1970-01-01`. At most 12 metrics are sent.
 - Every session sends its profile's latest metrics as `usage`. The server keeps them only from the pool's reporter.
 - **Failures:** a timeout, a non-zero exit or a parse failure keeps the last good metrics for 10 minutes, then `usage` is omitted. The error is logged locally without command output.
+- **Fresh versus accepted (Rick #8452):** the 10 minutes count from the last **successful poll**, never from a retry or a check-in. The server refreshes `reported_at` on every accepted submission, so `accepted_usage: true` alone does not prove a fresh measurement. Omitting `usage` does not clear the board's old value; it only stops refreshing it.
 - **Providers without a `quota_cmd`** (grok for now) omit `usage`. Grok gets its own command and parser later.
 
 ### 19.4 Cutover
 
-Install the release, set `account_report` on each host after the prefix check, and confirm that `accepted_usage` is true for the reporters. Only then stop the sidecar. The sidecar and Legatus must not both report after that.
+Per pool, in this order. The sidecar sends no `account`, so it must stop **before** any handle sends one; otherwise each sidecar check-in clears the pool key again.
+
+i. Install the release with `account_report: false`. Legatus and the sidecar both send usage and no account.
+ii. Retire the sidecar for a pool only after the pool's **designated reporter** has its own native check-in accept a sample from a fresh native poll. A non-reporter's `accepted_usage: false` is normal. If a reporter fails, keep its sidecar.
+iii. Then enable `account_report` per handle, as in 19.2.
 
 ### 19.5 Tests
 
@@ -654,5 +664,9 @@ Install the release, set `account_report` on each host after the prefix check, a
 - The key equals lyra-link's `compute_key` for the same email. The token-file email wins over `google_accounts.json`. No file means no `account`, and `doctor` says why.
 - No token field and no secret appear in logs, `status`, `doctor` or the check-in, apart from the account key.
 - Once the account is known, every check-in carries it. With `account_report: false`, none does.
-- Two handles on one profile give one quota run per interval. Two profiles give two.
+- Two handles on one verified account give one quota run per interval. Two accounts give two.
+- An account change at the same profile path drops the old sample and attaches nothing to the new key.
+- On a host where only one of two handles verifies, only that handle sends `account`, and the other's pool stays as it was.
+- A pool id change after the first `account` stops account reporting for that handle and shows up in `status` and `doctor`.
+- The grace period counts from the last successful poll. Retries and accepted check-ins do not extend it.
 - The timeout, the 10-minute expiry and a parse failure behave as described in 19.3, and no check-in or turn waits on the quota command.
