@@ -413,11 +413,13 @@ class ModelControl:
   """
 
   def __init__(self, handle, cfg, discover=discover_catalog, apply=apply_config, clock=time.time, log=None,
-               is_busy=None, turn_lock=None, current_status=None, *, accept_model_labels=True):
+               is_busy=None, turn_lock=None, current_status=None, *, accept_model_labels=True, require_target_id=False):
     """`is_busy()` reads the live turn state; `turn_lock()` returns activity.turn_lock for the
     owner. Without them (tests, other runtimes) the switch relies on the check-in's busy flag.
     `current_status()` reads the session's model and effort now (the statusline snapshot), used
-    to reconcile a switch whose outcome is unknown."""
+    to reconcile a switch whose outcome is unknown. With `require_target_id`, the adapter
+    calls `on_target(raw_id)` before switching and supplies the observed target_id in its
+    local check-in status for recovery."""
     self.cfg = {**cfg, 'handle': handle}
     self.handle = handle
     self._discover, self._apply, self._clock = discover, apply, clock
@@ -426,6 +428,7 @@ class ModelControl:
     self._turn_lock = turn_lock or (lambda: contextlib.nullcontext(activity.Gate(True)))
     self._current_status = current_status or (lambda: None)
     self._accept_model_labels = accept_model_labels
+    self._require_target_id = require_target_id
     self.pending = self._discover(self.cfg)         # reported with the first check-in
     self.sent = None
     self.discovered_at = clock()
@@ -545,7 +548,7 @@ class ModelControl:
     self._ack(client, rid, record['status'], error=record.get('error'), model=record.get('model'),
               effort=record.get('effort'))
 
-  def _reconcile(self, model, effort, reported, error):
+  def _reconcile(self, model, effort, reported, error, *, target_id=None):
     """The record for a switch whose outcome is unknown: applied when the session now runs the
     desired model (id or label) and effort, else failed with `error`."""
     try:
@@ -553,13 +556,20 @@ class ModelControl:
     except Exception:  # noqa: BLE001  an unreadable snapshot counts as no evidence
       now = None
     current = now if isinstance(now, dict) and now.get('model') else (reported if isinstance(reported, dict) else {})
-    names = {model}
-    if self._accept_model_labels:
-      for catalog in (self.sent, self.pending):
-        entry = next((m for m in (catalog or {}).get('models') or [] if m.get('id') == model), None)
-        if entry:
-          names.add(entry.get('label'))
-    if current.get('model') in names and (effort is None or current.get('effort') == effort):
+    if self._require_target_id:
+      # A refreshed catalog may reassign the old logical ID. An older claim
+      # with no underlying target cannot establish which model was requested.
+      model = current.get('model')
+      matches = bool(model and target_id and current.get('attached') and current.get('target_id') == target_id)
+    else:
+      names = {model}
+      if self._accept_model_labels:
+        for catalog in (self.sent, self.pending):
+          entry = next((m for m in (catalog or {}).get('models') or [] if m.get('id') == model), None)
+          if entry:
+            names.add(entry.get('label'))
+      matches = current.get('model') in names
+    if matches and (effort is None or current.get('effort') == effort):
       return {'status': 'applied', 'error': None, 'model': model, 'effort': current.get('effort')}
     return {'status': 'failed', 'model': None, 'effort': None, 'error': error}
 
@@ -589,7 +599,8 @@ class ModelControl:
                   'effort': out['effort']}
       else:
         record = self._reconcile(model, effort, reported,
-                                 'interrupted: the connector stopped during the switch; it was not repeated')
+                                 'interrupted: the connector stopped during the switch; it was not repeated',
+                                 target_id=claim.get('target_id'))
       if superseded:
         record = {'status': 'superseded', 'model': model, 'observed_model': reported.get('model'),
                   'reconciled_status': record['status']}
@@ -659,8 +670,11 @@ class ModelControl:
         def spawned(runner_pid):
           claim['runner_pid'] = runner_pid
           self._remember(rid, claim)           # only once this is on disk may the hook start
+        def remember_target(target_id):
+          claim['target_id'] = target_id
+          self._remember(rid, claim)
         result = self._apply(self.cfg, model, effort, request_id=rid, gate=gate, on_spawn=spawned,
-                             work_dir=str(work))
+                             work_dir=str(work), **({'on_target': remember_target} if self._require_target_id else {}))
         if result.get('unstopped'):
           # Its hook could not be stopped: the claim and its pid record stay, so turn admission and
           # recovery keep waiting for that hook instead of anything being reported now.
@@ -668,7 +682,8 @@ class ModelControl:
           return
         if result.get('interrupted'):
           # The hook was stopped mid-switch: whatever it already changed decides the outcome.
-          record = self._reconcile(model, effort, reported, f"interrupted: {result.get('error')}")
+          record = self._reconcile(model, effort, reported, f"interrupted: {result.get('error')}",
+                                   target_id=claim.get('target_id'))
         else:
           record = {'status': 'applied' if result.get('ok') else 'failed', 'error': result.get('error'),
                     'model': result.get('model'), 'effort': result.get('effort')}

@@ -983,9 +983,11 @@ class Loopback(Isolated, fixture.ServerCase):
                 await worker.adapter.close()
         asyncio.run(verify())
 
-    def check_model_only_restart(self, requested_raw, observed_raw, expected_status):
+    def check_model_only_restart(self, requested_raw, observed_raw, expected_status, *, grow_catalog=False,
+                                 legacy_claim=False):
         labels = {"solo": "Solo", "n-low": "Neon (Low)", "Neon": "Classic", "Classic": "Compact"}
-        self.model_script("solo", tuple(labels), labels)
+        initial = {raw: name for raw, name in labels.items() if not (grow_catalog and raw == "Classic")}
+        self.model_script("solo", tuple(initial), initial)
 
         async def verify():
             previous = self.session()
@@ -996,9 +998,19 @@ class Loopback(Isolated, fixture.ServerCase):
                 st, result = self.owner_client.call("PUT", path, {"model": requested})
                 self.assertEqual(st, 200, result)
                 rid = result["model_config"]["request_id"]
-                previous.client.model_config_ack(rid, "applying")
-                previous.models._remember(rid, {"status": "applying", "model": requested, "effort": None,
-                                                "started_at": 0})
+                set_model = previous.adapter.set_model
+                async def crash_after_switch(raw):
+                    self.assertEqual(previous.models.ledger()[rid].get("target_id"), raw)
+                    await set_model(raw)
+                    raise RuntimeError("simulated crash before recording the ACP result")
+                with patch.object(previous.models, "_clock", return_value=time.time() - 3600), \
+                        patch.object(previous.adapter, "set_model", side_effect=crash_after_switch):
+                    with self.assertRaisesRegex(RuntimeError, "simulated crash"):
+                        await previous.beat(False)
+                if legacy_claim:
+                    claim = previous.models.ledger()[rid]
+                    claim.pop("target_id", None)
+                    previous.models._remember(rid, claim)
             finally:
                 await previous.adapter.close()
             self.model_script(observed_raw, tuple(labels), labels)
@@ -1010,21 +1022,30 @@ class Loopback(Isolated, fixture.ServerCase):
                 self.assertEqual(ack["status"], expected_status)
                 self.assertEqual((status["model"], status.get("effort")), restarted.choices.selection(observed_raw))
                 if expected_status == "applied":
-                    self.assertEqual(status["effort"], "Low")
-                    self.assertEqual((ack["applied_model"], ack["applied_effort"]), (status["model"], status["effort"]))
-                    self.assertEqual(restarted.models.ledger()[rid]["effort"], "Low")
+                    self.assertEqual((ack["applied_model"], ack["applied_effort"]),
+                                     (status["model"], status.get("effort")))
+                    self.assertEqual(restarted.models.ledger()[rid]["effort"], status.get("effort"))
             finally:
                 await restarted.adapter.close()
 
         asyncio.run(verify())
         methods = [json.loads(line).get("method") for line in self.trace.read_text(encoding="utf-8").splitlines()]
-        self.assertNotIn("session/set_model", methods)
+        self.assertEqual(methods.count("session/set_model"), 1)
 
     def test_observed_effort_is_acknowledged_after_model_only_restart(self):
         self.check_model_only_restart("n-low", "n-low", "applied")
 
     def test_colliding_label_cannot_confirm_a_different_model_after_restart(self):
         self.check_model_only_restart("Neon", "Classic", "failed")
+
+    def test_reassigned_id_cannot_confirm_a_different_raw_target(self):
+        self.check_model_only_restart("Neon", "Classic", "failed", grow_catalog=True)
+
+    def test_renamed_target_acknowledges_its_current_logical_id(self):
+        self.check_model_only_restart("Neon", "Neon", "applied", grow_catalog=True)
+
+    def test_unpinned_legacy_claim_cannot_confirm_a_reassigned_id(self):
+        self.check_model_only_restart("Neon", "Classic", "failed", grow_catalog=True, legacy_claim=True)
 
     def test_restart_reconciles_replaced_switch_before_prompt(self):
         self.model_script("small", ("small", "medium", "large"))
@@ -1180,7 +1201,7 @@ class Loopback(Isolated, fixture.ServerCase):
             self.cli("stop")
             self.assertEqual(proc.wait(timeout=20), 0)
 
-    def switch_timeout(self, observed, effort_only=False):
+    def switch_timeout(self, observed, effort_only=False, *, add_variant=False):
         # Only this peer delays set_model. Its original child can still finish
         # the request after the host's timeout. A new child reads the new script.
         peer = self.root / "delayed.py"
@@ -1202,7 +1223,9 @@ class Loopback(Isolated, fixture.ServerCase):
             await worker.connect()
             old = worker.adapter.connection
             try:
-                self.model_script(observed, labels=labels)
+                refreshed = ("small", "large", "other-high") if add_variant else ("small", "large")
+                labels_after = {**labels, "other-high": "Neon (High)"} if add_variant else labels
+                self.model_script(observed, refreshed, labels=labels_after)
                 path = f"/api/v1/admin/principals/{self.pid}/model-config"
                 request = {"effort": "High"} if effort_only else {"model": "large"}
                 st, payload = self.owner_client.call("PUT", path, request)
@@ -1243,6 +1266,9 @@ class Loopback(Isolated, fixture.ServerCase):
 
     def test_replacement_on_same_model_with_wrong_effort_fails(self):
         self.switch_timeout("small", effort_only=True)
+
+    def test_duplicate_variant_after_timeout_cannot_confirm_another_raw_id(self):
+        self.switch_timeout("other-high", effort_only=True, add_variant=True)
 
     def test_handshake_timeout_isolated_from_sibling(self):
         other = "test-timeout-sibling"
