@@ -63,13 +63,18 @@ def state_dir():
 def private_directory(path):
     if path.resolve() != path:
         raise ValueError(f"redirected directory: {path}")
+    if not path.parent.exists():
+        private_directory(path.parent)
     try:
-        path.mkdir(mode=0o700, parents=True)
+        path.mkdir(mode=0o700)
     except FileExistsError:
         check_private(path, directory=True)
     else:
         if os.name == "nt":
             _secure_directory(path)
+        else:
+            path.chmod(0o700)
+            check_private(path, directory=True)
     return path
 
 

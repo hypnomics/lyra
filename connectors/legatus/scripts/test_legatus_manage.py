@@ -138,7 +138,10 @@ class Roster(Isolated, unittest.TestCase):
         workspace = rows["first"]["workspace"]
         self.assertTrue((workspace / ".git").exists())
         self.cli("remove", "first", "--purge", "--confirm", "first")
-        self.assertEqual(config.load(), (root, {}))
+        self.assertEqual(config.load(allow_empty=True), (root, {}))
+        self.assertIn("no configured sessions", self.cli("run", "--once", check=False).stderr)
+        self.cli("add", "first")
+        self.assertIn("first", config.load()[1])
         self.assertTrue(workspace.is_dir())
 
     def test_legacy_layout_moves_marker_and_refuses_two_destinations(self):

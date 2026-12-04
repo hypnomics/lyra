@@ -220,8 +220,12 @@ def stage(source, tag, tree, parent):
             if os.name != "nt":
                 for folder in sorted((p for p in staged.rglob("*") if p.is_dir()), reverse=True):
                     folder.chmod(0o555)
-                staged.chmod(0o555)
+            # Changing a directory's parent updates its ".." entry on POSIX.
+            # Leave the payload root writable until the rename has completed.
             staged.rename(destination)
+        if os.name != "nt":
+            # A retry also finishes sealing a release interrupted at the rename.
+            destination.chmod(0o555)
     return pin
 
 
