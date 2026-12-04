@@ -22,6 +22,10 @@ class Releases(Isolated, unittest.TestCase):
         self.git("init", "-q")
         for component in release.COMPONENTS:
             (self.repo / "connectors" / component / "scripts").mkdir(parents=True)
+        manager = self.repo / release.MANAGER_FILE
+        manager.parent.mkdir()
+        manager.write_text("# test release manager\n", encoding="utf-8")
+        (self.repo / release.PROTOCOL_FILE).write_bytes(b"1\n")
         self.v1 = self.tag("v1")
         self.v2 = self.tag("v2")
 
@@ -43,6 +47,146 @@ class Releases(Isolated, unittest.TestCase):
 
     def install(self):
         self.cli("install", "--from", str(self.repo), "--tag", "v1", "--tree", self.v1)
+
+    def stage_host_sources(self):
+        scripts = Path(legatus.__file__).parent
+        staged = self.repo / "connectors"
+        for component, library in (("legatus", "legatuslib"), ("lyra-link", "lyralib")):
+            source = scripts.parents[1] / component / "scripts" / library
+            shutil.copytree(source, staged / component / "scripts" / library,
+                            dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copyfile(scripts / "legatus.py", staged / "legatus/scripts/legatus.py")
+        shutil.copyfile(scripts.parent / "RELEASE_PROTOCOL", staged / "legatus/RELEASE_PROTOCOL")
+        return staged / "legatus"
+
+    def test_launcher_versions_roundtrip_through_the_stable_path(self):
+        staged = self.stage_host_sources()
+        scripts = staged / "scripts"
+        operator = scripts / "legatus.py"
+        manager = scripts / "legatuslib/release.py"
+        current_manager = manager.read_bytes()
+        manager.write_text(manager.read_text(encoding="utf-8").replace(
+            "# legatus-managed-launcher\n", "# legatus-managed-launcher\n# old fixture launcher\n", 1), encoding="utf-8")
+        log = self.root / "restart.log"
+        (scripts / "legatuslib/service.py").write_text(
+            "def restart():\n    with open(" + repr(str(log)) + ", 'a') as out: out.write('restart\\n')\n", encoding="utf-8")
+
+        def tag_current(tag):
+            self.git("add", "connectors")
+            self.git("commit", "-qm", tag)
+            self.git("tag", tag)
+            return self.git("rev-parse", tag + "^{tree}")
+
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        old = tag_current("old-host")
+        subprocess.run([sys.executable, "-B", str(operator), "install", "--from", str(self.repo), "--tag", "old-host",
+                        "--tree", old], capture_output=True, check=True, creationflags=flags)
+        launcher = self.state / "legatus.py"
+        self.assertIn(b"old fixture launcher", launcher.read_bytes())
+        manager.write_bytes(current_manager)
+        new = tag_current("new-host")
+        self.definition["server"] = "http://127.0.0.1:9"
+        self.save_config()
+        directory = config.private_directory(self.state / "sessions/agy-test")
+        identity.private_json(directory / "credentials.json", {"server": self.definition["server"], "token": "fixture"})
+        serving = None
+
+        def stop_serving():
+            if serving is not None and serving.poll() is None:
+                try:
+                    host.request(self.state, "stop")
+                    serving.wait(timeout=10)
+                finally:
+                    if serving.poll() is None:
+                        serving.kill()
+                        serving.wait(timeout=10)
+
+        try:
+            for count, args in enumerate((["--from", str(self.repo), "--tag", "new-host", "--tree", new],
+                                          ["--rollback"]), start=1):
+                with subprocess.Popen([sys.executable, "-B", str(launcher), "upgrade", *args], stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, text=True, creationflags=flags) as switching:
+                    deadline = time.monotonic() + 20
+                    while switching.poll() is None and time.monotonic() < deadline:
+                        if log.is_file() and len(log.read_text().splitlines()) == count:
+                            break
+                        time.sleep(0.05)
+                    self.assertTrue(log.is_file() and len(log.read_text().splitlines()) == count)
+                    stop_serving()
+                    serving = subprocess.Popen([sys.executable, "-B", str(launcher), "run"], stdin=subprocess.DEVNULL,
+                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
+                    _, errors = switching.communicate(timeout=40)
+                    self.assertEqual(switching.returncode, 0, errors)
+                pins = release.read_pointers(self.state)
+                self.assertNotIn("before_restart", pins)
+                self.assertEqual(pins["active"]["tree"], new if count == 1 else old)
+                self.assertEqual(host.request(self.state, "identify"), {
+                    "ok": True, "activation": pins["activation"], "tree": pins["active"]["tree"], "pid": serving.pid})
+            self.assertEqual(log.read_text().splitlines(), ["restart", "restart"])
+            self.assertEqual(launcher.read_bytes(), release.LAUNCHER.encode())
+        finally:
+            stop_serving()
+
+    def test_incompatible_tags_are_refused_before_export_or_recovery(self):
+        self.install()
+        # Leave a valid pending upgrade. An incompatible request must not even
+        # complete the previous restart as a side effect of checking its tag.
+        with self.assertRaises(KeyboardInterrupt):
+            release.change(self.state, upgrade=True, source=self.repo, tag="v2", tree=self.v2,
+                           restart=Mock(side_effect=KeyboardInterrupt))
+        pointers = self.state / "release/active.json"
+        launcher = self.state / "legatus.py"
+        saved = (pointers.read_bytes(), launcher.read_bytes())
+        manager = self.repo / release.MANAGER_FILE
+        protocol = self.repo / release.PROTOCOL_FILE
+        for tag, has_manager, value in (("wave1", False, None), ("pre-identify", True, None),
+                                        ("protocol-zero", True, b"0\n"), ("two-lines", True, b"1\n2\n")):
+            if has_manager:
+                manager.write_bytes(b"# pre-identify manager\n")
+            else:
+                manager.unlink(missing_ok=True)
+            if value is None:
+                protocol.unlink(missing_ok=True)
+            else:
+                protocol.write_bytes(value)
+            tree = self.tag(tag)
+            for upgrade in (False, True):
+                restart = Mock()
+                with patch.object(release, "export_connectors") as export, self.assertRaisesRegex(ValueError, tag):
+                    release.change(self.state, upgrade=upgrade, source=self.repo, tag=tag, tree=tree, restart=restart)
+                restart.assert_not_called()
+                export.assert_not_called()
+                self.assertFalse((self.state / "release" / tag).exists())
+                self.assertEqual((pointers.read_bytes(), launcher.read_bytes()), saved)
+
+    def test_unknown_or_redirected_launcher_refused_before_staging(self):
+        self.install()
+        launcher = self.state / "legatus.py"
+        state = self.state / "release/active.json"
+        original = state.read_bytes()
+        def refused():
+            restart = Mock()
+            with self.assertRaises(ValueError):
+                release.change(self.state, upgrade=True, source=self.repo, tag="v2", tree=self.v2, restart=restart)
+            restart.assert_not_called()
+            self.assertEqual(state.read_bytes(), original)
+            self.assertFalse((self.state / "release/v2").exists())
+
+        launcher.write_bytes(b"# other operator script\n")
+        refused()
+        self.assertEqual(launcher.read_bytes(), b"# other operator script\n")
+        target = launcher.with_name("other.py")
+        launcher.rename(target)
+        target.write_bytes(release.LAUNCHER.encode())
+        try:
+            launcher.symlink_to(target)
+        except OSError as exc:
+            if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Windows symbolic-link privilege unavailable")
+            raise
+        refused()
+        self.assertTrue(launcher.is_symlink())
+        self.assertEqual(target.read_bytes(), release.LAUNCHER.encode())
 
     def test_pins_activation_restart_rollback_and_idempotence(self):
         self.install()
@@ -111,13 +255,7 @@ class Releases(Isolated, unittest.TestCase):
         self.assertEqual(self.launch(), "v2")
 
     def test_retry_identifies_the_running_host_even_after_the_pointer_changes(self):
-        scripts = Path(legatus.__file__).parent
-        staged = self.repo / "connectors"
-        for component, library in (("legatus", "legatuslib"), ("lyra-link", "lyralib")):
-            source = scripts.parents[1] / component / "scripts" / library
-            shutil.copytree(source, staged / component / "scripts" / library,
-                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        shutil.copyfile(scripts / "legatus.py", staged / "legatus/scripts/legatus.py")
+        self.stage_host_sources()
         self.git("add", "connectors")
         self.git("commit", "-qm", "installed host")
         self.git("tag", "host-a")
