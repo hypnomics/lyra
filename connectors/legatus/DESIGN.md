@@ -265,7 +265,8 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
   - finishes or hands off its running turn;
   - writes a short handoff note, `HANDOFF-<handle>.md`, in its workspace (open tasks, what it was doing, where its notes are).
 - **Per agent:**
-  i. Add the session to `host.json`: handle, provider `agy`, `workspace` and its own `profile_dir`.
+  i. Add the session to `host.json`: handle, provider `agy` and `workspace`.
+     - **`profile_dir` is optional (Task #91 prep #7109-#7117):** when the agents already share the host's default provider profile, leave it out, and every session keeps that signed-in profile exactly as today. A separate profile needs its own owner sign-in.
      - **Per-session settings (Boris #6859):** a session may set its own `profile_dir`, plus optional extra `args` and `env` for the provider command. These override the provider entry, because agents on one host need isolated profiles.
      - **Workspace:** a local, non-synced git checkout, never a cloud-synced folder, so `.lyra/attachments/` stays off synced storage.
   ii. Stop the interactive session's Lyra side. Its in-flight turn must be finished, otherwise a message it already took would be redelivered.
