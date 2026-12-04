@@ -34,6 +34,22 @@ def expand_argv(argv, directory):
     return expanded
 
 
+def provider_environment(cfg):
+    """Use the same profile and environment precedence for ACP and quota subprocesses."""
+    env = dict(os.environ)
+    configured = cfg.get("env", {})
+    profile_env = cfg.get("profile_env")
+    if os.name == "nt":
+        configured = {k.upper(): v for k, v in configured.items()}
+        profile_env = profile_env.upper() if profile_env else None
+    if cfg.get("profile_dir") and profile_env:
+        env[profile_env] = str(cfg["profile_dir"])
+    env.update(configured)
+    reserved = {"LYRA_LEGATUS_STATE_DIR", "LYRA_LEGATUS_CONFIG", "LYRA_LINK_STATE_DIR",
+                "GROK_SESSION_ID", "GROK_AGENT"}
+    return {k: v for k, v in env.items() if k.upper() not in reserved}
+
+
 def _explicit_token(provider, key):
     """Return (value, was_set). Explicit null is allowed. Omitted keys are not set."""
     if key not in provider:
@@ -186,6 +202,18 @@ def validate(cfg, *, allow_empty=False):
             profile_arg = None if grok_like else "--gemini-dir"
         if not env_set:
             profile_env = "GROK_HOME" if grok_like else None
+        quota_cmd = provider.get("quota_cmd")
+        if quota_cmd is not None and (not isinstance(quota_cmd, list) or not quota_cmd or
+                                      not all(isinstance(arg, str) and arg and "\x00" not in arg for arg in quota_cmd)):
+            raise ValueError("quota_cmd must be a nonempty argv list")
+        interval = provider.get("quota_interval_seconds", cfg.get("quota_interval_seconds", 180))
+        if type(interval) is not int or interval < 60:
+            raise ValueError("quota_interval_seconds must be an integer of at least 60")
+        if quota_cmd and profile and not (profile_arg or profile_env):
+            raise ValueError("a profile-scoped quota_cmd requires profile_arg or profile_env")
+        account_report = row.get("account_report", False)
+        if type(account_report) is not bool:
+            raise ValueError("account_report must be a per-session boolean")
         capabilities = {k: row.get(k, cfg.get(k)) for k in ("images", "files") if k in row or k in cfg}
         if any(type(v) is not bool for v in capabilities.values()):
             raise ValueError("images and files must be booleans")
@@ -194,6 +222,7 @@ def validate(cfg, *, allow_empty=False):
             raise ValueError("show_program_names must be a boolean")
         sessions[handle] = dict(handle=handle, drain_seconds=drain, provider=provider_key, lyra_provider=lyra_provider,
                                 argv=argv + args, env=env, show_program_names=show_program_names,
+                                account_report=account_report, quota_cmd=quota_cmd, quota_interval_seconds=interval,
                                 workspace=workspace, enforces_read_permission=enforces_reads, **capabilities,
                                 permission_policy=policy, teammate_policy=teammate_policy, guest_policy=guest_policy,
                                 profile_dir=profile, profile_arg=profile_arg, profile_env=profile_env,

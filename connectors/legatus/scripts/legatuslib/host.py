@@ -13,6 +13,7 @@ import time
 from .config import DEFAULT_DRAIN_SECONDS, check_private
 from .connector import store
 from .session import Session
+from .quota import QuotaCache
 
 
 @contextmanager
@@ -77,7 +78,8 @@ async def run(root, configs, once=False, selection=None):
         def force_due(at=None):
             return deadline is not None and (time.monotonic() if at is None else at) >= deadline
 
-        sessions = {h: Session(cfg, stop, force_due=force_due) for h, cfg in configs.items()}
+        quota_cache = QuotaCache()
+        sessions = {h: Session(cfg, stop, force_due=force_due, quota_cache=quota_cache) for h, cfg in configs.items()}
 
         def force():
             nonlocal forcing, deadline
@@ -170,6 +172,7 @@ async def run(root, configs, once=False, selection=None):
                     session.save(phase="stopped", message_id=None, last_error=type(result).__name__)
             return all(result is True for result in results)
         finally:
+            quota_cache.close()
             if timer is not None:
                 timer.cancel()
             stop.set()
