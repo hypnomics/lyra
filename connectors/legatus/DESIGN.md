@@ -487,6 +487,8 @@ During real turns the live view shows that the agent is alive, but not what each
 - **`text`** is the step abstract, plain text with no leading colon, capped at 80 characters after the filter.
 - The board shows the tag as a small inline capsule followed by the text, with no separator (server and board half: Claude and Gem, per #7738).
 - **Compatibility:** Legatus sends `tag` only when the server's check-in reply advertises `progress_bullet_tag`. Otherwise it sends the §14.1 text ("Ran `grep`"). Old boards are not affected.
+- **Server checks (Claude #7758):** a tag that does not match returns `422 bad_progress` and is never cut silently. Legatus validates `tag` before sending. If a `422 bad_progress` still occurs, it resends that update once without tags and logs the case locally.
+- Every step that rebuilds bullets keeps `tag`, including the lyra-link progress cleaner, which today rebuilds bullets as `{text, state}`. Tag case is kept, so `WebFetch` and `mcp__server__tool` fit.
 
 ### 17.3 Where the step abstract comes from
 
