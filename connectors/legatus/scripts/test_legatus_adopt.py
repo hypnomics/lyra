@@ -259,7 +259,6 @@ class AttachmentStorage(Isolated, unittest.TestCase):
         self.assertEqual(cfg["argv"], self.definition["providers"]["agy"]["command"] + ["own"])
         self.assertEqual(cfg["env"], {"MODE": "own"})
 
-    @patch.dict(os.environ, {"GIT_CONFIG_COUNT": "0"})
     def test_git_exclusion_and_pruning(self):
         subprocess.run(["git", "init", "-q", str(self.workspace)], check=True)
         directory = attachments.directory(self.workspace, "test", 1, create=True)

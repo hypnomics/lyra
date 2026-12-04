@@ -40,11 +40,16 @@ class Isolated:
                                "locations": [{"path": "sample.txt"}]}},
                    {"update": {"sessionUpdate": "agent_message_chunk",
                                "content": {"type": "text", "text": "hello world"}}}])
+        git_config = self.root / "empty.gitconfig"
+        git_config.touch()
         env = patch.dict(os.environ, {"HOME": str(self.root), "USERPROFILE": str(self.root),
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": str(git_config), "GIT_CONFIG_COUNT": "0",
             "LYRA_LEGATUS_STATE_DIR": str(self.state), "LYRA_LINK_STATE_DIR": str(self.state / "sessions"),
             "LYRA_LEGATUS_CONFIG": str(self.cfg)})
         env.start()
         self.addCleanup(env.stop)
+        os.environ.pop("GIT_CONFIG_PARAMETERS", None)
+        os.environ.pop("GIT_CONFIG", None)
         self.definition = {"server": getattr(self, "base", "http://127.0.0.1"), "providers": {"agy": {
             "command": [sys.executable, "-B", str(SCRIPTS / "fake_acp_agent.py"), "--script", str(self.script), "--trace", str(self.trace)],
             "profile_dir": str(self.root / "unused-profile")}}, "workspaces": [str(self.workspace)],
