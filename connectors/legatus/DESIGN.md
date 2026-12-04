@@ -255,7 +255,7 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
 
 - `status` fills a missing principal id from `/api/v1/me` at start (credentials older than F2).
 - A clean start clears a stale `last_error`.
-- A clean `legatus stop` between the ack and the prompt replies at once, not at the next start (#4836). Since §16.3 the reply is the restart sentence, and a stop drains first.
+- An acknowledged turn is in flight even before its prompt. On a clean `legatus stop` it runs under the §16.3 drain and posts its normal outcome. Only a forced end of unfinished work posts the restart sentence, at once, not at the next start (#4836).
 
 ### 13.8 Migration runbook (one batch, owner #6759)
 
@@ -452,10 +452,14 @@ Status: contract draft by deni for Task #91, open to co-design by Gem and Claude
 
 - **Planned stop drains (Gem #8319, Wave 2 rollout):** `stop`, `upgrade`, `--rollback` and a service stop first stop claiming new deliveries, then let every in-flight turn finish, up to `drain_seconds` (default 600), before the process exits.
   - The drain is shown in presence and in `status` as `draining`.
+  - **One host-wide deadline (Rick #8326):** the first stop closes claim admission for every handle at once, and all handles share one deadline. No new claim request starts after it.
+  - **A claim already in the air:** a lease returned before the deadline is acked, recorded in the ledger and drained like any in-flight turn. A lease returned after the deadline is neither acked nor prompted; the server's lease expiry redelivers it. A message is never lost silently.
   - A second signal or the drain timeout interrupts what is left. Each such turn replies "The host restarted before the turn could finish. Please send it again.", the same sentence that crash recovery uses.
+  - **The first outcome wins:** once a turn's reply or no-reply is decided and recorded, a later signal or timeout never replaces it. The recorded outcome is delivered idempotently, and again at the next start if the board was unavailable.
   - "Stopped on request." stays reserved for a requested interrupt (§18.4). A host stop is never reported as one.
   - Generated service files allow the drain: systemd `TimeoutStopSec` and launchd `ExitTimeOut` are `drain_seconds` plus 30.
-  - Tests: a stop during a turn lets it finish and posts its real reply; a stop between the ack and the prompt still runs the turn; the timeout and a second signal post the restart sentence; no new claim starts while draining.
+  - Tests: a stop during a turn lets it finish and posts its real reply; a stop between the ack and the prompt still runs the turn; the timeout and a second signal post the restart sentence; no new claim starts while draining; a lease returned after the deadline is not acked.
+  - **Two handles, one drain:** one finishes normally and the other reaches the deadline. After the restart, each message has exactly one outcome, no provider prompt repeats, and no reply is posted twice. The service stop timeout leaves room for cleanup only; it never extends the drain.
 
 ### 16.4 Several agents, one provider, one machine
 
@@ -583,7 +587,7 @@ It falls back to "Working" only when none of these exist.
 
 The ending is decided by what Legatus did, never by provider labels:
 
-- **A local `cancel()` was requested:** "Stopped on request."
+- **A local `cancel()` was requested:** the recorded reason picks the wording. An interrupt from the board or a teammate gives "Stopped on request."; a cancel forced by host shutdown (§16.3) gives the restart sentence. The transport call is the same.
 - **No local cancel, and a permission was denied this turn:** the §13.2 denial reply, whatever the `stopReason` is. Grok ends a rejected permission with `cancelled`.
 - **No local cancel and no denial:** the final answer if there is one, otherwise the §13.3 fallback.
 - The public reply is resolved once, in this order, whatever the `stopReason` (`end_turn`, `cancelled`, `refusal`, ...) and whatever trailing text came with it. A `refusal` never discards a non-empty final answer.
