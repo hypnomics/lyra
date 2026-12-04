@@ -126,6 +126,8 @@ async def run(root, configs, once=False):
                 for sig in (signal.SIGTERM, signal.SIGINT):
                     previous[sig] = signal.signal(sig, lambda *_: loop.call_soon_threadsafe(stop.set))
             await server.start_serving()
+            from .release import announce_serving
+            announce_serving(root)
             tasks = [asyncio.create_task(session.run(once)) for session in sessions.values()]
             results = await asyncio.gather(*tasks, return_exceptions=True)
             for session, result in zip(sessions.values(), results):
@@ -141,3 +143,4 @@ async def run(root, configs, once=False):
             for sig, old in previous.items():
                 signal.signal(sig, old)
             path.unlink(missing_ok=True)
+            (root / "serving.json").unlink(missing_ok=True)

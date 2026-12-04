@@ -231,7 +231,7 @@ def doctor():
     check("host", "release trees", lambda: release_pin(root))
     if raw is None:
         return 1
-    sessions = check("host", "configured sessions", lambda: config.validated_sessions(raw, root))
+    sessions = check("host", "configured sessions", lambda: config.validate(raw))
     if sessions is None:
         return 1
     check("host", "service environment", lambda: service.environment(raw))

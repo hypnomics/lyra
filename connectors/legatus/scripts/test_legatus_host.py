@@ -41,7 +41,7 @@ class Isolated:
                    {"update": {"sessionUpdate": "agent_message_chunk",
                                "content": {"type": "text", "text": "hello world"}}}])
         env = patch.dict(os.environ, {"HOME": str(self.root), "USERPROFILE": str(self.root),
-            "LYRA_LEGATUS_STATE_DIR": str(self.state), "LYRA_LINK_STATE_DIR": str(self.state),
+            "LYRA_LEGATUS_STATE_DIR": str(self.state), "LYRA_LINK_STATE_DIR": str(self.state / "sessions"),
             "LYRA_LEGATUS_CONFIG": str(self.cfg)})
         env.start()
         self.addCleanup(env.stop)
@@ -386,7 +386,7 @@ class Loopback(Isolated, fixture.ServerCase):
         store.ledger_set(self.h, msg["id"], state="reply_pending", reply="hello world")
         self.cli("run", "--once")
         self.assertEqual(self.answers(msg), ["hello world"])
-        self.assertEqual(store.read_json(self.state/self.h/"status.json")["stop_reason"], "end_turn")
+        self.assertEqual(store.read_json(self.state/"sessions"/self.h/"status.json")["stop_reason"], "end_turn")
         self.assertIn("stopped", self.cli("status").stdout)
 
     def test_jump_waits_for_active_turn_then_precedes_older_queue(self):
@@ -475,7 +475,7 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertNotEqual(tags[3], tags[0])
         for body, tag, expected in zip(bodies, tags, ("first message", "second message", "third message", "fourth message")):
             self.assertEqual(body, expected + f"\n--- End message body {tag} ---")
-        path = self.state / self.h / "acp-session.json"
+        path = self.state / "sessions" / self.h / "acp-session.json"
         self.assertEqual(store.read_json(path)["header_tag"], tags[3])
         config.check_private(path)
 
@@ -779,7 +779,7 @@ class Loopback(Isolated, fixture.ServerCase):
         first = self.send("crash")
         self.assertNotEqual(self.cli("run", "--once", check=False).returncode, 0)
         self.assertEqual(self.answers(first), ["The agent could not complete this turn."])
-        status = self.state / self.h / "status.json"
+        status = self.state / "sessions" / self.h / "status.json"
         self.assertEqual(store.read_json(status)["last_error"], "agent_exited")
         self.cli("run", "--once")
         self.assertIsNone(store.read_json(status)["last_error"])
@@ -812,7 +812,7 @@ class Loopback(Isolated, fixture.ServerCase):
         self.wait_for(lambda: (self.app.message_view(slow["id"]).get("progress") or {}).get("phase") == "working")
         st, result = self.owner_client.call("PUT", f"/api/v1/admin/principals/{self.pid}/model-config", {"model":"large"})
         self.assertEqual(st, 200, result)
-        status = self.state / self.h / "status.json"
+        status = self.state / "sessions" / self.h / "status.json"
         self.assertEqual(store.read_json(status)["model"], "small")
         self.cli("interrupt", self.h)
         self.wait_for(lambda: self.answers(slow))
@@ -882,7 +882,7 @@ class Loopback(Isolated, fixture.ServerCase):
         status, sent = self.owner_client.call("POST", "/api/v1/messages", {"to": other, "body": "sibling turn"})
         self.assertEqual(status, 200, sent)
         self.assertFalse(asyncio.run(host.run(*config.load(), once=True)))
-        failed = store.read_json(self.state / self.h / "status.json")
+        failed = store.read_json(self.state / "sessions" / self.h / "status.json")
         self.assertEqual(failed["phase"], "offline")
         self.assertIn("workspace preparation", failed["last_error"])
         self.assertEqual(self.app.message_view(pending["id"])["attempts"], 0)
@@ -909,7 +909,7 @@ class Loopback(Isolated, fixture.ServerCase):
             runner = asyncio.create_task(host.run(*config.load()))
             try:
                 await asyncio.to_thread(self.wait_for, lambda:
-                    (store.read_json(self.state / self.h / "status.json") or {}).get("phase") == "idle")
+                    (store.read_json(self.state / "sessions" / self.h / "status.json") or {}).get("phase") == "idle")
                 status, sent = self.owner_client.call("POST", "/api/v1/messages",
                     {"to": self.h, "body": "slow download", "attachment_ids": [aid]})
                 self.assertEqual(status, 200, sent)
@@ -1331,7 +1331,7 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual(self.answers(msg), [legacy])
         self.assertEqual(self.app.message_view(mid)["state"], "delivered")
         self.assertEqual(store.ledger_get(self.h, mid)["state"], "acked")
-        self.assertIsNone(store.read_json(self.state / self.h / "status.json")["last_error"])
+        self.assertIsNone(store.read_json(self.state / "sessions" / self.h / "status.json")["last_error"])
         self.assertEqual(self.prompt_count(), 0)
 
     def test_oneshot_reports_permanent_failure_and_persistent_worker_continues(self):
@@ -1339,7 +1339,7 @@ class Loopback(Isolated, fixture.ServerCase):
         with patch.object(self.app, "reply", side_effect=fixture.web.ApiError(404, "no_message", "gone")):
             self.assertNotEqual(self.cli("run", "--once", check=False).returncode, 0)
         self.assertEqual(store.ledger_get(self.h, first["id"])["state"], "reply_failed")
-        status = self.state / self.h / "status.json"
+        status = self.state / "sessions" / self.h / "status.json"
         self.assertIn("404 no_message", store.read_json(status)["last_error"])
         lost = self.send("persistent failure")
         original_reply = self.app.reply
@@ -1455,7 +1455,7 @@ class Loopback(Isolated, fixture.ServerCase):
             with patch.object(AcpSession, "_control", control):
                 self.assertFalse(await host.run(*config.load(), once=True))
             self.assertTrue(timed_out.is_set())
-            self.assertEqual(store.read_json(self.state / self.h / "status.json")["last_error"], "TimeoutError")
+            self.assertEqual(store.read_json(self.state / "sessions" / self.h / "status.json")["last_error"], "TimeoutError")
         asyncio.run(verify())
         self.assertEqual(self.answers(sent["message"]), ["hello world"])
 
