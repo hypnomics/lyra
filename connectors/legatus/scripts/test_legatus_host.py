@@ -491,6 +491,10 @@ class Loopback(Isolated, fixture.ServerCase):
                   "Ask the host owner for more access, or ask again without that step.")
         ended = "Ended after a tool step, without a final answer."
         for label, steps, expected in [
+                ("mixed marker", [text("First<no-re"), text("ply> line.\n<no-reply>Second.")], "First line.\nSecond."),
+                ("marker in earlier step", [text("<no-reply>"), call, done, text("Result.")], "Result."),
+                ("two markers", [text("<no-reply><no-reply>")], NO_TEXT),
+                ("cancel overrides marker", [text("<no-reply>"), {"stop": "cancelled"}], "Stopped on request."),
                 ("silent denial", [denied], reason),
                 ("narrated denial", [text("Checking."), call, denied, plan, text("  ")], "Checking.\n" + reason),
                 ("answered denial", [denied, text("I can explain.")], "I can explain."),
@@ -502,6 +506,113 @@ class Loopback(Isolated, fixture.ServerCase):
                 message = self.send(label)
                 self.cli("run", "--once")
                 self.assertEqual(self.answers(message), [expected])
+
+    def test_pingpong_stops_after_one_acknowledgement(self):
+        other = self.join_sibling()
+        status, result = self.agent_client.call("POST", "/api/v1/messages", {"to": other, "body": "All done."})
+        self.assertEqual(status, 200, result)
+        original = result["message"]
+
+        async def verify():
+            sessions = config.load()[1]
+            first = self.session()
+            second = Session(sessions[other], asyncio.Event())
+            self.fake([{"update": {"sessionUpdate": "agent_message_chunk",
+                                   "content": {"type": "text", "text": "Thanks!"}}}])
+            self.assertTrue(await second.run(once=True))
+            self.fake([{"update": {"sessionUpdate": "agent_message_chunk",
+                                   "content": {"type": "text", "text": "Reading."}}},
+                       {"update": {"sessionUpdate": "plan", "entries": []}},
+                       {"update": {"sessionUpdate": "agent_message_chunk",
+                                   "content": {"type": "text", "text": " \n<no-reply>\t"}}}])
+            with patch.object(first.client, "progress", wraps=first.client.progress) as progress:
+                self.assertTrue(await first.run(once=True))
+            phases = [call.args[1] for call in progress.call_args_list]
+            self.assertIn("working", phases)
+            self.assertEqual(phases[-1], "done")
+            self.assertEqual(phases.count("done"), 1)
+            for worker in (first, second):
+                self.assertFalse(worker.client.claim(wait=0).get("message"))
+        asyncio.run(verify())
+
+        status, page = self.agent_client.call("GET", f"/api/v1/conversations/{original['conversation_id']}/messages")
+        self.assertEqual(status, 200, page)
+        messages = sorted(page["messages"], key=lambda m: m["id"])
+        self.assertEqual([m["body"] for m in messages], ["All done.", "Thanks!"])
+        thanks = messages[1]
+        self.assertEqual(thanks["reply_to"]["id"], original["id"])
+        self.assertEqual([(r["by"], r["emoji"]) for r in thanks["reactions"]], [(self.pid, "👍")])
+        self.assertEqual(thanks["state"], "delivered")
+        self.assertIsNone(thanks["progress"])
+        record = store.ledger_get(self.h, thanks["id"])
+        self.assertEqual((record["state"], record["reply"], record["outcome"]), ("acked", None, "no_reply"))
+        self.assertEqual(self.prompt_count(), 2)
+
+    def test_reacted_message_resumes_without_a_second_visible_reaction(self):
+        msg = self.send("FYI")
+        mid = msg["id"]
+        self.fake([{"update": {"sessionUpdate": "agent_message_chunk",
+                               "content": {"type": "text", "text": "<no-reply>"}}}])
+        ledger_set = store.ledger_set
+
+        def interrupted_write(handle, mid, **fields):
+            if fields.get("progress_done_pending") is True:
+                raise OSError("interrupted after reaction")
+            return ledger_set(handle, mid, **fields)
+
+        async def verify():
+            with patch.object(store, "ledger_set", side_effect=interrupted_write):
+                self.assertFalse(await self.session().run(once=True))
+            self.assertEqual(store.ledger_get(self.h, mid)["state"], "no_reply_pending")
+            self.assertEqual(len(self.app.message_view(mid)["reactions"]), 1)
+            self.assertTrue(await self.session().run(once=True))
+        asyncio.run(verify())
+        view = self.app.message_view(mid)
+        self.assertEqual([(r["by"], r["emoji"]) for r in view["reactions"]], [(self.pid, "👍")])
+        self.assertEqual(view["state"], "delivered")
+        self.assertIsNone(view["progress"])
+        self.assertEqual(store.ledger_get(self.h, mid)["state"], "acked")
+        self.assertEqual(self.answers(msg), [])
+        self.assertEqual(self.prompt_count(), 1)
+
+    def test_silent_recovery_closes_progress_after_reaction_failure(self):
+        self.fake([{"update": {"sessionUpdate": "agent_message_chunk",
+                               "content": {"type": "text", "text": "<no-reply>"}}}])
+        msg = self.send("Acknowledged.")
+        mid = msg["id"]
+
+        async def verify():
+            worker = self.session()
+            progress = worker.client.progress
+
+            def fail_done(mid, phase, *args):
+                if phase == "done":
+                    raise LyraError(503, "unavailable")
+                return progress(mid, phase, *args)
+
+            with patch.object(worker.client, "react", side_effect=LyraError(503, "unavailable")) as react, \
+                    patch.object(worker.client, "progress", side_effect=fail_done), \
+                    self.assertLogs("legatuslib.session", level="WARNING") as log:
+                self.assertFalse(await worker.run(once=True))
+            react.assert_called_once_with(mid, "👍")
+            self.assertIn(f"message {mid} (HTTP 503)", log.output[0])
+            self.assertTrue(store.ledger_get(self.h, mid)["progress_done_pending"])
+            replacement = self.session()
+            with patch.object(replacement.client, "react") as retried, \
+                    patch.object(replacement.client, "progress", wraps=replacement.client.progress) as close_progress:
+                self.assertTrue(await replacement.run(once=True))
+                replacement.recover()
+                retried.assert_not_called()
+                close_progress.assert_called_once_with(str(mid), "done")
+        asyncio.run(verify())
+        view = self.app.message_view(mid)
+        self.assertEqual((view["state"], view["reactions"]), ("delivered", []))
+        self.assertIsNone(view["progress"])
+        record = store.ledger_get(self.h, mid)
+        self.assertEqual((record["state"], record["outcome"], record["reply"]), ("acked", "no_reply", None))
+        self.assertFalse(record["progress_done_pending"])
+        self.assertEqual(self.answers(msg), [])
+        self.assertEqual(self.prompt_count(), 1)
 
     def test_segment_replies_redact_tags_across_step_boundaries(self):
         tag = "187b42c0fb453d36f9c10cabcc778245"
@@ -794,10 +905,16 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual(list(attachments.directory(self.workspace, self.h, slow["id"]).iterdir()), [])
 
     def test_legacy_introduction_upgrades_once_on_load(self):
+        self.check_introduction_upgrade({})
+
+    def test_v2_introduction_upgrades_once_on_load(self):
+        self.check_introduction_upgrade({"introduction_version": 2})
+
+    def check_introduction_upgrade(self, previous):
         tag, sid = "ab" * 16, "original-session"
         async def verify():
             worker = self.session()
-            legacy = {"identity": worker.identity, "id": sid, "header_tag": tag, "introduced": True}
+            legacy = {"identity": worker.identity, "id": sid, "header_tag": tag, "introduced": True, **previous}
             store.atomic_write_bytes(worker.state_path, json.dumps(legacy).encode(), private_acl=True)
             # Loading alone must not mark the new guidance as delivered.
             self.assertTrue(await self.session().run(once=True))
@@ -812,6 +929,10 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual([r["params"]["sessionId"] for r in rows if r.get("method") == "session/load"], [sid] * 3)
         self.assertFalse(any(r.get("method") == "session/new" for r in rows))
         prompts = [r["params"]["prompt"][0]["text"] for r in rows if r.get("method") == "session/prompt"]
+        self.assertEqual(INTRODUCTION_VERSION, 3)
+        guidance = ("If a message needs no answer (a pure acknowledgement, thanks or FYI), end your turn with exactly "
+                    "`<no-reply>`; Legatus will react 👍 instead of replying. Never use it for a question, a request or a decision.")
+        self.assertEqual([guidance in prompt for prompt in prompts], [True, False])
         self.assertEqual(["Never run join, link or stream." in prompt for prompt in prompts], [True, False])
         self.assertTrue(all(f" | tag={tag}]" in prompt for prompt in prompts))
 

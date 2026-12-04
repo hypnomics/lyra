@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import os
 import secrets
@@ -24,7 +25,8 @@ MAX_BODY_BYTES = 65536
 REPLY_ATTEMPTS = 5
 TRUNCATED = "(truncated)"
 # Version 1 predates the CLI guidance and was stored as introduced=True.
-INTRODUCTION_VERSION = 2
+INTRODUCTION_VERSION = 3
+NO_REPLY = "<no-reply>"
 
 
 def turn_policy(cfg, sender_kind):
@@ -208,7 +210,10 @@ class Session:
                 f"Lyra CLI: {identity.CLI}\n"
                 "Use send, history and react with your handle, and reply only for other messages.\n"
                 "Never reply to the message you are handling because Legatus posts that answer. "
-                "Never run join, link or stream.\n\n" + envelope)
+                "Never run join, link or stream.\n"
+                "If a message needs no answer (a pure acknowledgement, thanks or FYI), end your turn with exactly "
+                f"`{NO_REPLY}`; Legatus will react 👍 instead of replying. "
+                "Never use it for a question, a request or a decision.\n\n" + envelope)
 
     def envelope(self, msg, attachment_paths=()):
         sender = msg["sender"]
@@ -406,6 +411,27 @@ class Session:
         store.ledger_set(self.handle, mid, state="reply_unconfirmed", reply_error="retry_limit")
         return f"reply_unconfirmed: message {mid}, retry limit reached"
 
+    def finish_no_reply(self, mid, record):
+        # handle_claim already acknowledged the lease before starting ACP. Both
+        # remaining HTTP writes are idempotent, including after a lost response.
+        if record["state"] == "no_reply_pending":
+            try:
+                self.client.react(mid, "👍")
+            except LyraError as exc:
+                logging.getLogger(__name__).warning("No-reply reaction failed for message %s (HTTP %s)", mid, exc.status)
+            store.ledger_set(self.handle, mid, state="acked", progress_done_pending=True)
+        try:
+            self.client.progress(mid, "done")
+        except LyraError as exc:
+            if exc.status != 404 and exc.code not in ("not_member", "not_recipient"):
+                raise
+            # Access to the message is gone. Keep the failure visible without
+            # preventing this handle from serving its other conversations.
+            logging.getLogger(__name__).warning("Cannot close progress for message %s (HTTP %s)", mid, exc.status)
+            store.ledger_set(self.handle, mid, progress_done_pending=False, progress_error=exc.code)
+            return
+        store.ledger_set(self.handle, mid, progress_done_pending=False)
+
     def recover(self):
         path = store.ledger_path(self.handle)
         if path.exists() and not isinstance(store.read_json(path), dict):
@@ -413,6 +439,9 @@ class Session:
         last_error = None
         for mid, rec in store.ledger_read(self.handle).items():
             state = rec.get("state")
+            if state == "no_reply_pending" or (state == "acked" and rec.get("progress_done_pending")):
+                self.finish_no_reply(mid, rec)
+                continue
             if state == "reply_ack_pending":
                 self.ack_accepted_reply(mid, rec)
                 continue
@@ -496,9 +525,14 @@ class Session:
                     reason, error = "error", getattr(exc, "kind", "agent_error")
                 body = self.summary.reply or ("The agent could not complete this turn." if error else NO_TEXT)
             self.persist_session()
-            rec = store.ledger_set(self.handle, mid, state="reply_pending", reply=body)
+            if body.strip() == NO_REPLY:
+                rec = store.ledger_set(self.handle, mid, state="no_reply_pending", reply=None, outcome="no_reply")
+                deliver = self.finish_no_reply
+            else:
+                rec = store.ledger_set(self.handle, mid, state="reply_pending", reply=body.replace(NO_REPLY, ""))
+                deliver = self.deliver
             self.save(phase="reply_pending", stop_reason=reason, last_error=error)
-            delivery_error = await asyncio.to_thread(self.deliver, mid, rec)
+            delivery_error = await asyncio.to_thread(deliver, mid, rec)
             self.save(phase="idle", message_id=None, last_error=delivery_error or error)
         finally:
             self.claim_cancel = None
