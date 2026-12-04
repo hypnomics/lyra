@@ -4,13 +4,15 @@ import asyncio
 import subprocess
 import sys
 
-from legatuslib import config, host, identity, session
+from legatuslib import config, host, session
+from legatuslib import manage as roster_commands
 from legatuslib.connector import LyraError, store
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+    roster_commands.parsers(sub)
     join = sub.add_parser("join")
     join.add_argument("handle")
     join.add_argument("--invite", choices=["-"], required=True, help="read the one-time invite from stdin")
@@ -48,19 +50,18 @@ def main(argv=None):
         print(f"legatus: {exc}", file=sys.stderr)
         return 1
     try:
-        root, configs = config.load()
+        if args.command in roster_commands.COMMANDS:
+            return roster_commands.run(args)
+        if args.command in ("adopt", "join"):
+            return roster_commands.enroll(args, session.join)
+        if args.command == "status" and not config.config_path().exists():
+            root, configs = config.state_dir(), {}
+        else:
+            root, configs = config.load(migrate=args.command == "run", allow_empty=args.command == "status")
         handle = getattr(args, "handle", None)
         if handle and handle not in configs:
             raise ValueError("unknown session handle")
-        if args.command == "adopt":
-            with host.exclusive(store.hdir(handle) / "join.lock"):
-                principal_id = identity.adopt(configs[handle], args.source, args.ca_bundle)
-                print(f"Adopted {handle} (principal_id={principal_id})")
-        elif args.command == "join":
-            with host.exclusive(store.hdir(handle) / "join.lock"):
-                principal_id = session.join(configs[handle], sys.stdin.readline().strip())
-                print(f"Joined {handle} (principal_id={principal_id})")
-        elif args.command == "run":
+        if args.command == "run":
             return 0 if asyncio.run(host.run(root, configs, args.once)) else 1
         elif args.command == "status":
             from legatuslib.health import print_status

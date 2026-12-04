@@ -1,0 +1,198 @@
+import json
+import subprocess
+import sys
+import unittest
+from unittest.mock import Mock, patch
+
+from test_legatus_host import Isolated, fixture
+from legatuslib import config, host, identity, manage, release
+from legatuslib.connector import store
+
+
+class Releases(Isolated, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.repo = self.root / "staged"
+        self.repo.mkdir()
+        self.git("init", "-q")
+        for component in release.COMPONENTS:
+            (self.repo / "connectors" / component / "scripts").mkdir(parents=True)
+        self.v1 = self.tag("v1")
+        self.v2 = self.tag("v2")
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", str(self.repo), "-c", "user.name=Fixture",
+                                        "-c", "user.email=fixture@lyra.invalid", *args], text=True).strip()
+
+    def tag(self, tag):
+        for component, file in (("legatus", "legatus.py"), ("lyra-link", "lyra_link.py")):
+            script = self.repo / "connectors" / component / "scripts" / file
+            script.write_text(f"print('{tag}')\n", encoding="utf-8")
+        self.git("add", "connectors")
+        self.git("commit", "-qm", tag)
+        self.git("tag", tag)
+        return self.git("rev-parse", tag + "^{tree}")
+
+    def launch(self):
+        return subprocess.check_output([sys.executable, "-B", str(self.state / "legatus.py")], text=True).strip()
+
+    def install(self):
+        self.cli("install", "--from", str(self.repo), "--tag", "v1", "--tree", self.v1)
+
+    def test_pins_activation_restart_rollback_and_idempotence(self):
+        self.install()
+        self.install()
+        self.assertEqual(self.launch(), "v1")
+        self.assertEqual(release.verify_active(self.state)["lyra_link_tree"],
+                         self.git("rev-parse", "v1:connectors/lyra-link"))
+        restart = Mock()
+        with self.assertRaisesRegex(ValueError, "published pin"):
+            release.change(self.state, upgrade=True, source=self.repo, tag="v2", tree=self.v1, restart=restart)
+        self.assertEqual(self.launch(), "v1")
+        restart.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, "service failed"):
+            release.change(self.state, upgrade=True, source=self.repo, tag="v2", tree=self.v2,
+                           restart=Mock(side_effect=RuntimeError("service failed")))
+        self.assertEqual(self.launch(), "v1")
+        release.change(self.state, upgrade=True, source=self.repo, tag="v2", tree=self.v2, restart=restart)
+        self.assertEqual(self.launch(), "v2")
+        release.change(self.state, upgrade=True, rollback=True, restart=restart)
+        self.assertEqual(restart.call_count, 2)
+        self.assertEqual(self.launch(), "v1")
+
+    def test_modified_installed_trees_are_rejected(self):
+        self.install()
+        base = self.state / "release/v1/connectors"
+        for component, filename in (("lyra-link", "lyra_link.py"), ("legatus", "legatus.py")):
+            script = base / component / "scripts" / filename
+            before = script.read_bytes()
+            script.chmod(0o600)
+            script.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "tree mismatch"):
+                release.verify_active(self.state)
+            script.write_bytes(before)
+            script.chmod(0o444)
+
+    def test_interrupted_upgrade_retries_the_restart(self):
+        self.install()
+        with self.assertRaises(KeyboardInterrupt):
+            release.change(self.state, upgrade=True, source=self.repo, tag="v2", tree=self.v2,
+                           restart=Mock(side_effect=KeyboardInterrupt))
+        self.assertIn("before_restart", release.read_pointers(self.state))
+        restarted = Mock()
+        release.change(self.state, upgrade=True, source=self.repo, tag="v2", tree=self.v2, restart=restarted)
+        restarted.assert_called_once_with()
+        self.assertNotIn("before_restart", release.read_pointers(self.state))
+        self.assertEqual(self.launch(), "v2")
+
+
+class Roster(Isolated, unittest.TestCase):
+    def test_empty_roster_can_be_listed_but_cannot_start_a_host(self):
+        self.cli("remove", "agy-test")
+        self.cli("remove", "agy-test")
+        self.assertEqual(self.cli("list").stdout, self.cli("status").stdout)
+        self.assertIn("no configured sessions", self.cli("run", "--once", check=False).stderr)
+
+    def test_list_uses_the_status_table(self):
+        self.assertEqual(self.cli("list").stdout, self.cli("status").stdout)
+        self.assertIn("agy-test", self.cli("list").stdout)
+
+    def test_failed_roster_write_does_not_publish_new_session(self):
+        import argparse
+        args = argparse.Namespace(command="add", handle="new", provider=None, server=None, source=None,
+                                  workspace=str(self.workspace), ca_bundle=None)
+        original = self.cfg.read_bytes()
+        with patch.object(manage, "save", side_effect=OSError("full disk")), self.assertRaises(OSError):
+            manage.run(args)
+        self.assertEqual(self.cfg.read_bytes(), original)
+        self.assertFalse((self.state / "sessions/new").exists())
+
+    def test_add_remove_readd_and_confirmed_purge_keep_workspace(self):
+        cfg = self.cfg
+        self.cli("add", "another", "--workspace", str(self.workspace))
+        snapshot = cfg.read_bytes()
+        self.cli("add", "another", "--workspace", str(self.workspace))
+        self.assertEqual(snapshot, cfg.read_bytes())
+        config.check_private(cfg)
+        data = self.state / "sessions/another"
+        store.write_json(data / "ledger.json", {"history": 1})
+        self.cli("remove", "another")
+        self.cli("remove", "another")
+        self.assertTrue((data / "ledger.json").exists())
+        self.cli("add", "another", "--workspace", str(self.workspace))
+        self.assertEqual(store.read_json(data / "ledger.json"), {"history": 1})
+        self.assertNotEqual(self.cli("remove", "another", "--purge", check=False).returncode, 0)
+        with host.exclusive(self.state / "host.lock"):
+            self.assertNotEqual(self.cli("remove", "another", "--purge", "--confirm", "another", check=False).returncode, 0)
+        self.assertEqual(cfg.read_bytes(), snapshot)
+        self.cli("remove", "another", "--purge", "--confirm", "another")
+        self.cli("remove", "another", "--purge", "--confirm", "another")
+        self.assertFalse(data.exists())
+        self.assertTrue(self.workspace.is_dir())
+        self.assertEqual([r["handle"] for r in json.loads(cfg.read_bytes())["sessions"]], ["agy-test"])
+
+    def test_bootstrap_first_and_remove_last(self):
+        self.cfg.unlink()
+        self.cli("add", "first", "--server", self.definition["server"])
+        root, rows = config.load()
+        workspace = rows["first"]["workspace"]
+        self.assertTrue((workspace / ".git").exists())
+        self.cli("remove", "first", "--purge", "--confirm", "first")
+        self.assertEqual(config.load(allow_empty=True), (root, {}))
+        self.assertIn("no configured sessions", self.cli("run", "--once", check=False).stderr)
+        self.cli("add", "first")
+        self.assertIn("first", config.load()[1])
+        self.assertTrue(workspace.is_dir())
+
+    def test_legacy_layout_moves_marker_and_refuses_two_destinations(self):
+        root = config.private_directory(self.state)
+        name = "agy-test"
+        old = config.private_directory(root / name)
+        cli = config.private_directory(root / "roots" / name)
+        marker = cli / store.LEGATUS_MARKER
+        identity.private_json(marker, {"handle": name})
+        identity.private_json(old / "ledger.json", {"inflight": "handed"})
+        identity.private_json(old / "model_control.json", {"req": {"result_path": str(old / "switch/x.json")}})
+        dest = root / "sessions" / name
+        config.private_directory(dest)
+        with self.assertRaisesRegex(ValueError, "both old and new"):
+            config.load(migrate=True)
+        self.assertTrue(marker.is_file())
+        dest.rmdir()
+        with host.exclusive(root / "host.lock"):
+            with self.assertRaisesRegex(ValueError, "lock"):
+                config.load(migrate=True)
+        config.load(migrate=True)
+        config.load(migrate=True)
+        self.assertFalse(old.exists())
+        self.assertFalse(cli.exists())
+        self.assertEqual(store.read_json(identity.cli_root(name) / store.LEGATUS_MARKER), {"handle": name})
+        self.assertEqual(store.read_json(dest / "ledger.json"), {"inflight": "handed"})
+        self.assertEqual(store.read_json(dest / "model_control.json")["req"]["result_path"], str(dest / "switch/x.json"))
+
+    def test_legacy_handle_named_sessions_can_move_into_the_new_layout(self):
+        root = config.private_directory(self.state)
+        old = config.private_directory(root / "sessions")
+        identity.private_json(old / "ledger.json", {"kept": True})
+        config.load(migrate=True)
+        self.assertEqual(store.read_json(root / "sessions/sessions/ledger.json"), {"kept": True})
+
+
+class AdoptOnAdd(Isolated, fixture.ServerCase):
+    def test_add_adopts_once_and_refuses_wrong_principal(self):
+        who = "roster-test"
+        agent = self.agent(self.owner(), who, checkin=False)
+        source = config.private_directory(self.root / "external")
+        identity.private_json(source / "credentials.json", {"server_url": self.base, "token": agent.token})
+        original = self.cfg.read_bytes()
+        wrong = self.cli("add", "wrong", "--from", str(source), "--workspace", str(self.workspace), check=False)
+        self.assertNotEqual(wrong.returncode, 0)
+        self.assertNotIn(agent.token, wrong.stderr)
+        self.assertEqual(self.cfg.read_bytes(), original)
+        self.assertFalse((self.state / "sessions/wrong/credentials.json").exists())
+        self.assertFalse((self.state / "sessions/wrong").exists())
+        for _ in range(2):
+            self.cli("add", who, "--from", str(source), "--workspace", str(self.workspace))
+        self.assertEqual(store.read_json(self.state / "sessions" / who / "credentials.json")["principal_id"], agent.pid)
+        self.assertTrue((self.state / "sessions" / who / "cli" / store.LEGATUS_MARKER).is_file())
+        self.assertTrue((source / "credentials.json").exists())
