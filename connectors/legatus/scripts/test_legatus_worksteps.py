@@ -1,0 +1,134 @@
+"""Exercise Wave 1e through the ACP normalizer, turn reducer and actual publication boundary."""
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock
+
+from legatuslib.events import Summary, ThoughtHeadline, normalize
+from legatuslib.session import Session, LyraError
+
+
+class WorkStepTests(unittest.TestCase):
+  def setUp(self):
+    tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(tmp.cleanup)
+    self.workspace = Path(tmp.name).resolve()
+    self.clock = 0
+    self.start()
+
+  def start(self, *, tagged=True, guest=False):
+    self.s = Summary(clock=lambda: self.clock, workspace=self.workspace, tagged=tagged, guest=guest)
+    self.thought = ThoughtHeadline()
+
+  def update(self, update_type, **fields):
+    raw = dict(fields, sessionUpdate=update_type)
+    for event in normalize(raw, self.workspace, steps=self.s.steps, thought=self.thought):
+      self.s.consume(event)
+
+  def packet(self):
+    self.clock += 3
+    return self.s.progress()
+
+  def tool(self, ident, kind, **fields):
+    self.update('tool_call', toolCallId=ident, kind=kind, **fields)
+
+  def test_sources_and_header_priority(self):
+    self.update('plan', entries=[{'status':'in_progress', 'content':'Verify the fixtures'}])
+    self.tool('r', 'read', title='Inspect the fixture', locations=[{'path':'fixtures/source.md'}],
+              rawInput={'toolSummary':'Compare expected labels'})
+    self.tool('e', 'edit', title='Fix the layout')
+    self.tool('s', 'search')
+    self.tool('x', 'execute', title='MUST STAY LOCAL', rawInput={'command':'/usr/bin/Grep pattern'})
+    p = self.packet()
+    self.assertEqual([(b['tag'],b['text']) for b in p['bullets']], [
+      ('plan','Verify the fixtures'), ('read','Compare expected labels'), ('edit','Fix the layout'),
+      ('search','Verify the fixtures'), ('Grep','Verify the fixtures')])
+    self.assertEqual(p['summary'], 'Verify the fixtures')
+    self.update('notice', title='Checking dependencies')
+    self.assertEqual(self.packet()['summary'], 'Checking dependencies')
+    self.update('agent_thought_chunk', messageId='a', content={'type':'text','text':'**Review the map**\nPRIVATE BODY'})
+    self.assertEqual(self.packet()['summary'], 'Review the map')
+    self.update('notice', title='Check the diagrams')
+    self.assertIsNone(self.packet())  # An accepted thought still has priority.
+    self.update('agent_thought_chunk', messageId='b', content={'type':'text','text':'not a headline'})
+    self.assertEqual(self.packet()['summary'], 'Check the diagrams')
+    self.update('notice', title='$PRIVATE')
+    self.update('plan', entries=[])
+    self.tool('r2','read',locations=[{'path':str(self.workspace/'note.md')}])
+    self.tool('x2','execute',rawInput={'command':'git status'}, title='git status')
+    self.tool('r3','read')
+    p = self.packet()
+    self.assertEqual(p['summary'], 'note.md')
+    self.assertEqual([b['text'] for b in p['bullets'][-3:]], ['note.md','Ran a command','Read a file'])
+
+  def test_purpose_filter_and_late_argument_updates(self):
+    self.s.text.header_tag = '0123456789abcdef' * 2
+    self.tool('x','execute',rawInput={'argv':['grep','PrivateNeedle','--key=ValueSecret','ab cd']})
+    self.tool('r','read', rawInput={'toolSummary':'Echo PrivateNeedle'}, title='Inspect fixture metadata')
+    self.assertEqual(self.packet()['bullets'][-1]['text'], 'Inspect fixture metadata')
+    rejected = ['a'*81, 'echo PrivateNeedle', 'Print ValueSecret', 'Read ab cd', 'grep PrivateNeedle',
+                '../private/x', '/unrecognized-root/name', r'C:\private\x', 'Review --token', ': shell',
+                self.s.text.header_tag, 'file:///etc/passwd', 'https://example.test/key', 'bad\nlabel']
+    rejected.extend('try ' + c + ' data' for c in '|;&$<>`')
+    for label in rejected:
+      with self.subTest(label=label):
+        self.tool('r','read', title=label, locations=[{'path':'src/file.py'}])
+        self.clock += 3
+        self.assertEqual(self.s.steps.packet()['bullets'][-1], {'tag':'read','text':'src/file.py','state':'active'})
+    self.tool('r','read',title='Raw input phrase',rawInput='Raw input phrase')
+    self.assertEqual(self.packet()['bullets'][-1]['text'], 'Read a file')
+    self.tool('t','execute', rawInput={'toolSummary':'Verify OrangeToken'})
+    self.assertEqual(self.packet()['summary'], 'Verify OrangeToken')
+    self.update('tool_call_update', toolCallId='t', rawInput={'command':'/bin/TestTool OrangeToken',
+                                                             'toolSummary':'Check the output format'}, status='completed')
+    p = self.packet()
+    self.assertEqual(p['bullets'][-1], {'tag':'TestTool','text':'Check the output format','state':'done'})
+    self.assertNotIn('OrangeToken', str(p))
+    self.tool('z','execute', rawInput={'argv':['a'*33,'x']})
+    self.assertNotIn('tag', self.packet()['bullets'][-1])
+
+  def test_guest_packets_and_legacy_server(self):
+    for flagged in (True,False):
+      self.start(guest=True, tagged=flagged)
+      self.update('notice',title='Private headline')
+      self.update('plan',entries=[{'status':'in_progress','content':'Private plan'}])
+      self.tool('x','execute',rawInput={'command':'PrivateTool --private','toolSummary':'Private intent'})
+      self.tool('r','read',locations=[{'path':'PrivateNote.md'}])
+      self.update('agent_message_chunk',content={'type':'text','text':'Private answer text '})
+      p = self.packet()
+      self.assertEqual(p['summary'], 'Working')
+      self.assertEqual([b['text'] for b in p['bullets']], ['Plan','Ran a command','Read a file'])
+      self.assertNotIn('Private', str(p))
+      self.assertTrue(all('tag' not in b for b in p['bullets']))
+    self.start(tagged=False)
+    self.tool('x','execute',rawInput={'command':'grep secret','toolSummary':'Find the heading'})
+    self.assertEqual(self.packet()['bullets'], [{'state':'active','text':'Ran `grep`'}])
+
+  def test_consecutive_runs_and_outside_targets(self):
+    for i in range(20):
+      self.tool(str(i),'read',status='completed',locations=[{'path':'../private/notes'}])
+    self.tool('sep','search',status='completed')
+    self.tool('after','read')
+    self.tool('after2','read',status='completed')
+    p = self.packet()
+    self.assertEqual([b['text'] for b in p['bullets']], ['Read a file ×20','Searched','Read a file','Read a file'])
+    self.assertEqual(p['summary'], 'Working')
+    self.assertNotIn('outside workspace',str(p))
+
+  def test_422_retries_exactly_once_and_only_for_rejected_tags(self):
+    session = Session.__new__(Session)
+    session.client = Mock()
+    err = LyraError(422, 'bad_progress')
+    items = [{'state':'done','text':'Check links','tag':'grep'},{'state':'active','text':'Review'}]
+    plain = [dict(state=b['state'], text=b['text']) for b in items]
+    session.client.progress.side_effect = [err, {}]
+    with self.assertLogs('legatuslib.session',level='WARNING'):
+      session.publish_progress(7,'Checking',items)
+    self.assertEqual([c.args for c in session.client.progress.call_args_list],
+                     [(7,'working','Checking',items),(7,'working','Checking',plain)])
+    for exc, bullets, count in [(err,items,2),(err,plain,1),(LyraError(403,'not_member'),items,1)]:
+      session.client.progress.reset_mock()
+      session.client.progress.side_effect = exc
+      with self.assertRaises(LyraError):
+        session.publish_progress(7,'Checking',bullets)
+      self.assertEqual(session.client.progress.call_count,count)

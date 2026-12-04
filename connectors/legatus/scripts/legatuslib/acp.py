@@ -19,11 +19,12 @@ class AcpSession:
   TERMINATE_GRACE = 5
 
   def __init__(self, workspace, on_event, policy='read_only', control_timeout=30, prepare_prompt=None,
-               hide_tag=None, env=None, show_program_names=DEFAULT_SHOW_PROGRAM_NAMES):
+               hide_tag=None, env=None, show_program_names=DEFAULT_SHOW_PROGRAM_NAMES, work_steps=None):
     self.workspace = Path(workspace).resolve()
     self.prepare_prompt = prepare_prompt
     self.hide_tag = hide_tag
     self.show_program_names = show_program_names
+    self.work_steps = work_steps
     self._thought = ThoughtHeadline()
     self.env = env
     self.on_event = on_event
@@ -139,7 +140,8 @@ class AcpSession:
       return  # History replayed during session/load belongs to an earlier turn.
     self.last_update = time.monotonic()
     for event in normalize(update, self.workspace, hide_tag=self.hide_tag, thought=self._thought,
-                           show_program_names=self.show_program_names):
+                           show_program_names=self.show_program_names,
+                           steps=self.work_steps() if self.work_steps else None):
       if event['kind'] == 'message.delta':
         self._chunks.append(event['text'])
       if event['kind'] == 'usage':

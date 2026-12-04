@@ -778,6 +778,38 @@ class Loopback(Isolated, fixture.ServerCase):
 
         asyncio.run(verify())
 
+    def test_tagged_progress_requires_explicit_checkin_support(self):
+        original_body = fixture.web.Ctx.body
+        original_checkin = self.app.checkin
+        for flag in (None, False, "true", True):
+            with self.subTest(flag=flag):
+                msg = self.send("Check the headings")
+                self.fake([{"update": {"sessionUpdate":"tool_call", "toolCallId":"t1", "kind":"execute",
+                                       "status":"completed", "title":"grep NEVER_SEND",
+                                       "rawInput":{"command":"grep NEVER_SEND", "toolSummary":"Check the headings"}}},
+                           {"update": {"sessionUpdate":"agent_message_chunk",
+                                       "content":{"type":"text","text":"Finished."}}}])
+                packets = []
+                def capture(ctx, *args):
+                    data = original_body(ctx, *args)
+                    if data.get("phase") == "working" and data.get("bullets"):
+                        packets.append(data)
+                    return data
+                def checkin(*args):
+                    result = original_checkin(*args)
+                    if flag is not None:
+                        result["progress_bullet_tag"] = flag
+                    return result
+                with patch.object(self.app, "checkin", checkin), patch.object(fixture.web.Ctx, "body", capture):
+                    self.cli("run", "--once")
+                self.assertEqual(self.answers(msg), ["Finished."])
+                self.assertNotIn("NEVER_SEND", str(packets))
+                if flag is True:
+                    self.assertEqual(packets[-1]["summary"], "Check the headings")
+                    self.assertEqual(packets[-1]["bullets"], [{"tag":"grep","state":"done","text":"Check the headings"}])
+                else:
+                    self.assertEqual(packets[-1]["bullets"], [{"state":"done","text":"Ran `grep`"}])
+
     def test_headlines_reach_board_without_thought_body_or_command_arguments(self):
         msg = self.send("inspect")
         def chunk(kind, value, **fields):

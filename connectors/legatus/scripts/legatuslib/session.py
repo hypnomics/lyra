@@ -106,6 +106,7 @@ class Session:
         self.ca_bundle = creds.get("ca_bundle") or cfg["ca_bundle"]
         self.client = ACPClient(cfg["server"], creds["token"], self.ca_bundle)
         self.capabilities = identity.capabilities(cfg, creds.get("capabilities", {}))
+        self.progress_bullet_tag = False
         self.state_path = self.directory / "acp-session.json"
         tag = (store.read_json(self.state_path) or {}).get("header_tag")
         self.header_tag = None
@@ -125,7 +126,8 @@ class Session:
         env["LYRA_LINK_STATE_DIR"] = str(identity.cli_root(self.handle))
         self.adapter = AcpSession(cfg["workspace"], self.on_event, policy=cfg["permission_policy"],
                                   prepare_prompt=self.introduce, hide_tag=lambda text: self.summary.text.hide_tag(text),
-                                  env=env, show_program_names=cfg["show_program_names"])
+                                  env=env, show_program_names=cfg["show_program_names"],
+                                  work_steps=lambda: None if self.summary.guest else self.summary.steps)
         self.summary = Summary(workspace=self.cfg["workspace"])
         self.summary.text.header_tag = self.header_tag
         self.turn_active = False
@@ -330,6 +332,8 @@ class Session:
         # Keep the raw ACP identity local to reconciliation. The board receives logical choices.
         observed = {**status, "target_id": self.adapter.models.get("currentModelId") if status["attached"] else None}
         answer = await asyncio.to_thread(self.client.checkin, payload)
+        self.progress_bullet_tag = answer.get("progress_bullet_tag") is True
+        self.summary.tagged = self.progress_bullet_tag
         self.catalog_connection = live
         control = answer.get("model_control")
         request = (control or {}).get("request") or {}
@@ -470,11 +474,22 @@ class Session:
                 last_error = self.deliver(mid, rec) or last_error
         return last_error
 
+    def publish_progress(self, mid, note, bullets):
+        try:
+            return self.client.progress(mid, "working", note, bullets)
+        except LyraError as exc:
+            if exc.status != 422 or exc.code != "bad_progress" or not any("tag" in b for b in bullets or ()):
+                raise
+        logging.getLogger(__name__).warning("Retrying rejected tagged progress without tags for message %s", mid)
+        plain = [{k: v for k, v in b.items() if k != "tag"} for b in bullets]
+        return self.client.progress(mid, "working", note, plain)
+
     async def _provider_turn(self, msg, policy):
         mid = msg["id"]
         cancelled = self.claim_cancel = self.claim_cancel or threading.Event()
         self.save(phase="working", message_id=mid, last_error=None, stop_reason=None)
-        self.summary = Summary(workspace=self.cfg["workspace"], guest=msg["sender"]["kind"] == "guest")
+        self.summary = Summary(workspace=self.cfg["workspace"], guest=msg["sender"]["kind"] == "guest",
+                               tagged=self.progress_bullet_tag)
         self.summary.text.header_tag = self.header_tag
         self.adapter.policy = policy
 
@@ -505,9 +520,11 @@ class Session:
                     stalled = self.adapter.stalled
                     if progress or not next_progress or (stalled and not stall_reported):
                         note = "No ACP update for 10 minutes" if stalled else (progress or {}).get("summary")
+                        if self.summary.tagged or self.summary.guest:
+                            note = (progress or self.summary.steps.packet())["summary"]
                         bullets = progress["bullets"] if progress else None
                         try:
-                            await asyncio.to_thread(self.client.progress, mid, "working", note, bullets)
+                            await asyncio.to_thread(self.publish_progress, mid, note, bullets)
                         except LyraError:
                             pass  # A progress outage must not replay the turn.
                         next_progress = time.monotonic() + 3

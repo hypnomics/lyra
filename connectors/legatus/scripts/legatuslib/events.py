@@ -8,6 +8,7 @@ import re
 import socket
 import time
 import unicodedata
+from .worksteps import PROGRAM, WorkSteps
 
 try:
   import pwd
@@ -244,7 +245,6 @@ def relative_target(raw, workspace, *, hide_tag=None):
 
 DEFAULT_SHOW_PROGRAM_NAMES = True
 GENERIC_COMMAND = 'Ran a command'
-PROGRAM = re.compile(r'[A-Za-z0-9._+-]{1,32}')
 FIRST_WORD = re.compile(r'''[ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s'"]+))(?=\s|$)''')
 HEADLINE = re.compile(r'\*\*([^*\r\n]+)\*\*')
 
@@ -346,7 +346,8 @@ class ThoughtHeadline:
     return safe_title(title[1]) if title else ''
 
 
-def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SHOW_PROGRAM_NAMES, thought=None):
+def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SHOW_PROGRAM_NAMES, thought=None,
+              steps=None):
   """Return zero or more events; a tool may arrive already completed."""
   kind = update.get('sessionUpdate')
   if kind == 'notice':
@@ -364,6 +365,17 @@ def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SH
     if not isinstance(ident, str) or not ident:
       return []
     events = []
+    intent = ''
+    raw = update.get('rawInput')
+    if steps is not None:
+      purposes = steps.filter
+      purposes.command(raw)
+      intent = purposes.safe(raw.get('toolSummary')) if isinstance(raw, dict) else ''
+      tool_kind = update.get('kind')
+      if kind == 'tool_call_update' and ident in steps.recent:
+        tool_kind = steps.recent[ident].kind
+      if not intent and isinstance(tool_kind, str) and tool_kind != 'execute' and tool_kind in TOOL_KINDS:
+        intent = purposes.safe(update.get('title'))
     if kind == 'tool_call':
       tool = update.get('kind')
       if not isinstance(tool, str) or tool not in TOOL_KINDS:
@@ -375,6 +387,8 @@ def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SH
         target = relative_target(first.get('path'), workspace, hide_tag=hide_tag)
       # Free-form titles may contain shell commands, paths or output.
       event = {'kind': 'tool.started', 'id': ident, 'name': tool, 'tool_kind': tool, 'target': target}
+      if intent:
+        event['intent'] = intent
       if tool == 'execute' and show_program_names:
         event['program'] = command_program(update.get('rawInput'))
       events.append(event)
@@ -383,6 +397,8 @@ def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SH
       program = command_program(update['rawInput'])
       if program:
         events.append({'kind': 'tool.program', 'id': ident, 'program': program})
+    if steps is not None and kind == 'tool_call_update' and (intent or isinstance(raw, dict)):
+      events.append({'kind': 'tool.intent', 'id': ident, 'intent': intent})
     if update.get('status') in ('completed', 'failed'):
       events.append({'kind': 'tool.finished', 'id': ident, 'ok': update['status'] == 'completed'})
     return events
@@ -405,13 +421,15 @@ def _bounded(text, units, *, tail=False):
 class Summary:
   """Per-turn filter. Only progress() and reply are intended for transmission."""
 
-  def __init__(self, clock=time.monotonic, *, workspace=None, guest=False):
+  def __init__(self, clock=time.monotonic, *, workspace=None, guest=False, tagged=False):
     self.guest = guest
+    self.tagged = tagged
     self.clock = clock
     self.text = OutboundText(workspace if workspace is not None else Path.cwd())
     self._reset()
 
   def _reset(self):
+    self.steps = WorkSteps(self.text, self.guest)
     self.tools = OrderedDict()
     self.plan = []
     self.headline = None
@@ -483,6 +501,9 @@ class Summary:
       self._reset()
     elif self._closed:
       return
+    self.steps.consume(event)
+    if kind == 'tool.intent' or kind == 'activity.headline':
+      self._dirty = True
     if kind in ('tool.started', 'tool.finished', 'plan', 'approval.decided'):
       if self._text_length != self._step_offsets[-1]:
         self._step_offsets.append(self._text_length)
@@ -564,6 +585,12 @@ class Summary:
     if not self._dirty or (self._last is not None and now - self._last < 3):
       return None
     self._dirty = False
+    if self.guest or self.tagged:
+      payload = self.steps.packet()
+      if payload == self._sent:
+        return None
+      self._last, self._sent = now, payload
+      return payload
     # Filter across ACP chunk boundaries before clipping. A cropped path can look relative.
     snippet = self.headline
     if snippet == '':
