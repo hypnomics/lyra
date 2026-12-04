@@ -5,13 +5,13 @@ from collections import Counter
 from pathlib import Path
 import time
 
-from .events import normalize
+from .events import DEFAULT_SHOW_PROGRAM_NAMES, ThoughtHeadline, normalize
 from .jsonrpc import Connection, RpcError, TransportError
 from .policy import permission_choice
 
 
 STOP_REASONS = {'end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled'}
-KNOWN_UPDATES = {'agent_message_chunk', 'tool_call', 'tool_call_update', 'plan', 'usage_update'}
+KNOWN_UPDATES = {'agent_thought_chunk', 'agent_message_chunk', 'tool_call', 'tool_call_update', 'plan', 'usage_update'}
 
 
 class AcpSession:
@@ -19,10 +19,12 @@ class AcpSession:
   TERMINATE_GRACE = 5
 
   def __init__(self, workspace, on_event, policy='read_only', control_timeout=30, prepare_prompt=None,
-               hide_tag=None, env=None):
+               hide_tag=None, env=None, show_program_names=DEFAULT_SHOW_PROGRAM_NAMES):
     self.workspace = Path(workspace).resolve()
     self.prepare_prompt = prepare_prompt
     self.hide_tag = hide_tag
+    self.show_program_names = show_program_names
+    self._thought = ThoughtHeadline()
     self.env = env
     self.on_event = on_event
     if policy not in ('read_only', 'deny_all', 'allow_all'):
@@ -136,7 +138,10 @@ class AcpSession:
     if not self._active:
       return  # History replayed during session/load belongs to an earlier turn.
     self.last_update = time.monotonic()
-    for event in normalize(update, self.workspace, hide_tag=self.hide_tag):
+    if kind != 'agent_thought_chunk' and (self._thought.prefix or self._thought.body_continues):
+      self._thought = ThoughtHeadline()
+    for event in normalize(update, self.workspace, hide_tag=self.hide_tag, thought=self._thought,
+                           show_program_names=self.show_program_names):
       if event['kind'] == 'message.delta':
         self._chunks.append(event['text'])
       if event['kind'] == 'usage':
@@ -158,6 +163,7 @@ class AcpSession:
       raise RuntimeError('prompt requires an open idle session')
     done = self._turn_done = asyncio.Event()
     self._chunks = []
+    self._thought = ThoughtHeadline()
     self._usage = {}
     stop = self._local_stop = asyncio.Event()
     try:

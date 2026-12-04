@@ -123,7 +123,7 @@ class Session:
         env["LYRA_LINK_STATE_DIR"] = str(identity.cli_root(self.handle))
         self.adapter = AcpSession(cfg["workspace"], self.on_event, policy=cfg["permission_policy"],
                                   prepare_prompt=self.introduce, hide_tag=lambda text: self.summary.text.hide_tag(text),
-                                  env=env)
+                                  env=env, show_program_names=cfg["show_program_names"])
         self.summary = Summary(workspace=self.cfg["workspace"])
         self.summary.text.header_tag = self.header_tag
         self.turn_active = False

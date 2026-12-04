@@ -63,6 +63,7 @@ The path can be overridden with `LYRA_LEGATUS_CONFIG`.
 ```
 
 - **Command:** `command` is argv, never a shell string. With `profile_dir` set, the adapter appends `--gemini-dir <profile_dir>`.
+- **`show_program_names`** defaults to `true`. Set it to `false` for the host or an individual session to display “Ran a command” for every execute call. When enabled, only a validated executable basename may appear.
 - **Workspaces:** a session's `workspace` must resolve inside one of `workspaces`. Startup refuses otherwise.
 - **`permission_policy`:**
   - `deny_all`: always `reject_once`.

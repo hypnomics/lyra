@@ -66,6 +66,19 @@ class Isolated:
 
 
 class UnitTests(Isolated, unittest.TestCase):
+    def test_program_names_default_on_with_host_and_session_overrides(self):
+        self.assertTrue(config.load()[1]["agy-test"]["show_program_names"])
+        self.definition["show_program_names"] = False
+        self.save_config()
+        self.assertFalse(config.load()[1]["agy-test"]["show_program_names"])
+        self.definition["sessions"][0]["show_program_names"] = True
+        self.save_config()
+        self.assertTrue(config.load()[1]["agy-test"]["show_program_names"])
+        self.definition["sessions"][0]["show_program_names"] = "false"
+        self.save_config()
+        with self.assertRaisesRegex(ValueError, "show_program_names"):
+            config.load()
+
     def test_config_boundaries(self):
         _, cfg = config.load()
         self.assertEqual(cfg["agy-test"]["profile_dir"], self.root / "unused-profile")
@@ -499,11 +512,36 @@ class Loopback(Isolated, fixture.ServerCase):
             for call in publish.call_args_list:
                 self.assertNotIn(tag[:4], str(call.args[2:]))
             summary, bullets = publish.call_args.args[2:]
-            self.assertIn({"state": "active", "text": "active:read " + directory + "<redacted>.txt"}, bullets)
+            self.assertIn({"state": "active", "text": "Read " + directory + "<redacted>.txt"}, bullets)
             self.assertIn({"state": "pending", "text": plan.replace(tag, "<redacted>")[:200]}, bullets)
             self.assertEqual(summary + bullets[-1]["text"], prose.replace(tag, "<redacted>")[-300:])
 
         asyncio.run(verify())
+
+    def test_headlines_reach_board_without_thought_body_or_command_arguments(self):
+        msg = self.send("inspect")
+        def chunk(kind, value):
+            return {"update": {"sessionUpdate": kind, "content": {"type": "text", "text": value}}}
+        self.fake([chunk("agent_thought_chunk", "*"), chunk("agent_thought_chunk", "*Inspect"),
+                   chunk("agent_thought_chunk", " tests**\nPRIVATE thought\n**PRIVATE body heading**"),
+                   chunk("agent_thought_chunk", "**PRIVATE inline emphasis**"),
+                   chunk("agent_thought_chunk", "**Review results**\n\nPRIVATE notes"),
+                   {"update": {"sessionUpdate": "tool_call", "toolCallId": "one", "kind": "execute",
+                               "status": "completed", "rawInput": {"command": "/usr/bin/git log --PRIVATE"}}},
+                   chunk("agent_message_chunk", "All clear.")])
+        payloads = []
+        original = fixture.web.Ctx.body
+        def capture(ctx, *args):
+            data = original(ctx, *args)
+            payloads.append(data)
+            return data
+        with patch.object(fixture.web.Ctx, "body", capture):
+            self.cli("run", "--once")
+        self.assertEqual(self.answers(msg), ["All clear."])
+        view = next(p for p in payloads if p.get("summary") == "Review results")
+        self.assertEqual(view["bullets"], [{"state": "done", "text": "Ran `git`"}])
+        self.assertNotIn("PRIVATE", str(payloads))
+        self.assertNotIn("PRIVATE", str(store.ledger_get(self.h, msg["id"])))
 
     def test_filtered_live_progress_final_and_replayed_ledger_reach_server(self):
         msg = self.send("check files")
@@ -545,7 +583,7 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertIn("inside.md", view["summary"])
         self.assertIn("<outside workspace>", view["summary"])
         self.assertIn({"state": "active", "text": "Review inside.md and <outside workspace>"}, view["bullets"])
-        self.assertIn({"state": "done", "text": "denied:execute (denied by read_only)"}, view["bullets"])
+        self.assertIn({"state": "done", "text": "Permission denied for `execute` (read-only)"}, view["bullets"])
         wire = str(payloads).casefold()
         for secret in (str(self.root), "private-key", "synthetic-login", "imaginary-host", sensitive):
             self.assertNotIn(secret.casefold(), wire)

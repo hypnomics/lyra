@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from legatuslib.acp import AcpSession
-from legatuslib.events import OutboundText, Summary, normalize, relative_target
+from legatuslib.events import OutboundText, Summary, ThoughtHeadline, normalize, relative_target
 from legatuslib.jsonrpc import Connection, RpcError, TransportError
 from legatuslib.policy import decide
 
@@ -94,7 +94,7 @@ class FilterTests(IsolatedHome, unittest.TestCase):
             'rawInput': 'raw-secret', 'rawOutput': 'raw-secret', 'content': ['raw-secret']}
     start, = normalize(call, self.workspace)
     summary.consume(start)
-    self.assertEqual(summary.progress()['bullets'], [{'state': 'active', 'text': 'active:read note.md'}])
+    self.assertEqual(summary.progress()['bullets'], [{'state': 'active', 'text': 'Read note.md'}])
     for upd in ({'sessionUpdate': 'plan', 'entries': [{'content': 'raw-secret'}]},
                 {'sessionUpdate': 'usage_update', 'used': 6, 'size': 100, 'noise': 'raw-secret'},
                 {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'raw-secret'}},
@@ -106,7 +106,7 @@ class FilterTests(IsolatedHome, unittest.TestCase):
     self.assertIsNone(summary.progress())
     now[0] = 3
     self.assertEqual(summary.progress(), {'phase': 'working', 'bullets': [
-      {'state': 'done', 'text': 'failed:read note.md'}]})
+      {'state': 'done', 'text': 'Read note.md (failed)'}]})
     self.assertIsNone(summary.progress())
     self.assertEqual(normalize({'sessionUpdate': 'future', 'secret': 1}, self.workspace), [])
     self.assertEqual(normalize({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'image'}}, self.workspace), [])
@@ -121,11 +121,11 @@ class FilterTests(IsolatedHome, unittest.TestCase):
 
   def test_progress_omits_targets_containing_local_identities(self):
     cases = [
-      ('dir/draft-qa-user.txt', 'active:read'),
-      ('qa-node.log', 'active:read'),
-      ('logs/QA-NODE.Example.TEST.log', 'active:read'),
-      ('archived-QA-USER/notes.md', 'active:read'),
-      ('docs/qa-guide.md', 'active:read docs/qa-guide.md'),
+      ('dir/draft-qa-user.txt', 'Read'),
+      ('qa-node.log', 'Read'),
+      ('logs/QA-NODE.Example.TEST.log', 'Read'),
+      ('archived-QA-USER/notes.md', 'Read'),
+      ('docs/qa-guide.md', 'Read docs/qa-guide.md'),
     ]
     for path, expected in cases:
       with self.subTest(path=path):
@@ -135,20 +135,20 @@ class FilterTests(IsolatedHome, unittest.TestCase):
     with patch.dict(os.environ, {'LOGNAME': 'qa-user'}):
       for key in ('USER', 'USERNAME', 'LNAME'):
         os.environ.pop(key, None)
-      self.assert_read_bullet('draft-QA-USER.txt', 'active:read')
-      self.assert_read_bullet('docs/draft.md', 'active:read docs/draft.md')
+      self.assert_read_bullet('draft-QA-USER.txt', 'Read')
+      self.assert_read_bullet('docs/draft.md', 'Read docs/draft.md')
 
   def test_progress_checks_passwd_independently_of_login_lookup(self):
     with patch('legatuslib.events.getpass.getuser', return_value='qa-alias') as login, \
          patch('legatuslib.events.pwd') as accounts, \
          patch.object(os, 'getuid', return_value=1234, create=True):
       accounts.getpwuid.return_value.pw_name = 'qa-account'
-      self.assert_read_bullet('src/draft-QA-ACCOUNT.txt', 'active:read')
+      self.assert_read_bullet('src/draft-QA-ACCOUNT.txt', 'Read')
       accounts.getpwuid.assert_called_once_with(1234)
       login.side_effect = OSError('no login')
-      self.assert_read_bullet('QA-ACCOUNT/report.txt', 'active:read')
+      self.assert_read_bullet('QA-ACCOUNT/report.txt', 'Read')
       accounts.getpwuid.side_effect = KeyError(1234)
-      self.assert_read_bullet('docs/draft.md', 'active:read docs/draft.md')
+      self.assert_read_bullet('docs/draft.md', 'Read docs/draft.md')
 
   def test_non_path_targets_only_report_kind(self):
     cases = [('execute', 'echo private'), ('fetch', 'https://machine/private'),
@@ -160,7 +160,7 @@ class FilterTests(IsolatedHome, unittest.TestCase):
         summary = Summary()
         for event in normalize(call, self.workspace):
           summary.consume(event)
-        self.assertEqual(summary.progress()['bullets'][0]['text'], 'active:' + kind)
+        self.assertEqual(summary.progress()['bullets'][0]['text'], {'execute': 'Ran a command', 'fetch': 'Used `fetch`', 'search': 'Searched'}[kind])
 
   def test_outbound_prose_paths_and_local_names(self):
     root = self.workspace / 'project folder'
@@ -308,7 +308,7 @@ class FilterTests(IsolatedHome, unittest.TestCase):
     self.assertEqual(len(packet['bullets']), 12)
     self.assertEqual([b['state'] for b in packet['bullets'][:4]], ['done','active','pending','done'])
     self.assertIn('p0.md <redacted>', packet['bullets'][0]['text'])
-    self.assertEqual([b['text'] for b in packet['bullets'][4:-1]], ['active:search']*7)
+    self.assertEqual([b['text'] for b in packet['bullets'][4:-1]], ['Searched']*7)
     self.assertEqual(units(packet['summary'] + packet['bullets'][-1]['text']),300)
     self.assertTrue(all(units(b['text']) <= 200 for b in packet['bullets']))
     self.assertLessEqual(units(packet['summary']),240)
@@ -318,6 +318,86 @@ class FilterTests(IsolatedHome, unittest.TestCase):
     self.assertIsNone(summary.progress())
     clock[0] = 3
     self.assertNotIn('p0.md', str(summary.progress()))
+
+  def test_execute_labels_use_only_the_validated_first_word(self):
+    tag = '0123456789abcdef0123456789abcdef'
+    cases = [
+      ({'command': '/usr/bin/git status --token HIDDEN'}, 'Ran `git`'),
+      ({'CommandLine': r'"C:\Program Files (x86)\Git\git.exe" --private'}, 'Ran `git.exe`'),
+      ({'argv': ['/usr/bin/g++', 'HIDDEN']}, 'Ran `g++`'),
+      ({'command': ['tool.9-rc', '--private']}, 'Ran `tool.9-rc`'),
+      ({'command': 'x' * 33}, 'Ran a command'),
+      ({'command': 'env=private /usr/bin/git'}, 'Ran a command'),
+      ({'command': '$(echo /tmp/key) ignored'}, 'Ran a command'),
+      ({'command': 'echo;/tmp/secret'}, 'Ran a command'),
+      ({'command': 'qa-user --private'}, 'Ran a command'),
+      ({'command': tag + ' --private'}, 'Ran a command'),
+      ({'command': [None]}, 'Ran a command'),
+      ({'command': '"unterminated'}, 'Ran a command'),
+      ('unstructured HIDDEN', 'Ran a command'),
+    ]
+    for raw, expected in cases:
+      for enabled in (False, True):
+        with self.subTest(raw=raw, enabled=enabled):
+          summary = Summary(workspace=self.workspace)
+          summary.text.header_tag = tag
+          call = dict(sessionUpdate='tool_call', toolCallId='one', kind='execute', status='completed',
+                      rawInput=raw, title='HIDDEN', locations=[{'path': 'HIDDEN'}])
+          events = normalize(call, self.workspace, show_program_names=enabled)
+          for event in events:
+            summary.consume(event)
+          self.assertEqual(summary.progress()['bullets'], [
+              {'state': 'done', 'text': expected if enabled else 'Ran a command'}])
+          self.assertNotIn('HIDDEN', str(events))
+          if not enabled:
+            self.assertNotIn('program', events[0])
+
+  def test_only_complete_heading_lines_leave_the_stream_parser(self):
+    parser = ThoughtHeadline()
+    self.assertEqual(parser.feed('*'), '')
+    self.assertEqual(parser.feed('*Checking fixtures*'), '')
+    self.assertEqual(parser.feed('*\n\nPRIVATE body and '), 'Checking fixtures')
+    self.assertEqual(parser.feed('**PRIVATE inline emphasis**'), '')
+    self.assertEqual(parser.feed('**Review results**\n\nPRIVATE body'), 'Review results')
+    self.assertEqual(parser.feed('\n**PRIVATE** embedded in prose\n'), '')
+    self.assertEqual(parser.feed('**Broken\u2028PRIVATE**\n'), '')
+    self.assertEqual(parser.feed('**' + 'x' * 4200 + '**\n'), '')
+    self.assertEqual(parser.feed('**Done**'), 'Done')
+
+  def test_late_command_input_only_updates_an_active_execute_call(self):
+    summary = Summary(workspace=self.workspace)
+    def update(**fields):
+      for event in normalize(fields, self.workspace):
+        summary.consume(event)
+    for ident, kind in [('exec', 'execute'), ('read', 'read')]:
+      update(sessionUpdate='tool_call', toolCallId=ident, kind=kind)
+      update(sessionUpdate='tool_call_update', toolCallId=ident, rawInput={'command': 'git --private'},
+             status='completed')
+    update(sessionUpdate='tool_call_update', toolCallId='exec', rawInput={'command': 'other --private'})
+    self.assertEqual(summary.progress()['bullets'], [
+        {'state': 'done', 'text': 'Ran `git`'}, {'state': 'done', 'text': 'Read'}])
+
+  def test_headline_replaces_summary_is_filtered_before_limit_and_is_turn_local(self):
+    clock = [0]
+    summary = Summary(clock=lambda: clock[0], workspace=self.workspace)
+    tag = summary.text.header_tag = '0123456789abcdef0123456789abcdef'
+    def thought(chunk):
+      update = dict(sessionUpdate='agent_thought_chunk', content={'type': 'text', 'text': chunk})
+      for event in normalize(update, self.workspace):
+        summary.consume(event)
+    thought('**Checking qa-user in ' + str(self.workspace / 'test.py') + '**\n\nPRIVATE')
+    self.assertEqual(summary.progress()['summary'], 'Checking <redacted> in test.py')
+    thought('body only\n**PRIVATE**')
+    clock[0] += 3
+    self.assertIsNone(summary.progress())
+    prefix = 'x' * 65 + ' '
+    thought('**' + prefix + tag + ' 😀😀😀😀😀😀😀😀😀😀**\nPRIVATE')
+    summary.consume({'kind': 'message.delta', 'text': 'The answer.'})
+    self.assertEqual(summary.progress()['summary'], (prefix + '<redacted> 😀😀😀😀😀😀😀😀😀😀')[:80])
+    summary.consume({'kind': 'message.final', 'text': 'The answer.'})
+    self.assertEqual(summary.reply, 'The answer.')
+    summary.consume({'kind': 'turn.started'})
+    self.assertIsNone(summary.progress())
 
   def test_denial_uses_last_kind_and_effective_policy_and_resets(self):
     summary = Summary()
@@ -362,7 +442,7 @@ class FilterTests(IsolatedHome, unittest.TestCase):
         s.consume(e)
     bullets = s.progress()['bullets']
     self.assertEqual(len(bullets), 12)
-    self.assertEqual(bullets[-1]['text'], 'done:edit')
+    self.assertEqual(bullets[-1]['text'], 'Edited')
     s.consume({'kind': 'message.final', 'text': 'answer'})
     self.assertEqual(s.reply, 'answer')
     s.consume({'kind': 'turn.finished', 'stop_reason': 'refusal'})

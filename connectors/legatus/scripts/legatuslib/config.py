@@ -6,6 +6,7 @@ import stat
 import subprocess
 
 from .connector import check_url, store
+from .events import DEFAULT_SHOW_PROGRAM_NAMES
 
 
 def local_path(value):
@@ -83,7 +84,10 @@ def load():
         capabilities = {k: row.get(k, cfg.get(k)) for k in ("images", "files") if k in row or k in cfg}
         if any(type(v) is not bool for v in capabilities.values()):
             raise ValueError("images and files must be booleans")
-        sessions[handle] = dict(handle=handle, provider=row["provider"], argv=argv + args, env=env,
+        show_program_names = row.get("show_program_names", cfg.get("show_program_names", DEFAULT_SHOW_PROGRAM_NAMES))
+        if type(show_program_names) is not bool:
+            raise ValueError("show_program_names must be a boolean")
+        sessions[handle] = dict(show_program_names=show_program_names, handle=handle, provider=row["provider"], argv=argv + args, env=env,
                                 workspace=workspace, **capabilities,
                                 permission_policy=policy, teammate_policy=teammate_policy, guest_policy=guest_policy,
                                 profile_dir=profile, server=server, ca_bundle=cfg.get("ca_bundle"))

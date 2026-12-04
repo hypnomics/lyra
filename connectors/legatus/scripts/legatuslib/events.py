@@ -236,9 +236,85 @@ def relative_target(raw, workspace, *, hide_tag=None):
   return target if len(target) <= 80 else target[:79] + '…'
 
 
-def normalize(update, workspace, *, hide_tag=None):
+DEFAULT_SHOW_PROGRAM_NAMES = True
+GENERIC_COMMAND = 'Ran a command'
+PROGRAM = re.compile(r'[A-Za-z0-9._+-]{1,32}')
+FIRST_WORD = re.compile(r'''[ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s'"]+))(?=\s|$)''')
+HEADLINE = re.compile(r'\*\*([^*\r\n]+)\*\*')
+
+
+def command_program(raw):
+  """Read only the executable token from a structured execute call."""
+  if not isinstance(raw, dict):
+    return ''
+  command = raw.get('command', raw.get('CommandLine', raw.get('argv')))
+  if isinstance(command, list) and command and isinstance(command[0], str):
+    word = command[0]
+    literal = True
+  elif isinstance(command, str):
+    match = FIRST_WORD.match(command)
+    if not match:
+      return ''
+    word = next(part for part in match.groups() if part is not None)
+    literal = match[1] is not None or match[2] is not None
+  else:
+    return ''
+  # A shell expression with a slash is not an executable path.
+  if not literal and re.search(r'[(){}\[\];&|<>]', word):
+    return ''
+  if re.search(r"[$`=*?!%\x00-\x1f]", word) or '://' in word:
+    return ''
+  name = re.split(r'[/\\]', word)[-1]
+  return name if PROGRAM.fullmatch(name) and name not in ('.', '..') else ''
+
+
+class ThoughtHeadline:
+  """Keep only a possible opening bold line across ACP text chunks."""
+  def __init__(self):
+    self.prefix = ''
+    self.body_continues = False
+
+  def feed(self, chunk):
+    # Never scan the rest of the chunk for a heading in the thought body.
+    if not chunk:
+      return ''
+    continuation = self.body_continues and not chunk.startswith(('\r', '\n'))
+    self.body_continues = not chunk.endswith(('\r', '\n'))
+    first = chunk if self.prefix else chunk.lstrip()
+    first = first[:4097]
+    end = re.search(r'[\r\n]', first)
+    line = self.prefix + (first[:end.start()] if end else first)
+    self.prefix = ''
+    if len(line) > 4096:
+      return ''
+    # A complete new heading line may begin the next ACP update. A bold token
+    # split out of an unfinished body line alone is only inline emphasis.
+    if continuation and not end:
+      return ''
+    match = HEADLINE.fullmatch(line.strip())
+    if match:
+      if not end:
+        self.body_continues = False
+      heading = match[1].strip()
+      if not any(unicodedata.category(c) in ('Cc', 'Cf', 'Cs', 'Zl', 'Zp') for c in heading):
+        return heading
+      return ''
+    if not end and (line == '*' or re.fullmatch(r'\*\*[^*\r\n]*\*?', line)):
+      self.prefix = line
+      self.body_continues = False
+    return ''
+
+
+def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SHOW_PROGRAM_NAMES, thought=None):
   """Return zero or more events; a tool may arrive already completed."""
   kind = update.get('sessionUpdate')
+  if kind == 'agent_thought_chunk':
+    content = update.get('content')
+    if isinstance(content, dict) and content.get('type') == 'text' and isinstance(content.get('text'), str):
+      headline = (thought if thought is not None else ThoughtHeadline()).feed(content['text'])
+      if headline:
+        return [{'kind': 'activity.headline', 'text': headline}]
+    return []
   if kind == 'agent_message_chunk':
     content = update.get('content')
     if isinstance(content, dict) and content.get('type') == 'text' and isinstance(content.get('text'), str):
@@ -258,7 +334,15 @@ def normalize(update, workspace, *, hide_tag=None):
       if tool in ('read', 'edit', 'delete', 'move') and isinstance(first, dict):
         target = relative_target(first.get('path'), workspace, hide_tag=hide_tag)
       # Free-form titles may contain shell commands, paths or output.
-      events.append({'kind': 'tool.started', 'id': ident, 'name': tool, 'tool_kind': tool, 'target': target})
+      event = {'kind': 'tool.started', 'id': ident, 'name': tool, 'tool_kind': tool, 'target': target}
+      if tool == 'execute' and show_program_names:
+        event['program'] = command_program(update.get('rawInput'))
+      events.append(event)
+    elif show_program_names and 'rawInput' in update and update.get('kind') in (None, 'execute'):
+      # Some ACP providers attach arguments after the initial tool_call.
+      program = command_program(update['rawInput'])
+      if program:
+        events.append({'kind': 'tool.program', 'id': ident, 'program': program})
     if update.get('status') in ('completed', 'failed'):
       events.append({'kind': 'tool.finished', 'id': ident, 'ok': update['status'] == 'completed'})
     return events
@@ -290,6 +374,7 @@ class Summary:
   def _reset(self):
     self.tools = OrderedDict()
     self.plan = []
+    self.headline = ''
     self.chunks = []
     self._step_offsets = [0]
     self._text_length = 0
@@ -298,6 +383,10 @@ class Summary:
     self._has_final_answer = False
     self.reply = self._last = self._sent = None
     self._dirty = self._closed = False
+
+  def _command_label(self, program):
+    program = self.text.clean(program)
+    return f'Ran `{program}`' if PROGRAM.fullmatch(program) else GENERIC_COMMAND
 
   def _tool(self, ident, status, label):
     if not isinstance(ident, str) or not ident:
@@ -363,6 +452,11 @@ class Summary:
           if len(self.plan) == 4:
             break
       self._dirty = True
+    elif kind == 'activity.headline':
+      headline = self.text.clean(event['text']).strip()
+      if headline:
+        self.headline = headline[:80]
+        self._dirty = True
     elif kind == 'message.delta':
       self.chunks.append(event['text'])
       self._text_length += len(event['text'])
@@ -373,15 +467,27 @@ class Summary:
       tool = event['tool_kind']
       name = tool if tool in TOOL_KINDS else 'other'
       if self.tools.get(event['id'], (None,))[0] != 'denied':
-        self._tool(event['id'], 'active', (name + ' ' + self.text.hide_tag(event['target'])).strip())
+        if name in ('read', 'edit'):
+          verb = 'Read' if name == 'read' else 'Edited'
+          label = (verb + ' ' + self.text.hide_tag(event['target'])).rstrip()
+        elif name == 'execute':
+          label = self._command_label(event.get('program', ''))
+        elif name == 'search':
+          label = 'Searched'
+        else:
+          label = f'Used `{name}`'
+        self._tool(event['id'], 'active', label)
+    elif kind == 'tool.program':
+      # Only an active execute call can have this label. Ignore unrelated or terminal ids.
+      if self.tools.get(event['id']) == ('active', GENERIC_COMMAND):
+        self._tool(event['id'], 'active', self._command_label(event['program']))
     elif kind == 'approval.decided' and event.get('denied'):
       tool = event.get('tool')
       name = tool if isinstance(tool, str) and tool in TOOL_KINDS else 'other'
       policy = event['policy']
       self._denial = (name, policy)
-      state, label = self.tools.get(event['id'], (None, name))
-      if state != 'denied':
-        self._tool(event['id'], 'denied', label + ' (denied by ' + policy + ')')
+      setting = POLICY_LABELS.get(policy, 'current policy')
+      self._tool(event['id'], 'denied', f'Permission denied for `{name}` ({setting})')
     elif kind == 'tool.finished' and event['id'] in self.tools:
       state, label = self.tools[event['id']]
       if state != 'denied':
@@ -410,10 +516,12 @@ class Summary:
       return None
     self._dirty = False
     # Filter across ACP chunk boundaries before clipping. A cropped path can look relative.
-    visible = self._final_progress
-    if visible is None:
-      visible = self.text.clean(''.join(self.chunks), partial=True)
-    snippet = _bounded(visible.strip(), 300, tail=True)
+    snippet = self.headline
+    if not snippet:
+      visible = self._final_progress
+      if visible is None:
+        visible = self.text.clean(''.join(self.chunks), partial=True)
+      snippet = _bounded(visible.strip(), 300, tail=True)
     payload = {'phase': 'working', 'bullets': list(self.plan)}
     tail = ''
     if snippet:
@@ -422,7 +530,7 @@ class Summary:
     slots = 12 - len(self.plan) - bool(tail)
     for status, label in list(self.tools.values())[-slots:]:
       payload['bullets'].append({'state': 'active' if status == 'active' else 'done',
-                                'text': _bounded(status + ':' + label, 200)})
+                                'text': _bounded(label + (' (failed)' if status == 'failed' else ''), 200)})
     if tail:
       payload['bullets'].append({'state': 'active', 'text': tail})
     if payload == self._sent or (not self._sent and not snippet and not payload['bullets']):
