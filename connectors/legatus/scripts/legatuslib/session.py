@@ -299,7 +299,8 @@ class Session:
         await asyncio.to_thread(identity.prepare_cli, self.cfg, self.client.token, self.principal,
                                 self.ca_bundle, self.capabilities)
         await self.open_adapter()
-        self.models = model_adapter.ModelControl(self.handle, {}, discover=self.catalog, apply=self.switch)
+        self.models = model_adapter.ModelControl(self.handle, {}, discover=self.catalog, apply=self.switch,
+                                                 accept_model_labels=False)
         await self.beat(False)
         self.save(phase="idle", message_id=None, last_error=recovery_error)
 
