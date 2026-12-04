@@ -365,14 +365,32 @@ def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SH
       return []
     events = []
     if kind == 'tool_call':
-      tool = update.get('kind')
-      if not isinstance(tool, str) or tool not in TOOL_KINDS:
+      # A nested x.ai/tool kind wins over a generic top-level kind. agy has no such meta.
+      meta = update.get('_meta')
+      nested = meta.get('x.ai/tool') if isinstance(meta, dict) else None
+      nested_kind = nested.get('kind') if isinstance(nested, dict) else None
+      top_kind = update.get('kind')
+      if isinstance(nested_kind, str) and nested_kind in TOOL_KINDS:
+        tool = nested_kind
+      elif isinstance(top_kind, str) and top_kind in TOOL_KINDS:
+        tool = top_kind
+      else:
         tool = 'other'
       locations = update.get('locations')
       first = locations[0] if isinstance(locations, list) and locations else {}
       target = ''
-      if tool in ('read', 'edit', 'delete', 'move') and isinstance(first, dict):
-        target = relative_target(first.get('path'), workspace, hide_tag=hide_tag)
+      if tool in ('read', 'edit', 'delete', 'move'):
+        path = first.get('path') if isinstance(first, dict) else None
+        if not isinstance(path, str) or not path:
+          raw_input = update.get('rawInput')
+          path = ''
+          if isinstance(raw_input, dict):
+            for key in ('path', 'file_path', 'filePath', 'target_file', 'filename'):
+              candidate = raw_input.get(key)
+              if isinstance(candidate, str) and candidate:
+                path = candidate
+                break
+        target = relative_target(path, workspace, hide_tag=hide_tag) if isinstance(path, str) and path else ''
       # Free-form titles may contain shell commands, paths or output.
       event = {'kind': 'tool.started', 'id': ident, 'name': tool, 'tool_kind': tool, 'target': target}
       if tool == 'execute' and show_program_names:
@@ -549,11 +567,15 @@ class Summary:
       self._reset()
       self._closed = True
       self.reply = 'The agent could not complete this turn.'
-    elif kind == 'turn.finished' and event['stop_reason'] in ('refusal', 'cancelled'):
+    elif kind == 'turn.finished' and event['stop_reason'] == 'cancelled' and event.get('local_cancel', True):
+      # A provider cancel (permission denial, mid-turn abort) must keep the answer.
       self._reset()
       self._closed = True
-      self.reply = ('Stopped on request.' if event['stop_reason'] == 'cancelled'
-                    else 'The agent declined this request.')
+      self.reply = 'Stopped on request.'
+    elif kind == 'turn.finished' and event['stop_reason'] == 'refusal':
+      self._reset()
+      self._closed = True
+      self.reply = 'The agent declined this request.'
     elif kind == 'turn.finished':
       if event['stop_reason'] == 'max_turn_requests' and self._has_final_answer:
         self.reply = self.reply.rstrip() + '\n' + STEP_END

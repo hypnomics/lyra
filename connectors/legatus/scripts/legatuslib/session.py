@@ -121,7 +121,12 @@ class Session:
         self.introduction_version = 0
         self.introduction_pending = False
         reserved = {"LYRA_LEGATUS_STATE_DIR", "LYRA_LEGATUS_CONFIG", "LYRA_LINK_STATE_DIR"}
-        env = {k: v for k, v in {**os.environ, **cfg.get("env", {})}.items() if k.upper() not in reserved}
+        blocked = {"GROK_SESSION_ID", "GROK_AGENT"}
+        inherited = {k: v for k, v in os.environ.items() if k not in blocked}
+        if cfg.get("profile_dir") and cfg.get("profile_env"):
+            # A parent GROK_HOME must not hide the configured profile. cfg env still wins below.
+            inherited[cfg["profile_env"]] = str(cfg["profile_dir"])
+        env = {k: v for k, v in {**inherited, **cfg.get("env", {})}.items() if k.upper() not in reserved}
         env["LYRA_LINK_STATE_DIR"] = str(identity.cli_root(self.handle))
         self.adapter = AcpSession(cfg["workspace"], self.on_event, policy=cfg["permission_policy"],
                                   prepare_prompt=self.introduce, hide_tag=lambda text: self.summary.text.hide_tag(text),
@@ -155,7 +160,7 @@ class Session:
     def on_event(self, event):
         kind = event["kind"]
         if kind == "session.opened":
-            self.choices = ModelChoices(self.adapter.models.get("availableModels") or [])
+            self.choices = ModelChoices(self.adapter.models.get("availableModels") or [], self.adapter.config_options)
             self.context_pct = None
             saved = store.read_json(self.state_path) or {}
             reuse = (event["resumed"] and saved.get("identity") == self.identity
@@ -239,7 +244,7 @@ class Session:
         conn = self.adapter.connection
         if conn is None or conn.closed:
             return model_adapter.unavailable()
-        models = self.choices.catalog(self.adapter.models.get("currentModelId"))
+        models = self.choices.catalog(self.adapter.models.get("currentModelId"), self.adapter.config_options)
         return model_adapter.clean_catalog({"hot_switch": bool(models), "models": models,
                                             "source": "acp"}) or model_adapter.unavailable()
 
@@ -247,8 +252,50 @@ class Session:
         # ModelControl calls this on a worker thread while the claim loop awaits its ack.
         return asyncio.run_coroutine_threadsafe(self.apply_model(model, effort, on_target=on_target), self.loop).result()
 
+    async def _reconcile_model(self, matches):
+        # The old child can still complete this RPC. Close and reap it before
+        # trusting another model report. The claim loop is awaiting this result.
+        await self.adapter.close()
+        failures = 0
+        while await self.retry_delay(failures):
+            try:
+                await self.open_adapter()
+            except (RpcError, TransportError, asyncio.TimeoutError, TimeoutError, OSError):
+                await self.adapter.close()
+                failures += 1
+                continue
+            if not matches():
+                return dict(ok=False, error="model_switch_timeout: replacement did not report the requested model")
+            return None
+        # Leave ModelControl's applying record for the next healthy startup.
+        raise TransportError("model_reconciliation_stopped")
+
     async def apply_model(self, model, effort, *, on_target=None):
-        raw = self.choices.resolve(model, effort, self.adapter.models.get("currentModelId"))
+        current_id = self.adapter.models.get("currentModelId")
+        options = self.adapter.config_options
+        if self.choices.mode == "config_options":
+            found = self.choices.resolve_steps(model, effort, current_id, options)
+            if found is None:
+                return dict(ok=False, error="unsupported")
+            target, steps, selected = found
+            if on_target is not None:
+                on_target(target)
+            try:
+                for config_id, value in steps:
+                    await self.adapter.set_config_option(config_id, value)
+            except (asyncio.TimeoutError, TimeoutError):
+                def matches():
+                    current = self.adapter.models.get("currentModelId")
+                    return self.choices.target_id(current, self.adapter.config_options) == target
+                failed = await self._reconcile_model(matches)
+                if failed is not None:
+                    return failed
+            except (RpcError, TransportError, OSError) as exc:
+                return dict(ok=False, error=getattr(exc, "kind", "model_switch_failed"))
+            if self.models is not None:
+                self.models.pending = self.catalog()
+            return dict(ok=True, model=selected[0], effort=selected[1])
+        raw = self.choices.resolve(model, effort, current_id)
         if raw is None:
             return dict(ok=False, error="unsupported")
         if on_target is not None:
@@ -256,24 +303,12 @@ class Session:
         try:
             await self.adapter.set_model(raw)
         except (asyncio.TimeoutError, TimeoutError):
-            # The old child can still complete this RPC. Close and reap it before
-            # trusting another model report. The claim loop is awaiting this result.
-            await self.adapter.close()
-            failures = 0
-            while await self.retry_delay(failures):
-                try:
-                    await self.open_adapter()
-                except (RpcError, TransportError, asyncio.TimeoutError, TimeoutError, OSError):
-                    await self.adapter.close()
-                    failures += 1
-                    continue
+            def matches():
                 current = self.adapter.models.get("currentModelId")
-                if current != raw or (effort is not None and self.choices.selection(current)[1] != effort):
-                    return dict(ok=False, error="model_switch_timeout: replacement did not report the requested model")
-                break
-            else:
-                # Leave ModelControl's applying record for the next healthy startup.
-                raise TransportError("model_reconciliation_stopped")
+                return current == raw and (effort is None or self.choices.selection(current)[1] == effort)
+            failed = await self._reconcile_model(matches)
+            if failed is not None:
+                return failed
         except (RpcError, TransportError, OSError) as exc:
             return dict(ok=False, error=getattr(exc, "kind", "model_switch_failed"))
         if self.models is not None:
@@ -285,7 +320,8 @@ class Session:
         previous = store.read_json(self.state_path) or {}
         resume = previous.get("id") if previous.get("identity") == self.identity else None
         await self.adapter.open(self.cfg["argv"], log_path=self.directory / "agent.stderr.log",
-                                profile_dir=self.cfg["profile_dir"], resume_id=resume)
+                                profile_dir=self.cfg["profile_dir"], profile_arg=self.cfg.get("profile_arg"),
+                                resume_id=resume)
         self.persist_session()
 
     async def connect(self, recovery_error=None):
@@ -312,7 +348,8 @@ class Session:
         self.save(phase="idle", message_id=None, last_error=recovery_error)
 
     def presence(self, attached, busy):
-        model, effort = self.choices.selection(self.adapter.models.get("currentModelId")) if attached else (None, None)
+        model, effort = (self.choices.selection(self.adapter.models.get("currentModelId"), self.adapter.config_options)
+                         if attached else (None, None))
         status = {"busy": busy, "attached": attached, "model": model, "effort": effort}
         if attached and self.context_pct is not None:
             status["context_pct"] = self.context_pct
@@ -328,7 +365,9 @@ class Session:
         payload = self.models.decorate(self.presence(live is not None and not self.stop.is_set(), busy))
         status = payload["status"]
         # Keep the raw ACP identity local to reconciliation. The board receives logical choices.
-        observed = {**status, "target_id": self.adapter.models.get("currentModelId") if status["attached"] else None}
+        observed = {**status, "target_id": self.choices.target_id(
+            self.adapter.models.get("currentModelId"), self.adapter.config_options)
+            if status["attached"] else None}
         answer = await asyncio.to_thread(self.client.checkin, payload)
         self.catalog_connection = live
         control = answer.get("model_control")
@@ -340,7 +379,7 @@ class Session:
         self.awaiting_reconciliation = bool(request) or any(
             rec["status"] in ("queued", "applying") for rec in self.models.ledger().values())
         raw = self.adapter.models.get("currentModelId") if self.adapter.connection else None
-        model, effort = self.choices.selection(raw)
+        model, effort = self.choices.selection(raw, self.adapter.config_options)
         if (model, effort) != (self.status["model"], self.status["effort"]):
             self.save(model=model, effort=effort)
         self.next_beat = time.monotonic() + max(1, min(10, answer.get("checkin_interval_sec", 10)))

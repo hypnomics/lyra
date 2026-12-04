@@ -11,7 +11,8 @@ from .policy import permission_choice
 
 
 STOP_REASONS = {'end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled'}
-KNOWN_UPDATES = {'notice', 'agent_thought_chunk', 'agent_message_chunk', 'tool_call', 'tool_call_update', 'plan', 'usage_update'}
+KNOWN_UPDATES = {'notice', 'agent_thought_chunk', 'agent_message_chunk', 'tool_call', 'tool_call_update', 'plan',
+                 'usage_update', 'config_option_update'}
 
 
 class AcpSession:
@@ -46,15 +47,17 @@ class AcpSession:
     self._active = False
     self._turn_done = None
     self._local_stop = None
+    self._cancel_requested = False
+    self.config_options = []
 
-  async def open(self, argv, *, log_path, profile_dir=None, resume_id=None):
+  async def open(self, argv, *, log_path, profile_dir=None, profile_arg='--gemini-dir', resume_id=None):
     if self.connection is not None:
       raise RuntimeError('session already open')
     if not isinstance(argv, (list, tuple)) or not argv or not all(isinstance(arg, str) for arg in argv):
       raise ValueError('command must be a nonempty argv')
     command = list(argv)
-    if profile_dir is not None:
-      command += ['--gemini-dir', str(Path(profile_dir).expanduser())]
+    if profile_dir is not None and profile_arg:
+      command += [profile_arg, str(Path(profile_dir).expanduser())]
     self._launch = (command, log_path)
     try:
       return await self._connect(resume_id)
@@ -88,6 +91,8 @@ class AcpSession:
         raise TransportError('protocol_error')
       self.models = info.get('models') or {}
       self.modes = info.get('modes') or {}
+      options = info.get('configOptions')
+      self.config_options = list(options) if isinstance(options, list) else []
       self.on_event({'kind': 'session.opened', 'resumed': resumed})
       return self.session_id
     except BaseException:
@@ -97,17 +102,55 @@ class AcpSession:
   async def _control(self, method, params):
     return await self.connection.request(method, params, timeout=self.control_timeout)
 
+  def _has_model_select(self):
+    return any(isinstance(option, dict) and option.get('type') == 'select' and option.get('category') == 'model'
+               for option in self.config_options)
+
+  def _option_category(self, config_id):
+    for option in self.config_options:
+      if isinstance(option, dict) and option.get('id') == config_id:
+        return option.get('category')
+    return None
+
+  def _active_model_id(self):
+    for option in self.config_options:
+      if isinstance(option, dict) and option.get('type') == 'select' and option.get('category') == 'model':
+        current = option.get('currentValue')
+        if isinstance(current, str) and current:
+          return current
+    current = self.models.get('currentModelId')
+    return current if isinstance(current, str) and current else None
+
   @property
   def can_set_model(self):
-    return bool(self.models.get('availableModels'))
+    return bool(self.models.get('availableModels')) or self._has_model_select()
 
   async def set_model(self, model_id):
-    if not self.can_set_model:
+    if not self.models.get('availableModels'):
       raise TransportError('unsupported')
     if self._chunks is not None:
       raise RuntimeError('model switching requires an idle session')
     await self._control('session/set_model', {'sessionId': self.session_id, 'modelId': model_id})
     self.models['currentModelId'] = model_id
+
+  async def set_config_option(self, config_id, value):
+    if self._chunks is not None:
+      raise RuntimeError('model switching requires an idle session')
+    if not isinstance(value, str):
+      raise TypeError('config option value must be a string')
+    category = self._option_category(config_id)
+    result = await self._control('session/set_config_option', {
+      'sessionId': self.session_id, 'configId': config_id, 'value': value})
+    if isinstance(result, dict) and isinstance(result.get('configOptions'), list):
+      self.config_options = list(result['configOptions'])
+    if category == 'model':
+      current = value
+      for option in self.config_options:
+        if isinstance(option, dict) and option.get('id') == config_id and isinstance(option.get('currentValue'), str):
+          current = option['currentValue']
+          break
+      self.models['currentModelId'] = current
+    return result
 
   def _request(self, method, params):
     if method != 'session/request_permission':
@@ -132,6 +175,11 @@ class AcpSession:
     kind = update.get('sessionUpdate')
     if not isinstance(kind, str):
       return
+    if kind == 'config_option_update':
+      options = update.get('configOptions')
+      if isinstance(options, list):
+        self.config_options = list(options)
+      return
     if kind not in KNOWN_UPDATES:
       self.unknown_updates[kind] += 1
       return
@@ -146,15 +194,45 @@ class AcpSession:
         self._usage = event['usage']
       self.on_event(event)
 
+  def _note_prompt_usage(self, result):
+    if self._usage or not isinstance(result, dict):
+      return
+    meta = result.get('_meta')
+    if not isinstance(meta, dict):
+      return
+    usage = meta.get('usage')
+    if not isinstance(usage, dict):
+      return
+    used = usage.get('totalTokens')
+    if type(used) is not int or used <= 0:
+      return
+    model_id = self._active_model_id()
+    size = None
+    for entry in self.models.get('availableModels') or []:
+      if not isinstance(entry, dict) or entry.get('modelId') != model_id:
+        continue
+      entry_meta = entry.get('_meta')
+      if isinstance(entry_meta, dict):
+        size = entry_meta.get('totalContextTokens')
+      break
+    if type(size) is not int or size <= 0:
+      return
+    self._usage = {'used': used, 'size': size}
+    self.on_event({'kind': 'usage', 'usage': self._usage})
+
   def _finish(self, reason):
-    if reason == 'refusal':
-      reply = 'The agent declined this request.'
-    elif reason == 'cancelled':
+    if self._cancel_requested:
       reply = 'Stopped on request.'
+      reason = 'cancelled'
+      extra = {'local_cancel': True}
+    elif reason == 'refusal':
+      reply = 'The agent declined this request.'
+      extra = {}
     else:
       reply = ''.join(self._chunks)
+      extra = {'local_cancel': False}
     self.on_event({'kind': 'message.final', 'text': reply})
-    self.on_event({'kind': 'turn.finished', 'stop_reason': reason, 'usage': self._usage})
+    self.on_event({'kind': 'turn.finished', 'stop_reason': reason, 'usage': self._usage, **extra})
 
   async def prompt(self, text):
     if self._launch is None or self._turn_done is not None:
@@ -164,6 +242,7 @@ class AcpSession:
     self._thought = ThoughtHeadline()
     self._usage = {}
     stop = self._local_stop = asyncio.Event()
+    self._cancel_requested = False
     try:
       self.on_event({'kind': 'turn.started'})
       # Recover before a *new* turn. A prompt that may have run is never replayed.
@@ -190,6 +269,7 @@ class AcpSession:
       reason = result.get('stopReason') if isinstance(result, dict) else None
       if reason not in STOP_REASONS:
         raise TransportError('protocol_error')
+      self._note_prompt_usage(result)
       self._finish(reason)
       self._failures = 0
       return result
@@ -213,6 +293,7 @@ class AcpSession:
     return {'stopReason': 'cancelled'}
 
   async def cancel(self):
+    self._cancel_requested = True
     done = self._turn_done
     if done is None:
       return

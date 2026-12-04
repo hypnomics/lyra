@@ -17,6 +17,11 @@ class FakeAgent:
     self.permission_id = None
     self.sequence = 0
     self.steps = iter(())
+    session = script.get('session') or {}
+    stored = session.get('configOptions')
+    if not isinstance(stored, list):
+      stored = script.get('configOptions')
+    self.options = [dict(option) for option in stored] if isinstance(stored, list) else []
 
   def send(self, msg, split=False):
     data = (json.dumps(dict(jsonrpc='2.0', **msg)) + '\n').encode('utf-8')
@@ -31,7 +36,11 @@ class FakeAgent:
     self.send({'id': ident, 'result': payload})
 
   def finish(self, reason):
-    self.result(self.prompt_id, {'stopReason': reason})
+    payload = {'stopReason': reason}
+    meta = self.script.get('promptMeta')
+    if isinstance(meta, dict):
+      payload['_meta'] = meta
+    self.result(self.prompt_id, payload)
     self.prompt_id = self.permission_id = None
     self.steps = iter(())
 
@@ -73,7 +82,27 @@ class FakeAgent:
                           'authMethods': self.script.get('authMethods', [])})
     elif method in ('session/new', 'session/load'):
       self.sid = params.get('sessionId', 'fake-session')
-      self.result(ident, dict(self.script.get('session', {}), sessionId=self.sid))
+      session = dict(self.script.get('session', {}), sessionId=self.sid)
+      if self.options:
+        session['configOptions'] = self.options
+      self.result(ident, session)
+    elif method == 'session/set_config_option':
+      value = params.get('value')
+      if not isinstance(value, str):
+        self.send({'id': ident, 'error': {'code': -32602, 'message': 'value must be a string'}})
+        return
+      config_id = params.get('configId')
+      updated = []
+      for option in self.options:
+        option = dict(option)
+        if option.get('id') == config_id:
+          option['currentValue'] = value
+        updated.append(option)
+      self.options = updated
+      self.result(ident, {'configOptions': updated})
+      self.send({'method': 'session/update', 'params': {
+        'sessionId': self.sid,
+        'update': {'sessionUpdate': 'config_option_update', 'configOptions': updated}}})
     elif method == 'session/prompt' and self.prompt_id is None:
       self.prompt_id = ident
       self.steps = iter(self.script.get('steps', []))
