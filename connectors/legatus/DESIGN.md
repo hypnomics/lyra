@@ -637,8 +637,11 @@ Since the cutover, Legatus check-ins carry neither `usage` nor `account`, so the
 ### 19.3 Quota
 
 - The provider entry names a zero-token `quota_cmd`. For agy this is `agy -p /quota --output-format json`, run with the session's profile (`profile_arg` / `profile_env`).
-- It runs **once per distinct verified account** every `quota_interval_seconds` (default 180, minimum 60). It runs in a worker thread off the turn and check-in path, with a 30 s timeout. It never starts a provider turn.
-- **Cache per verified account (Rick #8452):** the identity is read before and after each run. If it differs, the result is discarded. If a profile's account changes, its cached sample is dropped and never attached to the new key, and nothing moves silently. A profile without a verified identity is polled on its own and never shares a sample.
+- It runs **once per distinct local identity** every `quota_interval_seconds` (default 180, minimum 60). It runs in a worker thread off the turn and check-in path, with a 30 s timeout. It never starts a provider turn.
+- **Two kinds of identity (Rick #8467):**
+  - **Local identity** is the account id read from the profile (19.2). Polling and the quota cache use it, and it needs no server check. Quota works with `account_report: false`.
+  - **Verified pool membership** comes only from the `/me` check after a handle's first `account` report. It gates account reporting, never polling.
+- **Cache per local identity (Rick #8452):** the identity is read before and after each run. If it differs, the result is discarded. If a profile's account changes, its cached sample is dropped and never attached to the new key, and nothing moves silently. A profile without a local identity is polled on its own and never shares a sample.
 - **agy parser:** `command.data.groups[].buckets[]` maps to `usage.metrics` as follows. The names match the sidecar's, so the board does not change at cutover.
   - `gemini-weekly` gives "Gemini Weekly", and `gemini-5h` gives "Gemini 5-hour", both in group "Gemini".
   - `3p-weekly` gives "Claude/GPT Weekly", and `3p-5h` gives "Claude/GPT 5-hour", both in group "Claude/GPT".
@@ -655,8 +658,9 @@ Since the cutover, Legatus check-ins carry neither `usage` nor `account`, so the
 Per pool, in this order. The sidecar sends no `account`, so it must stop **before** any handle sends one; otherwise each sidecar check-in clears the pool key again.
 
 i. Install the release with `account_report: false`. Legatus and the sidecar both send usage and no account.
-ii. Retire the sidecar for a pool only after the pool's **designated reporter** has its own native check-in accept a sample from a fresh native poll. A non-reporter's `accepted_usage: false` is normal. If a reporter fails, keep its sidecar.
+ii. The operator confirms that the designated reporter's profile belongs to the pool's account. Retire the sidecar for the pool only after the reporter's own native check-in accepts a sample from a fresh native poll. This bootstrap runs with `account_report: false` and no prior verification, and acceptance confirms the quota write, not pool membership. A non-reporter's `accepted_usage: false` is normal. If a reporter fails, keep its sidecar.
 iii. Then enable `account_report` per handle, as in 19.2.
+iv. **If a first `account` report moves a handle:** Legatus stops its `account` reports (19.2). To restore coverage, the operator restarts the sidecar for the old pool until the owner moves the handle back on the board. Once it is back, the handle's native usage covers the pool again, still without `account`.
 
 ### 19.5 Tests
 
@@ -669,4 +673,5 @@ iii. Then enable `account_report` per handle, as in 19.2.
 - On a host where only one of two handles verifies, only that handle sends `account`, and the other's pool stays as it was.
 - A pool id change after the first `account` stops account reporting for that handle and shows up in `status` and `doctor`.
 - The grace period counts from the last successful poll. Retries and accepted check-ins do not extend it.
+- **Cold start:** from a clean install with `account_report: false` and nothing verified, the reporter reaches its first fresh accepted sample. Then enabling `account_report` covers both outcomes: a matching `/me` verifies the handle, and a changed pool id stops `account` and is reported.
 - The timeout, the 10-minute expiry and a parse failure behave as described in 19.3, and no check-in or turn waits on the quota command.
