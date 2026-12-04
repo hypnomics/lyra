@@ -313,7 +313,8 @@ class ThoughtHeadline:
     """A thought inside an unchecked window is not buffered and cannot resume."""
     ident = update.get('messageId')
     valid = ident is None or (isinstance(ident, str) and 0 < len(ident) <= 256)
-    if not valid:
+    mixed = self.seen and ((ident is None) != (self.current is None))
+    if not valid or mixed or (ident not in self.seen and len(self.seen) >= 256):
       self.ambiguous = True
       self.line = None
       return
@@ -700,9 +701,11 @@ class Summary:
       snippet = 'Working'
     if snippet is None:
       # Filter across ACP chunks before clipping. A cropped path can look relative.
+      # Sanitize the cleaned text before the tail clip. The final answer stays separate.
       visible = self._final_progress
       if visible is None:
         visible = self.text.clean(''.join(self.chunks), partial=True)
+      visible = self.steps.filter.redact_cleaned(visible)
       snippet = _bounded(visible.strip(), 300, tail=True)
     payload = {'phase': 'working', 'bullets': plan}
     tail = ''
@@ -711,8 +714,13 @@ class Summary:
       tail = snippet[len(payload['summary']):]
     slots = 12 - len(plan) - bool(tail)
     for status, label in list(self.tools.values())[-slots:]:
+      shown = self.steps.filter.redact_cleaned(label)
+      if status == 'failed' and shown:
+        shown += ' (failed)'
+      if not shown:
+        continue
       payload['bullets'].append({'state': 'active' if status == 'active' else 'done',
-                                'text': _bounded(label + (' (failed)' if status == 'failed' else ''), 200)})
+                                'text': _bounded(shown, 200)})
     if tail:
       payload['bullets'].append({'state': 'active', 'text': tail})
     if payload == self._sent or (not self._sent and not snippet and not payload['bullets']):

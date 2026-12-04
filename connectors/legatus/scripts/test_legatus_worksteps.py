@@ -597,6 +597,76 @@ class WorkStepTests(unittest.TestCase):
         else:
           self.assertIn('Ran `git`', [bullet['text'] for bullet in done['bullets']])
 
+  def test_full_cache_and_legacy_fields_redact_a_later_value(self):
+    credential = 'MarkerCredentialValue'
+    self.assertEqual(credential[:10], 'MarkerCred')
+    lead = 'Review pytest results '
+    pad = 'abcdefg ' * 6
+    self.assertEqual(len(lead + pad), 70)
+    mailboxes = ('synthuser@synthhost.', 'synthuser@synthhost,',
+                 'synthuser@synthhost)', 'synthuser@synthhost:')
+    long_text = lead + pad + credential + ' ending words ' + ' '.join(mailboxes)
+    commands = (
+      f'curl -H "Authorization: Bearer {credential}"',
+      f'curl Authorization:Bearer {credential}',
+    )
+    for flag in (True, False, None):
+      for command in commands:
+        with self.subTest(flag=flag, command=command):
+          self._open(flag)
+          (self.workspace / f'{credential}.txt').write_text('x')
+          self.update('plan', entries=[{'status': 'in_progress', 'content': long_text}])
+          self.tool('r', 'read', locations=[{'path': f'{credential}.txt'}])
+          if flag is not True:
+            self.s.consume({'kind': 'message.delta',
+                            'text': f'Note {mailboxes[0]} then {credential} remains'})
+          early = self.packet()
+          cached = self.s.steps.packet()
+          self.assertIsNotNone(early)
+          for view in (early, cached):
+            rendered = str(view)
+            self.assertNotIn('synthuser@synthhost', rendered)
+            for box in mailboxes:
+              self.assertNotIn(box, rendered)
+          self.tool('a', 'execute', rawInput={'command': command})
+          mid = self.packet()
+          # A second progress() call rebuilds the legacy card from the cache.
+          self.s._sent = None
+          self.s._dirty = True
+          self.clock += 3
+          replay = self.s.progress()
+          tagged = self.s.steps.packet()
+          self.assertIsNotNone(mid)
+          self.assertIsNotNone(replay)
+          for view in (mid, replay, tagged):
+            rendered = str(view)
+            self.assertNotIn(credential, rendered)
+            self.assertNotIn('MarkerCred', rendered)
+            self.assertNotIn('synthuser@synthhost', rendered)
+            self.assertIn('pytest', rendered)
+          if flag is True:
+            self.assertTrue(any('tag' in bullet for bullet in mid['bullets']))
+          else:
+            for view in (mid, replay):
+              self.assertTrue(all('tag' not in bullet for bullet in view['bullets']))
+              self.assertNotIn(credential, view.get('summary', ''))
+          self.s.consume({'kind': 'message.final', 'text': f'Answer keeps {credential}.'})
+          self.s.consume({'kind': 'turn.finished', 'stop_reason': 'end_turn', 'cancel_reason': None})
+          self.assertIn(credential, self.s.reply)
+
+  def test_suppress_stops_at_the_same_id_bound_as_feed(self):
+    thought = ThoughtHeadline()
+    for i in range(256):
+      thought.suppress({'messageId': f'id{i}'})
+    self.assertFalse(thought.ambiguous)
+    self.assertEqual(len(thought.seen), 256)
+    thought.suppress({'messageId': 'overflow', 'content': {
+        'type': 'text', 'text': '**Hidden overflow headline**\n'}})
+    self.assertTrue(thought.ambiguous)
+    self.assertNotIn('overflow', thought.seen)
+    self.assertIsNone(thought.feed({'messageId': 'fresh', 'content': {
+        'type': 'text', 'text': '**Visible headline**\n'}}))
+
   def test_422_retries_exactly_once_and_only_for_rejected_tags(self):
     session = Session.__new__(Session)
     session.client = Mock()

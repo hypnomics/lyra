@@ -27,7 +27,9 @@ SECRET_NAME = re.compile(r'(?i)token|secret|password|passwd|key|auth|credential'
 WORD_RE = re.compile(r'[^\W_]+')
 URL_RE = re.compile(r'(?i)\b(?:https?|ftp|file)://\S+')
 # user@host covers a bare host as well as a dotted mailbox. The scheme words are not credentials.
-USER_HOST_RE = re.compile(r'(?<![A-Za-z0-9._+-])[A-Za-z0-9._+-]+@[A-Za-z0-9.-]*[A-Za-z0-9](?![A-Za-z0-9.-])')
+# Sentence punctuation ends the match but is not part of the address.
+USER_HOST_RE = re.compile(r'(?<![A-Za-z0-9._+-])[A-Za-z0-9._+-]+@[A-Za-z0-9.-]*[A-Za-z0-9](?![A-Za-z0-9])')
+AUTH_HEADER_RE = re.compile(r'(?i)authorization:\s*(.*)$')
 IPV4_RE = re.compile(r'\b(?:\d{1,3}\.){3}\d{1,3}\b')
 IPV6_RE = re.compile(r'(?<![A-Za-z0-9:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![A-Za-z0-9:])')
 HOST_RE = re.compile(r'\b(?:[A-Za-z0-9-]+\.){2,}[A-Za-z]{2,}\b')
@@ -71,10 +73,60 @@ class PurposeFilter:
       return
     self.secrets.add(value)
 
+  def _authorization_at(self, words, index):
+    """Store the credential from an Authorization header. Return the last word used."""
+    word = words[index]
+    lower = word.lower()
+    header_at = index
+    blob = word
+    if lower in ('-h', '--header') and index + 1 < len(words):
+      if 'authorization' not in words[index + 1].lower():
+        return None
+      header_at = index + 1
+      blob = words[header_at]
+    elif lower.startswith('--header='):
+      blob = word.split('=', 1)[1]
+    match = AUTH_HEADER_RE.search(blob)
+    if not match and lower.rstrip(':') not in ('authorization', 'bearer'):
+      return None
+    if match:
+      rest = match.group(1).strip()
+      parts = rest.split(None, 1) if rest else []
+      scheme_only = (not parts) or (parts[0].lower().rstrip(':') in AUTH_SCHEMES and len(parts) == 1)
+      if scheme_only:
+        cred_at = header_at + 1
+        if cred_at < len(words):
+          nxt = words[cred_at]
+          if nxt.lower().rstrip(':') in AUTH_SCHEMES and cred_at + 1 < len(words):
+            self._take_secret(words[cred_at + 1])
+            return cred_at + 1
+          if nxt.lower().rstrip(':') not in AUTH_SCHEMES:
+            self._take_secret(nxt)
+            return cred_at
+        return header_at
+      if parts[0].lower().rstrip(':') in AUTH_SCHEMES:
+        self._take_secret(parts[1].strip())
+      else:
+        self._take_secret(parts[0])
+      return header_at
+    if index + 1 >= len(words):
+      return index
+    taken = index + 1
+    if words[taken].lower().rstrip(':') in AUTH_SCHEMES and taken + 1 < len(words):
+      self._take_secret(words[taken + 1])
+      return taken + 1
+    if words[taken].lower().rstrip(':') not in AUTH_SCHEMES:
+      self._take_secret(words[taken])
+    return taken
+
   def _harvest(self, words):
     index = 0
     while index < len(words):
       word = words[index]
+      consumed = self._authorization_at(words, index)
+      if consumed is not None:
+        index = consumed + 1
+        continue
       flag = re.match(r'^--([A-Za-z0-9_.-]+)(?:=(.*))?$', word)
       if flag and SECRET_NAME.search(flag.group(1)):
         if flag.group(2) is not None:
@@ -86,17 +138,6 @@ class PurposeFilter:
         env = re.match(r'^([A-Za-z_][A-Za-z0-9_]*)=(.*)$', word)
         if env and SECRET_NAME.search(env.group(1)):
           self._take_secret(env.group(2))
-        elif word.lower().rstrip(':') in ('authorization', 'bearer') and index + 1 < len(words):
-          # Authorization: Bearer <credential> stores the credential, not Bearer or Basic.
-          taken = index + 1
-          if words[taken].lower().rstrip(':') in AUTH_SCHEMES and taken + 1 < len(words):
-            taken += 1
-          elif words[taken].lower().rstrip(':') in AUTH_SCHEMES:
-            index = taken
-            index += 1
-            continue
-          self._take_secret(words[taken])
-          index = taken
       if _random_token(word):
         self._take_secret(word)
       index += 1
@@ -259,6 +300,12 @@ class PurposeFilter:
       return ''
     line = self.text.clean(value).strip()
     if not line:
+      return ''
+    return self._scrub(self.redact(line)).strip()
+
+  def redact_cleaned(self, line):
+    """Redact a string that display code has already cleaned. No length clip."""
+    if self.opaque or not isinstance(line, str) or not line:
       return ''
     return self._scrub(self.redact(line)).strip()
 
@@ -493,12 +540,13 @@ class WorkSteps:
 
   def describe(self, step):
     # Redact before the bullet is stored. A later secret still applies on replay.
+    # Keep the full sanitized source. safe() is only the clipped display copy.
     if step.intent:
-      step.intent = self.filter.safe(step.intent)
+      step.intent = self.filter.sanitize(step.intent)
     if step.plan:
-      step.plan = self.filter.safe(step.plan)
+      step.plan = self.filter.sanitize(step.plan)
     if step.command_label:
-      step.command_label = self.filter.safe(step.command_label)
+      step.command_label = self.filter.sanitize(step.command_label)
     if step.status == 'denied':
       if step.denial:
         tool, policy = step.denial
@@ -539,12 +587,14 @@ class WorkSteps:
     return abstract
 
   def _resanitize(self):
-    self.thought = self.filter.safe(self.thought) if self.thought else self.thought
-    self.notice = self.filter.safe(self.notice) if self.notice else self.notice
-    self.plan_active = self.filter.safe(self.plan_active) if self.plan_active else self.plan_active
+    # The cache keeps the full line. Emission clips a separate copy, so a value
+    # identified later still matches across the old 80-character cut.
+    self.thought = self.filter.sanitize(self.thought) if self.thought else self.thought
+    self.notice = self.filter.sanitize(self.notice) if self.notice else self.notice
+    self.plan_active = self.filter.sanitize(self.plan_active) if self.plan_active else self.plan_active
     cleaned = []
     for state, item in self.plan:
-      label = self.filter.safe(item) if item else ''
+      label = self.filter.sanitize(item) if item else ''
       if label:
         cleaned.append((state, label))
     self.plan = cleaned
