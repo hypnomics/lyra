@@ -8,6 +8,7 @@ import secrets
 import signal
 import socket
 import threading
+import time
 
 from .config import check_private
 from .connector import store
@@ -63,6 +64,7 @@ def request(root, command, handle=None):
 
 async def run(root, configs, once=False):
     with exclusive(root / "host.lock"):
+        started = time.monotonic()
         stop = asyncio.Event()
         sessions = {h: Session(cfg, stop) for h, cfg in configs.items()}
         token = secrets.token_urlsafe(32) if os.name == "nt" else ""
@@ -75,13 +77,22 @@ async def run(root, configs, once=False):
                 line = await asyncio.wait_for(reader.readline(), timeout=2)
                 data = json.loads(line)
                 ok = False
+                reply = {}
                 if isinstance(data, dict) and hmac.compare_digest(str(data.get("token", "")), token):
                     if data.get("command") == "stop":
                         stop.set()
                         ok = True
+                    elif data.get("command") == "inspect" and data.get("handle") in sessions:
+                        worker = sessions[data["handle"]]
+                        conn = worker.adapter.connection
+                        reply = dict(uptime=int(time.monotonic() - started), context_pct=worker.context_pct,
+                                     attached=bool(conn and not conn.closed), provider=worker.cfg["provider"],
+                                     profile=str(worker.cfg["profile_dir"] or ""), verified_at=worker.profile_verified_at,
+                                     **worker.status)
+                        ok = True
                     elif data.get("command") == "interrupt" and data.get("handle") in sessions:
                         ok = await sessions[data["handle"]].interrupt()
-                writer.write((json.dumps({"ok": ok}) + "\n").encode())
+                writer.write((json.dumps({"ok": ok, **reply}) + "\n").encode())
                 await writer.drain()
             except (ValueError, OSError, TypeError, asyncio.TimeoutError):
                 pass
