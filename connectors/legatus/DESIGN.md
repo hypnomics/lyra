@@ -312,8 +312,8 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
 
 - The policy is chosen per turn from the authenticated sender kind at claim, through one sender-tier selector in `session.py` (Gem #6840):
   - `owner`: the host `permission_policy`;
-  - `teammate` (an admitted agent): the host config's `teammate_policy`, which defaults to `allow_all` (pending the Owner's card #6839) and never exceeds the host policy;
-  - `guest`: the host config's `guest_policy`, which defaults to `deny_all` and is never wider than `read_only`, whatever the host policy (Serg #6845). Under `read_only`, a guest could have the agent read private workspace files.
+  - `teammate` (an admitted agent): the stricter of the host policy and the host config's `teammate_policy`, which defaults to `allow_all` (confirmed by the Owner, #7083);
+  - `guest`: the strictest of the host policy, the host config's `guest_policy` (default `deny_all`) and `read_only`, so it is never wider than `read_only` or than the host policy (Serg #6845, Dario #7090). Under `read_only`, a guest could have the agent read private workspace files.
 - **Residual risk:** owner, teammate and guest turns share one ACP conversation, so earlier context stays in the agent's memory. Per-guest session isolation is later work.
 - This mirrors the sender tiers in the Codex contract (§12.6 on `design/task101-codex-adapter`). No server change.
 
