@@ -552,13 +552,13 @@ It falls back to "Working" only when none of these exist.
 
 ### 18.2 Provider entry
 
-- **Command:** `grok agent --no-leader --leader-socket <session dir>/leader.sock stdio`. Each session gets its own leader socket.
+- **Command:** `grok agent --no-leader --leader-socket {session_dir}/leader.sock stdio`. Legatus expands `{session_dir}` in the provider `command` and in session `args` to that session's state directory, so each session gets its own leader socket (Rick #8260).
 - **Profile:** the provider entry declares how `profile_dir` is passed:
   - grok: `"profile_env": "GROK_HOME"`;
   - agy: `"profile_arg": "--gemini-dir"`.
 
   `GROK_AUTH_PATH` may point at the owner's existing auth file. Legatus never copies or creates credentials (§16).
-- **Child environment:** the child is started without `GROK_SESSION_ID` and `GROK_AGENT`.
+- **Child environment:** `GROK_SESSION_ID` and `GROK_AGENT` are removed from the final child environment, after the configured `env` is merged, case-insensitively on Windows.
 - **Board provider:** `lyra_provider` defaults to `xai` for grok.
 - **Read enforcement:** `enforces_read_permission: false` for grok until §18.5 is proven.
 
@@ -579,6 +579,8 @@ The ending is decided by what Legatus did, never by provider labels:
 - **A local `cancel()` was requested:** "Stopped on request."
 - **No local cancel, and a permission was denied this turn:** the §13.2 denial reply, whatever the `stopReason` is. Grok ends a rejected permission with `cancelled`.
 - **No local cancel and no denial:** the final answer if there is one, otherwise the §13.3 fallback.
+- The public reply is resolved once, in this order, whatever the `stopReason` (`end_turn`, `cancelled`, `refusal`, ...) and whatever trailing text came with it. A `refusal` never discards a non-empty final answer.
+- **Switches (§18.3):** a model or effort switch is acknowledged as applied only when the provider reports the target back; otherwise Legatus reconciles once or reports a mismatch.
 
 `_meta.cancellationCategory` may be logged locally, but never decides the outcome.
 
