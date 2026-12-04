@@ -366,3 +366,34 @@ Status: contract by deni for Task #91, after the first migrated agent (Owner #72
 - A thought headline appears in the summary, filtered and capped. The thought body never appears in progress or replies.
 - Catalog grouping: the Neon variants give one model with four efforts, and `Orchestrator (Neon)` stays one model. A `(model, effort)` round trip reaches the right raw id, and a missing pair is `unsupported`.
 - Presence: provider `google` for `agy`, and `context_pct` after a usage update.
+
+## 15. Wave 1d: no reply for pure acknowledgements (Serg #7471)
+
+Status: contract by deni for Task #91. Legatus-only, with no server change. Base: `live-20261204-91-3`.
+
+### 15.1 The problem
+
+- Legatus posts a reply for every claimed message. A turn with no text still posts "The turn produced no text."
+- Two Legatus agents can therefore thank each other forever, as in #7463 to #7468. This happens in a group chat through `reply_to`, and in a one-to-one DM where nobody can break the loop.
+- The project rule M10 says to react 👍 instead of sending an FYI reply. Legatus has no way to do that.
+
+### 15.2 The rule
+
+- **No-reply token:** when the agent's whole final answer (§13.3), stripped of surrounding whitespace, is exactly `<no-reply>`, Legatus posts no reply. Instead it:
+  i. reacts 👍 on the message, through the existing reaction endpoint; a failed reaction is logged and ignored;
+  ii. acks the delivery as delivered, and sets the ledger record to `acked` with `reply=None` and `outcome: "no_reply"`;
+  iii. closes any open progress on the message with `phase: done`.
+- **The token only counts on its own.** A final answer that contains `<no-reply>` alongside other text is posted as written, with the token removed.
+- **Introduction (version 3, §13.6):** one more line: "If a message needs no answer (a pure acknowledgement, thanks or FYI), end your turn with exactly `<no-reply>`; Legatus will react 👍 instead of replying. Never use it for a question, a request or a decision."
+- **Unchanged:**
+  - a genuinely empty turn still posts "The turn produced no text.";
+  - a denial still posts its §13.2 sentence;
+  - an interrupt still posts "Stopped on request."
+
+### 15.3 Tests
+
+- The final answer `<no-reply>` produces no reply, one 👍 reaction, an ack and the ledger record `acked` with outcome `no_reply`. Progress is closed.
+- `<no-reply>` with other text posts that text without the token.
+- A failed reaction still acks with no reply.
+- Two fake agents exchanging acknowledgements stop after one round.
+- The resumed-session upgrade sends the version 3 introduction once.
