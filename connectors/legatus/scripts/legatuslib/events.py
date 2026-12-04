@@ -366,15 +366,19 @@ def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SH
       return []
     events = []
     intent = ''
+    command_checked = False
     raw = update.get('rawInput')
     if steps is not None:
       purposes = steps.filter
-      purposes.command(raw)
+      # Unstructured input can supply rejection tokens, but does not identify an execute command.
+      command_checked = purposes.command(raw) and isinstance(raw, dict)
       intent = purposes.safe(raw.get('toolSummary')) if isinstance(raw, dict) else ''
       tool_kind = update.get('kind')
-      if kind == 'tool_call_update' and ident in steps.recent:
-        tool_kind = steps.recent[ident].kind
-      if not intent and isinstance(tool_kind, str) and tool_kind != 'execute' and tool_kind in TOOL_KINDS:
+      if kind == 'tool_call_update':
+        previous = steps.find(ident)
+        if previous is not None and previous.kind != 'other':
+          tool_kind = previous.kind
+      if not intent and isinstance(tool_kind, str) and tool_kind in TOOL_KINDS and tool_kind not in ('execute', 'other'):
         intent = purposes.safe(update.get('title'))
     if kind == 'tool_call':
       tool = update.get('kind')
@@ -387,6 +391,8 @@ def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SH
         target = relative_target(first.get('path'), workspace, hide_tag=hide_tag)
       # Free-form titles may contain shell commands, paths or output.
       event = {'kind': 'tool.started', 'id': ident, 'name': tool, 'tool_kind': tool, 'target': target}
+      if command_checked:
+        event['command_checked'] = True
       if intent:
         event['intent'] = intent
       if tool == 'execute' and show_program_names:
@@ -397,8 +403,9 @@ def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SH
       program = command_program(update['rawInput'])
       if program:
         events.append({'kind': 'tool.program', 'id': ident, 'program': program})
-    if steps is not None and kind == 'tool_call_update' and (intent or isinstance(raw, dict)):
-      events.append({'kind': 'tool.intent', 'id': ident, 'intent': intent})
+    if steps is not None and kind == 'tool_call_update' and (intent or 'rawInput' in update or 'kind' in update):
+      events.append({'kind': 'tool.intent', 'id': ident, 'intent': intent, 'command_checked': command_checked,
+                     'tool_kind': tool_kind if isinstance(tool_kind, str) and tool_kind in TOOL_KINDS else 'other'})
     if update.get('status') in ('completed', 'failed'):
       events.append({'kind': 'tool.finished', 'id': ident, 'ok': update['status'] == 'completed'})
     return events
@@ -502,7 +509,7 @@ class Summary:
     elif self._closed:
       return
     self.steps.consume(event)
-    if kind == 'tool.intent' or kind == 'activity.headline':
+    if kind in ('tool.intent', 'tool.finished', 'activity.headline'):
       self._dirty = True
     if kind in ('tool.started', 'tool.finished', 'plan', 'approval.decided'):
       if self._text_length != self._step_offsets[-1]:

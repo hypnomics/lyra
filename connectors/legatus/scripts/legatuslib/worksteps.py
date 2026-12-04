@@ -1,8 +1,12 @@
 """Project ACP activity into the negotiated live-card format. All filtering is per turn."""
 
+from __future__ import annotations
+
+from bisect import bisect_left
 from collections import OrderedDict, deque
-from dataclasses import dataclass
-from itertools import chain
+from dataclasses import dataclass, field
+from heapq import merge
+from itertools import count
 from pathlib import Path, PureWindowsPath
 import re
 import shlex
@@ -24,25 +28,31 @@ class PurposeFilter:
     self.opaque = False
 
   def command(self, raw):
+    """Record comparable tokens and report whether this update supplied a usable command."""
     if self.opaque:
-      return
+      return False
     cmd = raw.get('command', raw.get('CommandLine', raw.get('argv'))) if isinstance(raw, dict) else raw
     if cmd is None:
-      return
+      return False
     if isinstance(cmd, str):
       line = cmd.strip()
       args = WORDS.findall(line)[1:]
       try:
-        args.extend(shlex.split(line)[1:])  # Include whole quoted arguments and escaped spaces.
+        words = shlex.split(line)
       except ValueError:
         self.opaque = True
-        return
+        return False
+      if not words or not words[0].strip():
+        return False
+      args.extend(words[1:])  # Include whole quoted arguments and escaped spaces.
     elif isinstance(cmd, list) and all(isinstance(s, str) for s in cmd):
+      if not cmd or not cmd[0].strip():
+        return False
       line = ' '.join(cmd)
       args = cmd[1:]
     else:
       self.opaque = True
-      return
+      return False
     # Keep only local comparisons that can match an 80-character candidate.
     if 0 < len(line) <= 80:
       self.blocked.add(line.casefold())
@@ -55,6 +65,7 @@ class PurposeFilter:
     if len(self.blocked) > 2048:
       self.opaque = True
       self.blocked.clear()
+    return not self.opaque
 
   def safe(self, value):
     if self.opaque or not isinstance(value, str) or not value or len(value) > 4096:
@@ -87,11 +98,16 @@ class PurposeFilter:
 @dataclass
 class Step:
   kind: str
+  order: int = field(compare=False)
   status: str = 'active'
   program: str = ''
   intent: str = ''
   target: str = ''
   plan: str = ''
+  command_checked: bool = False
+
+  def source_ready(self):
+    return self.kind not in ('execute', 'other') or self.command_checked
 
 
 @dataclass
@@ -125,74 +141,115 @@ class WorkSteps:
   def __init__(self, text, guest):
     self.filter = PurposeFilter(text)
     self.guest = guest
-    self.thought = self.notice = ''
-    self.plan_active = ''
+    self.thought = self.notice = self.plan_active = None
     self.plan = []
-    self.recent = OrderedDict()
-    self.earlier = deque(maxlen=12)
+    self.order = count()
+    self.active = {}
+    self.recently_finished = OrderedDict()
+    self.finished_runs = []
 
-  def active_plan(self):
-    return self.filter.safe(self.plan_active)
+  def shared_purpose(self, value):
+    label = self.filter.safe(value)
+    if label:
+      # Notices, headlines and plan entries have no tool ID. They can echo any
+      # command outstanding when they arrived, even after that step leaves the card.
+      return label, tuple(step for step in self.active.values() if not step.source_ready())
 
-  def remember(self, ident, step):
-    if not isinstance(ident, str) or not ident:
+  def checked_purpose(self, source):
+    if source and all(step.source_ready() for step in source[1]):
+      return self.filter.safe(source[0])
+    return ''
+
+  def find(self, ident):
+    return self.active.get(ident) or self.recently_finished.get(ident)
+
+  def finish(self, ident, step, status):
+    step.status = status
+    self.active.pop(ident, None)
+    self.recently_finished[ident] = step
+    if len(self.recently_finished) <= 12:
       return
-    self.recent[ident] = step
-    if len(self.recent) > 12:
-      _, old = self.recent.popitem(last=False)
-      if self.earlier and old == self.earlier[-1][0]:
-        self.earlier[-1][1] += 1
-      else:
-        self.earlier.append([old, 1])
+    _, step = self.recently_finished.popitem(last=False)
+
+    # Completion order can differ from start order. Only consecutive, settled calls
+    # may share a stored count. Active calls keep individual identities until they end.
+    runs = self.finished_runs
+    pos = bisect_left([first.order for first, _ in runs], step.order)
+    runs.insert(pos, [step, 1])
+    for left in (pos, pos - 1):
+      if 0 <= left < len(runs) - 1:
+        first, length = runs[left]
+        following, following_length = runs[left + 1]
+        if first.order + length == following.order and first == following:
+          runs[left][1] += following_length
+          del runs[left + 1]
+    del runs[:-12]  # Bound settled history independently of the active ID map.
 
   def consume(self, event):
     kind = event['kind']
     if kind in ('activity.headline', 'activity.notice') and not self.guest:
-      title = self.filter.safe(event['text'])
+      title = self.shared_purpose(event['text'])
       if kind == 'activity.headline':
         self.thought = title
       else:
         self.notice = title
     elif kind == 'plan':
       self.plan = []
-      self.plan_active = ''
+      self.plan_active = None
       states = {'pending':'pending', 'in_progress':'active', 'completed':'done'}
       for item in event['entries']:
         if not isinstance(item, dict) or not isinstance(item.get('status'), str):
           continue
         state = states.get(item['status'])
-        label = 'Plan' if self.guest else self.filter.safe(item.get('content'))
-        if state and label:
+        label = None if self.guest else self.shared_purpose(item.get('content'))
+        if state and (self.guest or label):
           if len(self.plan) < 4:
             self.plan.append((state, label))
           if state == 'active' and not self.plan_active:
             self.plan_active = label
-          if len(self.plan) == 4 and self.plan_active:
+          if len(self.plan) == 4 and (self.guest or self.plan_active):
             break
     elif kind.startswith('tool.') or kind == 'approval.decided':
       ident = event.get('id')
-      step = self.recent.get(ident)
+      if not isinstance(ident, str) or not ident:
+        return
+      step = self.find(ident)
       if step and step.status == 'denied':
         return
       if kind == 'approval.decided' and event.get('denied'):
-        self.remember(ident, Step(event.get('tool') or 'other', 'denied'))
+        if step is None:
+          step = Step(event.get('tool') or 'other', next(self.order))
+        self.finish(ident, step, 'denied')
+      elif step and step.status != 'active':
+        return
       elif kind == 'tool.started':
-        self.remember(ident, Step(event['tool_kind'], program=event.get('program', ''),
-                                  intent=event.get('intent', ''), target=event.get('target', ''),
-                                  plan=self.active_plan()))
-      elif step and step.status == 'active':
+        if step is None:
+          step = Step(event['tool_kind'], next(self.order))
+          self.active[ident] = step
+        elif step.kind == 'other':
+          step.kind = event['tool_kind']
+        step.program = event.get('program', '')
+        step.intent = event.get('intent', '')
+        step.target = event.get('target', '')
+        step.plan = self.checked_purpose(self.plan_active)
+        step.command_checked |= event.get('command_checked', False)
+      elif step:
         if kind == 'tool.finished':
-          step.status = 'done' if event['ok'] else 'failed'
-        elif kind == 'tool.program' and step.kind == 'execute':
+          self.finish(ident, step, 'done' if event['ok'] else 'failed')
+        elif kind == 'tool.program' and step.kind in ('execute', 'other'):
           step.program = event['program']
-        elif kind == 'tool.intent' and event['intent']:
-          step.intent = event['intent']
+        elif kind == 'tool.intent':
+          if step.kind == 'other':
+            step.kind = event.get('tool_kind', 'other')
+          step.command_checked |= event.get('command_checked', False)
+          if event['intent']:
+            step.intent = event['intent']
 
   def describe(self, step):
     if step.status == 'denied':
       return None, 'Permission denied', ''
     fallback = COARSE.get(step.kind, 'Used a tool')
-    if self.guest:
+    if self.guest or not step.source_ready():
       return None, fallback, ''
     tag = step.kind if step.kind in KINDS else None
     if step.kind == 'execute' and PROGRAM.fullmatch(step.program) and self.filter.text.clean(step.program) == step.program:
@@ -203,13 +260,15 @@ class WorkSteps:
 
   def packet(self):
     plan = []
-    steps = []
+    steps = deque(maxlen=12)
     latest = ''
     for state, item in self.plan:
-      label = 'Plan' if self.guest else self.filter.safe(item)
+      label = 'Plan' if self.guest else self.checked_purpose(item)
       if label:
         append_bullet(plan, Bullet('plan', None if self.guest else 'plan', label, state))
-    for step, count in chain(self.earlier, ((s, 1) for s in self.recent.values())):
+    active = ((step, 1) for step in self.active.values())
+    recent = sorted(self.recently_finished.values(), key=lambda step: step.order)
+    for step, count in merge(self.finished_runs, ((step, 1) for step in recent), active, key=lambda run: run[0].order):
       tag, label, abstract = self.describe(step)
       latest = abstract or latest
       state = 'active' if step.status == 'active' else 'done'
@@ -217,7 +276,7 @@ class WorkSteps:
         label = label[:71].rstrip() + ' (failed)'
       append_bullet(steps, Bullet(step.kind, tag, label, state, count),
                     outside=step.target == '<outside workspace>' and not abstract)
-    rows = plan + steps[-(12 - len(plan)):]
-    header = '' if self.guest else (self.filter.safe(self.thought) or self.filter.safe(self.notice)
-                                    or self.active_plan() or latest)
+    rows = plan + list(steps)[-(12 - len(plan)):]
+    header = '' if self.guest else (self.checked_purpose(self.thought) or self.checked_purpose(self.notice)
+                                    or self.checked_purpose(self.plan_active) or latest)
     return {'phase': 'working', 'summary': header or 'Working', 'bullets': [row.as_dict() for row in rows]}

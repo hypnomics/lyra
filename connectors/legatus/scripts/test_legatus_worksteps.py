@@ -77,15 +77,80 @@ class WorkStepTests(unittest.TestCase):
         self.assertEqual(self.s.steps.packet()['bullets'][-1], {'tag':'read','text':'src/file.py','state':'active'})
     self.tool('r','read',title='Raw input phrase',rawInput='Raw input phrase')
     self.assertEqual(self.packet()['bullets'][-1]['text'], 'Read a file')
-    self.tool('t','execute', rawInput={'toolSummary':'Verify OrangeToken'})
-    self.assertEqual(self.packet()['summary'], 'Verify OrangeToken')
-    self.update('tool_call_update', toolCallId='t', rawInput={'command':'/bin/TestTool OrangeToken',
-                                                             'toolSummary':'Check the output format'}, status='completed')
-    p = self.packet()
-    self.assertEqual(p['bullets'][-1], {'tag':'TestTool','text':'Check the output format','state':'done'})
-    self.assertNotIn('OrangeToken', str(p))
     self.tool('z','execute', rawInput={'argv':['a'*33,'x']})
     self.assertNotIn('tag', self.packet()['bullets'][-1])
+
+  def test_execute_requires_its_own_comparable_command(self):
+    for missing in ({}, {'command': ''}, {'command': '   '}, {'argv': []}, {'argv': ['']}):
+      with self.subTest(missing=missing):
+        self.start()
+        self.tool('first', 'execute', rawInput={'toolSummary': 'Inspect expected headings', **missing})
+        p = self.packet()
+        coarse = {'text': 'Ran a command', 'state': 'active'}
+        self.assertEqual((p['summary'], p['bullets']), ('Working', [coarse]))
+        self.tool('second', 'execute', rawInput={'argv': ['grep', 'FirstToken']})
+        p = self.packet()
+        self.assertEqual((p['summary'], p['bullets'][0]), ('Working', coarse))
+        self.update('tool_call_update', toolCallId='first', rawInput={'argv': ['grep', 'SecondToken']})
+        p = self.packet()
+        self.assertEqual(p['bullets'][0], {'tag': 'grep', 'text': 'Inspect expected headings', 'state': 'active'})
+        self.assertEqual(p['summary'], 'Inspect expected headings')
+
+  def test_unfinished_steps_survive_display_eviction(self):
+    for status in ('completed', 'failed'):
+      with self.subTest(status=status):
+        self.start()
+        self.tool('r', 'read', title='Read the guide')
+        self.packet()
+        for i in range(12):
+          self.tool(str(i), 'search', status='completed')
+        self.assertEqual(self.packet()['bullets'], [
+          {'tag': 'read', 'text': 'Read the guide', 'state': 'active'},
+          {'tag': 'search', 'text': 'Searched ×12', 'state': 'done'}])
+        self.update('tool_call_update', toolCallId='r', status=status)
+        p = self.packet()
+        self.assertIsNotNone(p, 'Completing the visible read must publish its new state')
+        label = 'Read the guide' if status == 'completed' else 'Read the guide (failed)'
+        self.assertEqual(p['bullets'][0], {'tag': 'read', 'text': label, 'state': 'done'})
+
+  def test_unclassified_call_waits_for_its_source(self):
+    self.update('tool_call', toolCallId='x', title='grep HiddenToken',
+                rawInput={'toolSummary': 'Review HiddenToken'})
+    p = self.packet()
+    self.assertEqual((p['summary'], p['bullets']), ('Working', [{'text': 'Used a tool', 'state': 'active'}]))
+    self.update('tool_call_update', toolCallId='x', kind='execute', rawInput='unstructured input')
+    p = self.packet()
+    self.assertEqual((p['summary'], p['bullets']), ('Working', [{'text': 'Ran a command', 'state': 'active'}]))
+    self.update('tool_call_update', toolCallId='x', rawInput={'argv': ['grep', 'HiddenToken']}, status='completed')
+    p = self.packet()
+    self.assertEqual((p['summary'], p['bullets']), ('Working', [{'tag':'grep','text':'Ran a command','state':'done'}]))
+
+  def test_shared_header_waits_for_each_unresolved_command(self):
+    self.tool('a', 'execute')
+    self.tool('b', 'execute')
+    self.update('agent_thought_chunk', messageId='t', content={'type':'text','text':'**Check headings**\n'})
+    self.assertEqual(self.packet()['summary'], 'Working')
+    self.update('tool_call_update', toolCallId='b', rawInput={'argv':['cat', 'second.md']})
+    self.assertEqual(self.packet()['summary'], 'Working')
+    self.update('tool_call_update', toolCallId='a', rawInput={'argv':['cat', 'first.md']})
+    self.assertEqual(self.packet()['summary'], 'Check headings')
+
+  def test_collapsed_active_calls_finish_individually_in_start_order(self):
+    for i in range(32):
+      self.tool(str(i), 'search')
+    self.assertEqual(self.packet()['bullets'], [{'tag':'search','text':'Searched ×32','state':'active'}])
+    self.update('tool_call_update', toolCallId='1', status='failed')
+    self.assertEqual(self.packet()['bullets'], [
+      {'tag':'search','text':'Searched','state':'active'},
+      {'tag':'search','text':'Searched (failed)','state':'done'},
+      {'tag':'search','text':'Searched ×30','state':'active'}])
+    for i in reversed(range(32)):
+      if i != 1:
+        self.update('tool_call_update', toolCallId=str(i), status='completed')
+    self.assertEqual(self.packet()['bullets'], [
+      {'tag':'search','text':'Searched','state':'done'},
+      {'tag':'search','text':'Searched (failed)','state':'done'},
+      {'tag':'search','text':'Searched ×30','state':'done'}])
 
   def test_guest_packets_and_legacy_server(self):
     for flagged in (True,False):
