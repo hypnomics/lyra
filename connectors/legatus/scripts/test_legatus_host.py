@@ -130,6 +130,17 @@ class UnitTests(Isolated, unittest.TestCase):
 
         self.assertEqual(check(entries), check(reversed(entries)))
 
+    def test_reserved_profile_env_rejected_at_config_load(self):
+        provider = self.definition["providers"]["agy"]
+        provider.update(profile_arg=None, quota_cmd=["unused-quota-command"])
+        for name in ("grok_session_id", "Grok_Agent", "LYRA_LEGATUS_STATE_DIR",
+                     "lyra_legatus_config", "Lyra_Link_State_Dir"):
+            with self.subTest(profile_env=name):
+                provider["profile_env"] = name
+                self.save_config()
+                with self.assertRaisesRegex(ValueError, "profile_env.*reserved"):
+                    config.load()
+
     def test_grok_provider_defaults_profile_tokens_and_structured_models(self):
         self.assertEqual(config.DEFAULT_LYRA_PROVIDERS["agy"], "google")
         self.assertEqual(config.DEFAULT_LYRA_PROVIDERS["google"], "google")

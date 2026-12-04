@@ -17,6 +17,10 @@ DEFAULT_PROVIDER_COMMANDS = {
     "grok": ["grok", "agent", "--no-leader", "--leader-socket", "{session_dir}/leader.sock", "stdio"],
     "xai": ["grok", "agent", "--no-leader", "--leader-socket", "{session_dir}/leader.sock", "stdio"],
 }
+RESERVED_ENV = frozenset({
+    "LYRA_LEGATUS_STATE_DIR", "LYRA_LEGATUS_CONFIG", "LYRA_LINK_STATE_DIR",
+    "GROK_SESSION_ID", "GROK_AGENT",
+})
 
 
 def expand_argv(argv, directory):
@@ -45,9 +49,7 @@ def provider_environment(cfg):
     if cfg.get("profile_dir") and profile_env:
         env[profile_env] = str(cfg["profile_dir"])
     env.update(configured)
-    reserved = {"LYRA_LEGATUS_STATE_DIR", "LYRA_LEGATUS_CONFIG", "LYRA_LINK_STATE_DIR",
-                "GROK_SESSION_ID", "GROK_AGENT"}
-    return {k: v for k, v in env.items() if k.upper() not in reserved}
+    return {k: v for k, v in env.items() if k.upper() not in RESERVED_ENV}
 
 
 def _explicit_token(provider, key):
@@ -61,6 +63,8 @@ def _explicit_token(provider, key):
         raise ValueError(f"{key} must be a nonempty printable string or null")
     if key == "profile_env" and "=" in value:
         raise ValueError(f"{key} must be an environment variable name or null")
+    if key == "profile_env" and value.upper() in RESERVED_ENV:
+        raise ValueError(f"{key} cannot name a reserved environment variable")
     return value, True
 
 
