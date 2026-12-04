@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from test_legatus_host import Isolated, fixture
 from legatuslib import attachments, config, identity
-from legatuslib.connector import Client, store
+from legatuslib.connector import Client, LyraError, store
 from legatuslib.session import Session, turn_policy
 
 
@@ -65,6 +65,45 @@ class Adoption(Isolated, fixture.ServerCase):
         history = self.link_cli("history", self.handle, "--with", "owner")
         self.assertEqual(history.returncode, 0, history.stdout)
         self.assertIn("same identity", history.stdout)
+
+    def test_catalog_cutover(self):
+        pid = self.agent_client.pid
+        old_catalog = {"hot_switch": True, "models": [{"id": "old-model"}]}
+        self.checkin(self.agent_client, instance_id="interactive", model_catalog=old_catalog)
+        self.adopt()
+        self.fake([], session={"models": {"currentModelId": "n-high", "availableModels": [
+            {"modelId": "n-low", "name": "Neon (Low)"}, {"modelId": "n-high", "name": "Neon (High)"}]}})
+
+        async def verify():
+            worker = Session(config.load()[1][self.handle], asyncio.Event())
+            checkin = worker.client.checkin
+            rejected, accepted = [], []
+
+            def observe(payload):
+                try:
+                    result = checkin(payload)
+                except LyraError as exc:
+                    if exc.code != "instance_conflict":
+                        raise
+                    rejected.append(self.board_agent(self.owner_client, pid)["presence"])
+                    self.clock.advance(self.settings.checkin_ttl_sec + 1)
+                    raise
+                accepted.append(self.board_agent(self.owner_client, pid)["presence"])
+                worker.loop.call_soon_threadsafe(worker.stop.set)
+                return result
+
+            with patch.object(worker.client, "checkin", side_effect=observe):
+                await asyncio.wait_for(worker.run(), 20)
+            self.assertEqual(len(rejected), 1)
+            self.assertEqual(rejected[0]["instance_id"], "interactive")
+            self.assertEqual(rejected[0]["model_catalog"]["models"][0]["id"], "old-model")
+            first = accepted[0]
+            self.assertEqual(first["instance_id"], "legatus-" + self.handle)
+            self.assertTrue(first["status"]["attached"])
+            model, = first["model_catalog"]["models"]
+            self.assertEqual((model["id"], model["efforts"], model["default_effort"]),
+                             ("Neon", ["Low", "High"], "High"))
+        asyncio.run(verify())
 
     def test_wrong_handle(self):
         other = self.agent(self.owner_client, "other-principal", checkin=False)
