@@ -214,7 +214,7 @@ def doctor():
     def check(scope, label, operation):
         try:
             value = operation()
-        except (OSError, ValueError, KeyError, TypeError, ImportError, LyraError, subprocess.SubprocessError) as exc:
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError, LyraError, subprocess.SubprocessError) as exc:
             # Never echo response bodies, credential contents or raw command lines.
             detail = type(exc).__name__
             if type(exc) is ValueError:
@@ -227,9 +227,12 @@ def doctor():
         print(f"OK\t{scope}\t{label}" + (f"\t{cell(value)}" if isinstance(value, str) else ""))
         return value
 
-    raw = check("host", "private host.json", lambda: service.settings_json(settings))
+    raw = check("host", "private host.json", lambda: config.settings_json(settings))
     check("host", "release trees", lambda: release_pin(root))
     if raw is None:
+        return 1
+    sessions = check("host", "configured sessions", lambda: config.validated_sessions(raw, root))
+    if sessions is None:
         return 1
     check("host", "service environment", lambda: service.environment(raw))
     def state_permissions():
@@ -242,17 +245,7 @@ def doctor():
 
     private_root = check("host", "state permissions", state_permissions)
     commands = check("host", "process inspection", process_commands)
-    rows = raw.get("sessions", [])
-    if not isinstance(rows, list):
-        print("FAIL\thost\tsessions\texpected a list")
-        return 1
-    for row in rows:
-        try:
-            handle = store.memory_handle(row["handle"])
-        except (ValueError, KeyError, TypeError):
-            print("FAIL\thost\tsessions\tinvalid session handle")
-            failures.append("handle")
-            continue
+    for handle, row in sessions.items():
         directory = root / "sessions" / handle
         def credentials():
             if not private_root:

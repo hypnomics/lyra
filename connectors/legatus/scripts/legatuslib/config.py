@@ -52,10 +52,15 @@ foreach ($r in $a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentif
         raise ValueError(f"expected a private owner ACL: {path}")
 
 
-def load():
-    path = local_path(os.environ.get("LYRA_LEGATUS_CONFIG", "~/.config/lyra-legatus/host.json"))
+def settings_json(path):
     check_private(path)
     cfg = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(cfg, dict):
+        raise ValueError("expected an object in host.json")
+    return cfg
+
+
+def validated_sessions(cfg, state):
     server = check_url(cfg["server"])
     policy = cfg.get("permission_policy", "read_only")
     teammate_policy = cfg.get("teammate_policy", "allow_all")
@@ -102,7 +107,16 @@ def load():
                                 profile_dir=profile, server=server, ca_bundle=cfg.get("ca_bundle"))
     if not sessions:
         raise ValueError("no configured sessions")
+    for handle in sessions:
+        if (state / handle).resolve() != state / handle:
+            raise ValueError("session state directory must not be redirected")
+    return sessions
+
+
+def load():
+    path = local_path(os.environ.get("LYRA_LEGATUS_CONFIG", "~/.config/lyra-legatus/host.json"))
     state = local_path(os.environ.get("LYRA_LEGATUS_STATE_DIR", "~/.local/share/lyra-legatus"))
+    sessions = validated_sessions(settings_json(path), state)
     os.environ["LYRA_LINK_STATE_DIR"] = str(state)  # private to this executable, including the reused ledger
     try:
         state.mkdir(mode=0o700, parents=True)
@@ -111,9 +125,6 @@ def load():
     else:
         if os.name == "nt":
             _secure_directory(state)
-    for handle in sessions:
-        if (state / handle).resolve() != state / handle:
-            raise ValueError("session state directory must not be redirected")
     return state, sessions
 
 

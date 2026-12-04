@@ -81,7 +81,8 @@ class Operations(unittest.TestCase):
         self.root.mkdir()
         (self.root / "legatus.py").touch()
         self.settings.write_text("{}", encoding="utf-8")
-        ok = subprocess.CompletedProcess([], 0, b"", b"")
+        target = "gui/501/" + service.LABEL
+        ok = subprocess.CompletedProcess([], 0, f"{target} = {{\n\tstate = running\n}}\n".encode())
         with patch("sys.platform", "darwin"), patch.object(os, "getuid", return_value=501, create=True), \
                 patch.object(service, "execute", return_value=ok) as run, patch.object(service.config, "check_private"):
             self.assertEqual(service.manage("install"), 0)
@@ -91,8 +92,25 @@ class Operations(unittest.TestCase):
             self.assertIn(["launchctl", "bootstrap", "gui/501", str(path)], [c.args[0] for c in run.call_args_list])
             run.reset_mock()
             self.assertEqual(service.manage("install"), 0)
-            self.assertEqual([c.args[0] for c in run.call_args_list], [["launchctl", "print", "gui/501/" + service.LABEL]])
+            inspect = ["launchctl", "print", target]
+            self.assertEqual([c.args[0] for c in run.call_args_list], [inspect])
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(service.manage("status"), 0)
+            self.assertEqual(output.getvalue().strip(), "running")
+            stopped = (f"{target} = {{\n\tresource coalition = {{\n\t\tstate = running\n\t}}\n"
+                       "\tstate = not running\n}\n")
+            run.return_value = subprocess.CompletedProcess([], 0, stopped.encode())
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(service.manage("status"), 1)
+            self.assertEqual(output.getvalue().strip(), "stopped")
+            run.reset_mock()
+            self.assertEqual(service.manage("install"), 0)
+            self.assertEqual([c.args[0] for c in run.call_args_list],
+                             [inspect, inspect, ["launchctl", "bootout", target],
+                              ["launchctl", "bootstrap", "gui/501", str(path)]])
+            run.reset_mock()
             self.assertEqual(service.manage("uninstall"), 0)
+            self.assertEqual([c.args[0] for c in run.call_args_list], [inspect, ["launchctl", "bootout", target]])
             self.assertFalse(path.exists())
 
     def test_windows_install_prints_only_user_task(self):
@@ -130,13 +148,31 @@ class Operations(unittest.TestCase):
         self.assertFalse(self.settings.exists())
         self.assertIn("private host.json", output.getvalue())
 
+    def test_doctor_uses_startup_session_validation_without_creating_state(self):
+        raw = {"server": "http://127.0.0.1:8000", "workspaces": [str(self.home)],
+               "providers": {"agy": {"command": []}}}
+        session = {"handle": "alpha", "workspace": str(self.home), "provider": "agy"}
+        cases = [({}, KeyError), ({"sessions": []}, ValueError), ({"sessions": [session]}, ValueError)]
+        before = os.environ.get("LYRA_LINK_STATE_DIR")
+        for fields, error in cases:
+            with self.subTest(fields=fields), patch.object(health.config, "check_private"), \
+                    patch.object(health, "release_pin", return_value="verified"), redirect_stdout(io.StringIO()) as report:
+                self.settings.write_text(json.dumps({**raw, **fields}), encoding="utf-8")
+                with self.assertRaises(error):
+                    health.config.load()
+                self.assertEqual(legatus.main(["doctor"]), 1)
+                self.assertIn("FAIL\thost\tconfigured sessions", report.getvalue())
+                self.assertFalse(self.root.exists())
+                self.assertEqual(os.environ.get("LYRA_LINK_STATE_DIR"), before)
+
     def test_doctor_checks_success_and_reports_individual_failures(self):
         handle = "alpha"
         server = "http://127.0.0.1:8000"
         directory = self.root / "sessions" / handle
         cli = directory / "cli"
         (cli / handle).mkdir(parents=True)
-        raw = {"server": server, "providers": {"agy": {}}, "sessions": [{"handle": handle, "provider": "agy"}]}
+        raw = {"server": server, "workspaces": [str(self.home)], "providers": {"agy": {"command": [sys.executable]}},
+               "sessions": [{"handle": handle, "provider": "agy", "workspace": str(self.home)}]}
         creds = {"server": server, "principal_id": 4, "token": "do-not-print-this"}
         principal = {"id": 4, "handle": handle}
         chosen = {self.settings: raw, directory/"credentials.json": creds, cli/".legatus-owned": {"handle": handle},

@@ -1,7 +1,6 @@
 """Manage the single user service. Windows registration stays with the operator."""
 import csv
 import io
-import json
 import os
 from pathlib import Path
 import plistlib
@@ -11,6 +10,7 @@ import sys
 from xml.etree import ElementTree as ET
 
 from . import config
+from .config import settings_json
 from .connector import store
 
 
@@ -25,14 +25,6 @@ def paths():
     root = config.local_path(os.environ.get("LYRA_LEGATUS_STATE_DIR", "~/.local/share/lyra-legatus"))
     settings = config.local_path(os.environ.get("LYRA_LEGATUS_CONFIG", "~/.config/lyra-legatus/host.json"))
     return root, settings
-
-
-def settings_json(settings):
-    config.check_private(settings)
-    value = json.loads(settings.read_text(encoding="utf-8"))
-    if not isinstance(value, dict):
-        raise ValueError("expected an object in host.json")
-    return value
 
 
 def environment(raw):
@@ -132,6 +124,23 @@ def restart():
         raise ValueError("unsupported per-user service platform")
 
 
+def running(platform, result):
+    if result.returncode or platform != "darwin":
+        return result.returncode == 0
+    # launchctl print also succeeds for stopped jobs. Inspect the job's own
+    # state, ignoring the states of nested objects such as resource coalitions.
+    depth = 0
+    for line in result.stdout.splitlines():
+        field = line.strip()
+        if depth == 1 and field.startswith(b"state = "):
+            return field == b"state = running"
+        if field.endswith(b" = {"):
+            depth += 1
+        elif field == b"}":
+            depth -= 1
+    return False
+
+
 def manage(action):
     root, settings = paths()
     platform = sys.platform
@@ -171,8 +180,11 @@ def manage(action):
         raise ValueError("unsupported per-user service platform")
     if action == "status":
         result = execute(inspect, check=False)
-        print("running" if result.returncode == 0 else "inactive or unavailable")
-        return int(result.returncode != 0)
+        if running(platform, result):
+            print("running")
+            return 0
+        print("stopped" if platform == "darwin" and result.returncode == 0 else "inactive or unavailable")
+        return 1
     if path.is_symlink():
         raise ValueError("service definition path is a symbolic link")
     if path.exists():
@@ -205,6 +217,6 @@ def manage(action):
         print(LINGER)
         execute(["systemctl", "--user", "daemon-reload"])
         execute(["systemctl", "--user", "enable", UNIT])
-    if changed or execute(inspect, check=False).returncode:
+    if changed or not running(platform, execute(inspect, check=False)):
         restart()
     return 0
