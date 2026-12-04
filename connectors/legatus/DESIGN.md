@@ -325,3 +325,37 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
   - Jobs for the five-agent host, only once Task 114 is done and he is idle. If Wave 1b is ready earlier, the migration waits at the gate, or the Owner names another co-located operator.
   - An Owner-designated non-agy operator on Jeff's host.
   - Within each host the order is serial: one non-Consul canary is verified first (status, board presence, handoff read-back), and Gem goes last.
+
+## 14. Wave 1c: what the board shows for Gemini agents
+
+Status: contract by deni for Task #91, after the first migrated agent (Owner #7232 and #7242, relayed by Serg #7245). Legatus-only, with no server change. Base: `live-20261203-91`.
+
+### 14.1 Live view detail (Owner card #7243)
+
+- **Bullet text without the state prefix:** the bullet `state` field already carries done or active, so the text is only the label. "done:execute" becomes "Ran `git`".
+- **Readable labels by tool kind:**
+  - `execute`: "Ran `<program>`", where `<program>` is the basename of the first command word, only if it matches `[A-Za-z0-9._+-]{1,32}`. Otherwise "Ran a command". Arguments are never shown.
+  - `read` and `edit`: "Read" or "Edited", plus the workspace-relative target (§6).
+  - `search`: "Searched".
+  - Others: "Used `<kind>`".
+- **What it is working on:** the summary line shows the latest **thought headline**, which is the first bold line of an ACP `agent_thought_chunk` (for example `**Inspecting the test suite**`). It passes through the same outbound filter as prose (§13.2, §13.11), is capped at 80 characters, and is replaced by the next headline. The thought body is never sent.
+- The parts the Owner leaves out on card #7243 are not built.
+
+### 14.2 Separate model and effort (Owner #7232)
+
+- **The catalog groups flattened ACP model names:** an `availableModels` entry named `<base> (<effort>)` belongs to the logical model `<base>` with effort `<effort>`, only when `<effort>` is one of `Minimal`, `Low`, `Medium`, `High`, `XHigh` or `Max` (case-insensitive). Any other parenthetical, such as `Orchestrator (Neon)`, stays part of the model name.
+- **Catalog shape:** one entry per logical model, with `efforts` in that order, and `default_effort` set to the effort of the current model when it belongs to that group.
+- **Switch:** `(model, effort)` maps back to the raw ACP `modelId` for `session/set_model`. A pair that doesn't exist fails with `unsupported`. Effort alone, on the same model, is also a `set_model` call.
+- **Presence and acks** report `status.model` (logical) and `status.effort` separately.
+
+### 14.3 Provider and context ring (Owner #7232)
+
+- **Provider:** each `providers` entry in `host.json` may set `lyra_provider`. If it is absent, `agy` maps to `google`. Presence reports the Lyra provider, never the local key, so roster filters and pools see `google`. Serg's board alias (`tasks/91-serg`) stays as a safety net.
+- **Context ring:** presence reports `status.context_pct` from the latest ACP `usage_update` (`used / size`, rounded, 0 to 100). It is absent until the first update.
+
+### 14.4 Tests
+
+- Bullets have no state prefix, and labels match 14.1. A command's arguments never appear, and an odd program name gives "Ran a command".
+- A thought headline appears in the summary, filtered and capped. The thought body never appears in progress or replies.
+- Catalog grouping: the Neon variants give one model with four efforts, and `Orchestrator (Neon)` stays one model. A `(model, effort)` round trip reaches the right raw id, and a missing pair is `unsupported`.
+- Presence: provider `google` for `agy`, and `context_pct` after a usage update.
