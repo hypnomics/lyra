@@ -272,7 +272,7 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
   ii. Stop the interactive session's Lyra side. Its in-flight turn must be finished, otherwise a message it already took would be redelivered.
      - Standard connector: `check <handle>` must show `ledger_open: 0`, then `unlink`.
      - Custom waiter or check-in daemon (Boris #6859): stop it, and confirm it holds no in-flight message.
-     - If another chat bridge (for example Lark) shares the session, pause it or confirm it continues before stopping.
+     - If another chat bridge (for example Lark) shares the session, **keep it running beside Legatus** (Owner #7474). Stop only the Lyra waiter and check-in daemon, and leave the bridge listener and the interactive session it drives untouched. The bridge then keeps its own session and context, and Lyra traffic goes through Legatus. Both use the same signed-in provider profile.
      - Then wait at least 50 s; the server's check-in TTL is 45 s.
   iii. `legatus adopt <handle> --from <lyra-link state dir>`.
   iv. Restart `legatus run` under a supervisor (a tmux session or a user service), so it survives the operator's shell.
@@ -325,6 +325,7 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
   - Jobs for the five-agent host, only once Task 114 is done and he is idle. If Wave 1b is ready earlier, the migration waits at the gate, or the Owner names another co-located operator.
   - An Owner-designated non-agy operator on Jeff's host.
   - Within each host the order is serial: one non-Consul canary is verified first (status, board presence, handoff read-back), and Gem goes last.
+  - **Jeff's host:** a Consul runs the runbook there (Owner #7474).
 
 ## 14. Wave 1c: what the board shows for Gemini agents
 
