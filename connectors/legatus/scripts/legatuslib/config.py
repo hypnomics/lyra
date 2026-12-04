@@ -9,7 +9,43 @@ from .connector import check_url, store
 from .events import DEFAULT_SHOW_PROGRAM_NAMES
 
 
-DEFAULT_LYRA_PROVIDERS = {"agy": "google", "google": "google", "anthropic": "anthropic", "openai": "openai"}
+DEFAULT_LYRA_PROVIDERS = {
+    "agy": "google", "google": "google", "anthropic": "anthropic", "openai": "openai",
+    "grok": "xai", "xai": "xai",
+}
+DEFAULT_PROVIDER_COMMANDS = {
+    "grok": ["grok", "agent", "--no-leader", "--leader-socket", "{session_dir}/leader.sock", "stdio"],
+    "xai": ["grok", "agent", "--no-leader", "--leader-socket", "{session_dir}/leader.sock", "stdio"],
+}
+
+
+def expand_argv(argv, directory):
+    session_dir = str(directory)
+    expanded = []
+    for arg in argv:
+        if "{session_dir}" not in arg:
+            expanded.append(arg)
+        elif arg == "{session_dir}":
+            expanded.append(session_dir)
+        elif arg.startswith(("{session_dir}/", "{session_dir}\\")):
+            expanded.append(str(directory / Path(arg[len("{session_dir}") + 1:])))
+        else:
+            expanded.append(arg.replace("{session_dir}", session_dir))
+    return expanded
+
+
+def _explicit_token(provider, key):
+    """Return (value, was_set). Explicit null is allowed. Omitted keys are not set."""
+    if key not in provider:
+        return None, False
+    value = provider[key]
+    if value is None:
+        return None, True
+    if not isinstance(value, str) or not value.strip() or not value.isprintable():
+        raise ValueError(f"{key} must be a nonempty printable string or null")
+    if key == "profile_env" and "=" in value:
+        raise ValueError(f"{key} must be an environment variable name or null")
+    return value, True
 
 
 def local_path(value):
@@ -128,7 +164,10 @@ def validate(cfg, *, allow_empty=False):
         if "lyra_provider" in provider and (not isinstance(lyra_provider, str) or not lyra_provider.strip()
                                             or len(lyra_provider) > 40 or not lyra_provider.isprintable()):
             raise ValueError("lyra_provider must be a nonempty provider name of at most 40 characters")
-        argv = provider["command"]
+        if "command" in provider or provider_key not in DEFAULT_PROVIDER_COMMANDS:
+            argv = provider["command"]
+        else:
+            argv = list(DEFAULT_PROVIDER_COMMANDS[provider_key])
         if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x for x in argv):
             raise ValueError("provider command must be a nonempty argv list")
         args = row.get("args", provider.get("args", []))
@@ -140,6 +179,13 @@ def validate(cfg, *, allow_empty=False):
             raise ValueError("provider env must contain environment variable names and string values")
         profile_dir = row.get("profile_dir", provider.get("profile_dir"))
         profile = local_path(profile_dir) if profile_dir else None
+        profile_arg, arg_set = _explicit_token(provider, "profile_arg")
+        profile_env, env_set = _explicit_token(provider, "profile_env")
+        grok_like = provider_key in ("grok", "xai")
+        if not arg_set:
+            profile_arg = None if grok_like else "--gemini-dir"
+        if not env_set:
+            profile_env = "GROK_HOME" if grok_like else None
         capabilities = {k: row.get(k, cfg.get(k)) for k in ("images", "files") if k in row or k in cfg}
         if any(type(v) is not bool for v in capabilities.values()):
             raise ValueError("images and files must be booleans")
@@ -150,7 +196,8 @@ def validate(cfg, *, allow_empty=False):
                                 argv=argv + args, env=env, show_program_names=show_program_names,
                                 workspace=workspace, enforces_read_permission=enforces_reads, **capabilities,
                                 permission_policy=policy, teammate_policy=teammate_policy, guest_policy=guest_policy,
-                                profile_dir=profile, server=server, ca_bundle=cfg.get("ca_bundle"))
+                                profile_dir=profile, profile_arg=profile_arg, profile_env=profile_env,
+                                server=server, ca_bundle=cfg.get("ca_bundle"))
     if not sessions and not allow_empty:
         raise ValueError("no configured sessions")
     return sessions
@@ -162,10 +209,11 @@ def load(*, migrate=False, allow_empty=False):
     state = private_directory(state_dir())
     layout.prepare(state, sessions, migrate=migrate)
     os.environ["LYRA_LINK_STATE_DIR"] = str(state / "sessions")
-    for handle in sessions:
+    for handle, row in sessions.items():
         directory = state / "sessions" / handle
         if directory.resolve() != directory:
             raise ValueError("session state directory must not be redirected")
+        row["argv"] = expand_argv(row["argv"], directory)
     return state, sessions
 
 

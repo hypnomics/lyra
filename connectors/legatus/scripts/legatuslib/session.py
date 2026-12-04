@@ -15,7 +15,7 @@ import time
 from .connector import Client, LyraError, model_adapter, store
 from . import attachments, config, identity
 from .acp import AcpSession
-from .events import NO_REPLY, NO_TEXT, Summary, guest_denial
+from .events import CANCEL_REPLIES, NO_REPLY, NO_TEXT, Summary, cancel_reply, guest_denial
 from .jsonrpc import RpcError, TransportError
 from .models import ModelChoices
 
@@ -28,8 +28,8 @@ PROGRESS_TIMEOUT = 2
 WORKING_PUT_TIMEOUT = 120
 ACK_TIMEOUT = 3
 TRUNCATED = "(truncated)"
-RESTARTED = "The host restarted before the turn could finish. Please send it again."
-INTERRUPTED = "Stopped on request."
+RESTARTED = CANCEL_REPLIES["shutdown"]
+INTERRUPTED = CANCEL_REPLIES["interrupt"]
 # Version 1 predates the CLI guidance and was stored as introduced=True.
 INTRODUCTION_VERSION = 3
 
@@ -138,7 +138,8 @@ class Session:
         if isinstance(tag, str) and re.fullmatch(r"[0-9a-f]{32}", tag):
             config.check_private(self.state_path)
             self.header_tag = tag
-        self.identity = [cfg["provider"], cfg["argv"], str(cfg["profile_dir"] or ""), str(cfg["workspace"])]
+        self.argv = config.expand_argv(cfg["argv"], self.directory)
+        self.identity = [cfg["provider"], self.argv, str(cfg["profile_dir"] or ""), str(cfg["workspace"])]
         self.status_path = self.directory / "status.json"
         previous = store.read_json(self.status_path) or {}
         self.status = dict(phase="starting", message_id=None, model=None, effort=None, last_error=previous.get("last_error"),
@@ -146,8 +147,15 @@ class Session:
         self.principal = {}
         self.introduction_version = 0
         self.introduction_pending = False
-        reserved = {"LYRA_LEGATUS_STATE_DIR", "LYRA_LEGATUS_CONFIG", "LYRA_LINK_STATE_DIR"}
-        env = {k: v for k, v in {**os.environ, **cfg.get("env", {})}.items() if k.upper() not in reserved}
+        reserved = {"LYRA_LEGATUS_STATE_DIR", "LYRA_LEGATUS_CONFIG", "LYRA_LINK_STATE_DIR",
+                    "GROK_SESSION_ID", "GROK_AGENT"}
+        inherited = dict(os.environ)
+        if cfg.get("profile_dir") and cfg.get("profile_env"):
+            # A parent GROK_HOME must not hide the configured profile. cfg env still wins below.
+            if os.name == "nt":
+                inherited = {k: v for k, v in inherited.items() if k.upper() != cfg["profile_env"].upper()}
+            inherited[cfg["profile_env"]] = str(cfg["profile_dir"])
+        env = {k: v for k, v in {**inherited, **cfg.get("env", {})}.items() if k.upper() not in reserved}
         env["LYRA_LINK_STATE_DIR"] = str(identity.cli_root(self.handle))
         self.adapter = AcpSession(cfg["workspace"], self.on_event, policy=cfg["permission_policy"],
                                   prepare_prompt=self.introduce, hide_tag=lambda text: self.summary.text.hide_tag(text),
@@ -186,7 +194,7 @@ class Session:
     def on_event(self, event):
         kind = event["kind"]
         if kind == "session.opened":
-            self.choices = ModelChoices(self.adapter.models.get("availableModels") or [])
+            self.choices = ModelChoices(self.adapter.models.get("availableModels") or [], self.adapter.config_options)
             self.context_pct = None
             self.profile_verified_at = None
             saved = store.read_json(self.state_path) or {}
@@ -206,14 +214,19 @@ class Session:
             used, size = event["usage"].get("used"), event["usage"].get("size")
             if type(used) is int and type(size) is int and size > 0:
                 self.context_pct = (100 * min(size, max(0, used)) + size // 2) // size
-        self.summary.consume(event)
-        if event["kind"] == "turn.started":
-            self.turn_active = True
-        elif event["kind"] in ("turn.finished", "error"):
-            if self.turn_active and self.active_mid is not None:
+        if kind == "turn.finished":
+            if self.turn_active and self.active_mid is not None and self.force_due() and self.cancel_reason is None:
                 # The ACP reader and the timer can become runnable on the same loop tick.
                 # Decide at completion, even if the worker is awaiting progress or check-in.
-                if self.force_due() and self.cancel_reason is None:
+                self.cancel_reason = "shutdown"
+            if self.cancel_reason is not None:
+                event = {**event, "cancel_reason": self.cancel_reason}
+        self.summary.consume(event)
+        if kind == "turn.started":
+            self.turn_active = True
+        elif kind in ("turn.finished", "error"):
+            if self.turn_active and self.active_mid is not None:
+                if kind == "error" and self.force_due() and self.cancel_reason is None:
                     self.cancel_reason = "shutdown"
                 self.record_outcome(self.active_mid, self.summary.reply or NO_TEXT)
             self.turn_active = False
@@ -277,7 +290,7 @@ class Session:
         conn = self.adapter.connection
         if conn is None or conn.closed:
             return model_adapter.unavailable()
-        models = self.choices.catalog(self.adapter.models.get("currentModelId"))
+        models = self.choices.catalog(self.adapter.models.get("currentModelId"), self.adapter.config_options)
         return model_adapter.clean_catalog({"hot_switch": bool(models), "models": models,
                                             "source": "acp"}) or model_adapter.unavailable()
 
@@ -303,35 +316,72 @@ class Session:
                     task.cancel()
             await asyncio.gather(work, stopping, return_exceptions=True)
 
+    async def _reconcile_model(self, matches, wake):
+        # The old child can still complete this RPC. Close and reap it before
+        # trusting another model report. The claim loop is awaiting this result.
+        await self.adapter.close()
+        failures = 0
+        while await self.retry_delay(failures, wake):
+            try:
+                await self.while_awake(self.open_adapter(), wake)
+            except (RpcError, TransportError, asyncio.TimeoutError, TimeoutError, OSError):
+                await self.adapter.close()
+                failures += 1
+                continue
+            if not matches():
+                return dict(ok=False, error="model_switch_timeout: replacement did not report the requested model")
+            return None
+        # Leave ModelControl's applying record for the next healthy startup.
+        raise TransportError("model_reconciliation_stopped")
+
     async def apply_model(self, model, effort, *, on_target=None):
-        raw = self.choices.resolve(model, effort, self.adapter.models.get("currentModelId"))
+        current_id = self.adapter.models.get("currentModelId")
+        options = self.adapter.config_options
+        # Only unfinished, admitted work needs reconciliation during a drain.
+        wake = self.cancel_wakeup if self.claim_cancel is not None else self.stop
+        if self.choices.mode == "config_options":
+            found = self.choices.resolve_steps(model, effort, current_id, options)
+            if found is None:
+                return dict(ok=False, error="unsupported")
+            target, steps, selected = found
+            if on_target is not None:
+                on_target(target)
+            def matches():
+                current = self.adapter.models.get("currentModelId")
+                observed = self.choices.selection(current, self.adapter.config_options)
+                return observed == selected and self.choices.target_id(current, self.adapter.config_options) == target
+            try:
+                for config_id, value in steps:
+                    await self.while_awake(self.adapter.set_config_option(config_id, value), wake)
+            except (asyncio.TimeoutError, TimeoutError):
+                failed = await self._reconcile_model(matches, wake)
+                if failed is not None:
+                    return failed
+            except (RpcError, TransportError, OSError) as exc:
+                if wake.is_set():
+                    raise
+                if self.models is not None:
+                    self.models.pending = self.catalog()
+                return dict(ok=False, error=getattr(exc, "kind", "model_switch_failed"))
+            if self.models is not None:
+                self.models.pending = self.catalog()
+            if not matches():
+                return dict(ok=False, error="model_switch_mismatch: provider did not report the requested model")
+            return dict(ok=True, model=selected[0], effort=selected[1])
+        raw = self.choices.resolve(model, effort, current_id)
         if raw is None:
             return dict(ok=False, error="unsupported")
         if on_target is not None:
             on_target(raw)
-        # Only unfinished, admitted work needs reconciliation during a drain.
-        wake = self.cancel_wakeup if self.claim_cancel is not None else self.stop
         try:
             await self.while_awake(self.adapter.set_model(raw), wake)
         except (asyncio.TimeoutError, TimeoutError):
-            # The old child can still complete this RPC. Close and reap it before
-            # trusting another model report. The claim loop is awaiting this result.
-            await self.adapter.close()
-            failures = 0
-            while await self.retry_delay(failures, wake):
-                try:
-                    await self.while_awake(self.open_adapter(), wake)
-                except (RpcError, TransportError, asyncio.TimeoutError, TimeoutError, OSError):
-                    await self.adapter.close()
-                    failures += 1
-                    continue
+            def matches():
                 current = self.adapter.models.get("currentModelId")
-                if current != raw or (effort is not None and self.choices.selection(current)[1] != effort):
-                    return dict(ok=False, error="model_switch_timeout: replacement did not report the requested model")
-                break
-            else:
-                # Leave ModelControl's applying record for the next healthy startup.
-                raise TransportError("model_reconciliation_stopped")
+                return current == raw and (effort is None or self.choices.selection(current)[1] == effort)
+            failed = await self._reconcile_model(matches, wake)
+            if failed is not None:
+                return failed
         except (RpcError, TransportError, OSError) as exc:
             if wake.is_set():
                 raise
@@ -344,8 +394,9 @@ class Session:
     async def open_adapter(self):
         previous = store.read_json(self.state_path) or {}
         resume = previous.get("id") if previous.get("identity") == self.identity else None
-        await self.adapter.open(self.cfg["argv"], log_path=self.directory / "agent.stderr.log",
-                                profile_dir=self.cfg["profile_dir"], resume_id=resume)
+        await self.adapter.open(self.argv, log_path=self.directory / "agent.stderr.log",
+                                profile_dir=self.cfg["profile_dir"], profile_arg=self.cfg.get("profile_arg"),
+                                resume_id=resume)
         self.persist_session()
 
     async def connect(self, recovery_error=None):
@@ -372,7 +423,8 @@ class Session:
         self.save(phase="idle", message_id=None, last_error=recovery_error)
 
     def presence(self, attached, busy):
-        model, effort = self.choices.selection(self.adapter.models.get("currentModelId")) if attached else (None, None)
+        model, effort = (self.choices.selection(self.adapter.models.get("currentModelId"), self.adapter.config_options)
+                         if attached else (None, None))
         status = {"busy": busy, "attached": attached, "model": model, "effort": effort}
         draining = attached and self.stop.is_set()
         if draining:
@@ -405,7 +457,9 @@ class Session:
             payload = self.models.decorate(self.presence(live is not None, busy))
             status = payload["status"]
             # Keep the raw ACP identity local to reconciliation. The board receives logical choices.
-            observed = {**status, "target_id": self.adapter.models.get("currentModelId") if status["attached"] else None}
+            observed = {**status, "target_id": self.choices.target_id(
+                self.adapter.models.get("currentModelId"), self.adapter.config_options)
+                if status["attached"] else None}
             answer = await self.checkin(payload)
         self.catalog_connection = live
         control = answer.get("model_control")
@@ -417,7 +471,7 @@ class Session:
         self.awaiting_reconciliation = bool(request) or any(
             rec["status"] in ("queued", "applying") for rec in self.models.ledger().values())
         raw = self.adapter.models.get("currentModelId") if self.adapter.connection else None
-        model, effort = self.choices.selection(raw)
+        model, effort = self.choices.selection(raw, self.adapter.config_options)
         if (model, effort) != (self.status["model"], self.status["effort"]):
             self.save(model=model, effort=effort)
         self.next_beat = time.monotonic() + max(1, min(10, answer.get("checkin_interval_sec", 10)))
@@ -681,7 +735,10 @@ class Session:
             error = None
             if self.cancel_reason:
                 reason = "cancelled"
-                body = RESTARTED if self.cancel_reason == "shutdown" else INTERRUPTED
+                if cancelled.is_set():
+                    self.summary.consume({"kind": "turn.finished", "stop_reason": "cancelled",
+                                          "cancel_reason": self.cancel_reason})
+                body = self.summary.reply or cancel_reply(self.cancel_reason)
             else:
                 try:
                     reason = task.result()["stopReason"]
@@ -820,7 +877,9 @@ class Session:
             await self.interrupt("shutdown")
         if self.cancel_reason:
             self.claim_cancel = None
-            rec = self.record_outcome(mid, "")
+            summary = Summary(workspace=self.cfg["workspace"], guest=msg["sender"]["kind"] == "guest")
+            summary.consume({"kind": "turn.finished", "stop_reason": "cancelled", "cancel_reason": self.cancel_reason})
+            rec = self.record_outcome(mid, summary.reply)
             self.save(phase="reply_pending", message_id=mid, stop_reason="cancelled")
             error = await asyncio.to_thread(self.deliver, mid, rec)
             self.save(phase="idle", message_id=None, last_error=error)
