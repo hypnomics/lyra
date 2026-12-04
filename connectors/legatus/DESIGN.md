@@ -579,16 +579,22 @@ Ordinary words shared with the command (`pool`, `quota`, `status`, `test`) no lo
   - host-shaped words, meaning two or more dots and an alphabetic last label (such as `api.example.com`), unless the word names an existing workspace path;
   - paths outside the workspace.
 - Redaction replaces the span with `…`. If fewer than two words remain afterwards, the next source is tried.
-- **A parse failure stays local to its call.** A command that `shlex` cannot split, such as a multi-line one, is still scanned for sensitive values with the plain word pattern. That call gets no §17.8.2 label. Later calls in the turn are unaffected, because there is no turn-wide opaque state.
+- **A parse failure stays local to its call (Rick #8689).** A command that `shlex` cannot split, such as a multi-line one, is still scanned for sensitive values with the plain word pattern.
+  - That call's bullet is the §14.1 label, with no program tag and no §17.8.2 label.
+  - Other calls that were checked on their own keep their abstracts, because there is no turn-wide opaque state.
+  - A thought, notice or plan entry has no call id, so it could describe the unchecked call. While an unchecked call is active, the header skips them and shows "Working". Text that arrived during that window is never reused later.
+  - Sensitive values stay protected after their call finishes, for the rest of the turn.
+- **One redaction point.** Text is redacted before it is truncated, cached or stored. The same rule covers headers, bullets and tags, including replayed packets, and raw text is never stored. If nothing useful remains, the §14.1 label is used.
 - The sensitive set holds at most 2048 values per turn. On overflow, the turn's remaining abstracts use the §14.1 labels.
 
 #### 17.8.2 A command label when there is no intent
 
-For an `execute` step with no usable intent, source iv becomes "Ran <program> <subcommand> <target>" on owner and teammate turns. Examples: "Ran git status", "Ran python3 test_legatus.py".
-- **program:** as for the tag (§17.2).
-- **subcommand:** the first argument, if it is a plain word (`[a-z][a-z0-9_-]{0,23}`), not a flag, and not sensitive.
-- **target:** the first argument that names a workspace-relative path, shown relative, up to 40 characters.
-- Nothing else is shown: no flag values, no environment assignments, no URLs, hosts or outside paths. The label passes §17.8.1 and the 80-character cap.
+For an `execute` step with no usable intent, source iv becomes a label built only from known-safe fields on owner and teammate turns (Rick #8689). Examples: "Ran git status", "Ran python3 test_legatus.py".
+- **program:** only one from a fixed list shipped in the code (for example `git`, `python3`, `pytest`, `npm`, `node`, `make`, `ls`, `grep`, `rg`). An unlisted executable gives "Ran a command".
+- **subcommand:** only a pair from that list's own subcommands (for example `git status`, `npm test`). A word that merely looks like a subcommand is not shown.
+- **target:** optional. It must resolve inside the workspace **and** pass §17.8.1, filename included. It is shown relative, up to 40 characters.
+- Uncertain fields are omitted, so the label can be "Ran git" or "Ran python3".
+- Nothing else is shown: no flag values, environment assignments, URLs, hosts or outside paths. The label passes §17.8.1 and the 80-character cap.
 - Only the derived label is stored on the step, never the command line.
 - Guests keep "Ran a command" (§17.6).
 
@@ -613,6 +619,12 @@ A finished step never becomes the header. Guests keep "Working".
 - **Command labels:** with no intent, the label is "Ran git status". A secret flag value or outside path never appears. Guests get "Ran a command".
 - **The owner's case:** one `read`, then five commands with summaries. The header follows each active command and never shows the finished `read`. After all finish, it is the thought headline or "Working".
 - **No new calls:** no extra provider or network call (count them on a patched transport).
+- **Rick's acceptance cases (#8689), on local synthetic fixtures:**
+  - a harmless shared word survives, while a marked private value is absent from **every** emitted field;
+  - a malformed call next to a checked call leaves the checked call readable and exposes no unattributed text;
+  - the same recognised command gives "Ran git status" to the owner or a teammate, but "Ran a command" with no tag to a guest;
+  - an unlisted program, or a look-alike subcommand word, gives "Ran a command";
+  - each case is checked on every intermediate packet and on replay, not only the final snapshot.
 
 ## 18. Grok provider (Task #125, Demis #7870, #7906, #7944)
 
