@@ -591,7 +591,7 @@ The ending is decided by what Legatus did, never by provider labels:
 - **No local cancel, and a permission was denied this turn:** the §13.2 denial reply, whatever the `stopReason` is. Grok ends a rejected permission with `cancelled`.
 - **No local cancel and no denial:** the final answer if there is one, otherwise the §13.3 fallback.
 - The public reply is resolved once, in this order, whatever the `stopReason` (`end_turn`, `cancelled`, `refusal`, ...) and whatever trailing text came with it. A `refusal` never discards a non-empty final answer.
-- **Switches (§18.3):** a model or effort switch is acknowledged as applied only when the provider reports the target back; otherwise Legatus reconciles once or reports a mismatch.
+- **Switches (§18.3):** when the provider reports the current model or effort back (grok's `configOptions`), a switch is acknowledged as applied only if that report matches the target; otherwise Legatus reconciles once or reports a mismatch. agy's `session/set_model` returns no state, so its successful response counts as applied, as before (Elon #8381).
 
 `_meta.cancellationCategory` may be logged locally, but never decides the outcome.
 
