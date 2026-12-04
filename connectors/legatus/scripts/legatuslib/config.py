@@ -52,10 +52,34 @@ foreach ($r in $a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentif
         raise ValueError(f"expected a private owner ACL: {path}")
 
 
-def load():
-    path = local_path(os.environ.get("LYRA_LEGATUS_CONFIG", "~/.config/lyra-legatus/host.json"))
+def config_path():
+    return local_path(os.environ.get("LYRA_LEGATUS_CONFIG", "~/.config/lyra-legatus/host.json"))
+
+
+def state_dir():
+    return local_path(os.environ.get("LYRA_LEGATUS_STATE_DIR", "~/.local/share/lyra-legatus"))
+
+
+def private_directory(path):
+    if path.resolve() != path:
+        raise ValueError(f"redirected directory: {path}")
+    try:
+        path.mkdir(mode=0o700, parents=True)
+    except FileExistsError:
+        check_private(path, directory=True)
+    else:
+        if os.name == "nt":
+            _secure_directory(path)
+    return path
+
+
+def read_host():
+    path = config_path()
     check_private(path)
-    cfg = json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def validate(cfg, *, allow_empty=False):
     server = check_url(cfg["server"])
     policy = cfg.get("permission_policy", "read_only")
     teammate_policy = cfg.get("teammate_policy", "allow_all")
@@ -100,19 +124,20 @@ def load():
                                 workspace=workspace, **capabilities,
                                 permission_policy=policy, teammate_policy=teammate_policy, guest_policy=guest_policy,
                                 profile_dir=profile, server=server, ca_bundle=cfg.get("ca_bundle"))
-    if not sessions:
+    if not sessions and not allow_empty:
         raise ValueError("no configured sessions")
-    state = local_path(os.environ.get("LYRA_LEGATUS_STATE_DIR", "~/.local/share/lyra-legatus"))
-    os.environ["LYRA_LINK_STATE_DIR"] = str(state)  # private to this executable, including the reused ledger
-    try:
-        state.mkdir(mode=0o700, parents=True)
-    except FileExistsError:
-        check_private(state, directory=True)
-    else:
-        if os.name == "nt":
-            _secure_directory(state)
+    return sessions
+
+
+def load(*, migrate=False, allow_empty=False):
+    from . import layout
+    sessions = validate(read_host(), allow_empty=allow_empty)
+    state = private_directory(state_dir())
+    layout.prepare(state, sessions, migrate=migrate)
+    os.environ["LYRA_LINK_STATE_DIR"] = str(state / "sessions")
     for handle in sessions:
-        if (state / handle).resolve() != state / handle:
+        directory = state / "sessions" / handle
+        if directory.resolve() != directory:
             raise ValueError("session state directory must not be redirected")
     return state, sessions
 

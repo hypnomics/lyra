@@ -11,7 +11,7 @@ CLI = Path(__file__).resolve().parents[3] / "lyra-link" / "scripts" / "lyra_link
 
 
 def cli_root(handle):
-    return store.state_root() / "roots" / store.memory_handle(handle)
+    return store.state_root() / store.memory_handle(handle) / "cli"
 
 
 def private_json(path, value):
@@ -34,20 +34,18 @@ def prepare_cli(cfg, token, principal, ca_bundle, caps):
     if not marker.exists():
         private_json(marker, {"handle": handle})
     config.check_private(marker)
+    if (store.read_json(marker) or {}).get("handle") != handle:
+        raise ValueError("CLI marker does not match its handle")
     private_json(root / handle / "config.json", {"server_url": cfg["server"], "ca_bundle": ca_bundle,
                                                 "supports_images": caps["images"], "supports_files": caps["files"]})
     private_json(root / handle / "credentials.json", {"token": token, "principal": principal})
 
 
-def adopt(cfg, source, ca_bundle=None):
-    handle = cfg["handle"]
-    dest = store.creds_path(handle)
-    if os.path.lexists(dest):
-        raise ValueError("this handle already has credentials")
+def source_identity(handle, source):
     source = config.local_path(source)
     if not (source / "credentials.json").is_file():
         source = config.local_path(source / handle)
-    if source.is_relative_to(store.state_root().resolve()):
+    if source.is_relative_to(config.state_dir()):
         raise ValueError("expected a separate lyra-link source directory")
     config.check_private(source, directory=True)
     credentials = source / "credentials.json"
@@ -61,6 +59,15 @@ def adopt(cfg, source, ca_bundle=None):
         link = old
     if not isinstance(old, dict) or not isinstance(link, dict):
         raise ValueError("invalid source configuration")
+    return old, link
+
+
+def adopt(cfg, source, ca_bundle=None, *, existing_ok=False):
+    handle = cfg["handle"]
+    dest = store.creds_path(handle)
+    if os.path.lexists(dest) and not existing_ok:
+        raise ValueError("this handle already has credentials")
+    old, link = source_identity(handle, source)
     if not isinstance(link.get("server_url"), str) or link["server_url"].rstrip("/") != cfg["server"]:
         raise ValueError("source and host must use the same Lyra server")
     token = old.get("token")
@@ -76,6 +83,12 @@ def adopt(cfg, source, ca_bundle=None):
     pid = principal.get("id")
     if type(pid) is not int or pid <= 0:
         raise ValueError("invalid authenticated principal ID")
+    if os.path.lexists(dest):
+        config.check_private(dest)
+        current = store.read_json(dest) or {}
+        if (current.get("server"), current.get("token"), current.get("principal_id")) != (cfg["server"], token, pid):
+            raise ValueError("existing session credentials belong to a different identity")
+        return pid
     saved = {key: link.get("supports_" + key, link.get(key, True)) for key in ("images", "files")}
     if any(type(value) is not bool for value in saved.values()):
         raise ValueError("invalid source capabilities")
