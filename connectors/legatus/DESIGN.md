@@ -539,3 +539,56 @@ It falls back to "Working" only when none of these exist.
 - Repeats collapse with a count.
 - Guest turns carry no tag, no abstract, no program name and no headline.
 - The header order in §17.4.
+
+## 18. Grok provider (Task #125, Demis #7870, #7906, #7944)
+
+### 18.1 What the probe found
+
+`grok agent stdio` (1.0.100) speaks native ACP v1, so it runs on the existing ACP path with no shim and no second driver.
+
+### 18.2 Provider entry
+
+- **Command:** `grok agent --no-leader --leader-socket <session dir>/leader.sock stdio`. Each session gets its own leader socket.
+- **Profile:** the provider entry declares how `profile_dir` is passed:
+  - grok: `"profile_env": "GROK_HOME"`;
+  - agy: `"profile_arg": "--gemini-dir"`.
+
+  `GROK_AUTH_PATH` may point at the owner's existing auth file. Legatus never copies or creates credentials (§16).
+- **Child environment:** the child is started without `GROK_SESSION_ID` and `GROK_AGENT`.
+- **Board provider:** `lyra_provider` defaults to `xai` for grok.
+- **Read enforcement:** `enforces_read_permission: false` for grok until §18.5 is proven.
+
+### 18.3 Models, effort and usage
+
+- **Catalog source:** when `availableModels` carries flattened `<base> (<effort>)` names, as agy does, the §14.2 path and `session/set_model` stay as they are. Otherwise, as with grok, the catalog comes from ACP `configOptions`:
+  - the `model` option, with each model's `_meta.reasoningEfforts`;
+  - the `reasoning_effort` option, category `thought_level`.
+- **Switching:** grok switches with `session/set_config_option`, using a bare-string `value`.
+- **No change for agy:** a recorded agy handshake must produce a byte-identical catalog and `status.model`.
+- **Context:** grok sends no `usage_update`. `context_pct` is `_meta.usage.totalTokens` from the `session/prompt` result, divided by the model's `_meta.totalContextTokens`.
+- **Tool kind:** read from `_meta["x.ai/tool"].kind` on `tool_call`, then from the generic `kind`.
+
+### 18.4 How a turn ends (all providers)
+
+The ending is decided by what Legatus did, never by provider labels:
+
+- **A local `cancel()` was requested:** "Stopped on request."
+- **No local cancel, and a permission was denied this turn:** the §13.2 denial reply, whatever the `stopReason` is. Grok ends a rejected permission with `cancelled`.
+- **No local cancel and no denial:** the final answer if there is one, otherwise the §13.3 fallback.
+
+`_meta.cancellationCategory` may be logged locally, but never decides the outcome.
+
+### 18.5 `deny_all` fails closed
+
+- Grok reads files, including a shell `cat`, without `session/request_permission`. So `deny_all` cannot be enforced through ACP permissions alone.
+- **Rule:** for a provider with `enforces_read_permission: false`, Legatus does not start a turn whose effective policy is `deny_all`, guest turns included. It replies at once with the §13.2 guest wording, and no tool runs.
+- **Lifting the rule:** wire grok's `x.ai/hooks` `pre_tool_use` to `deny` every tool under `deny_all`. Set the flag to true only after a probe shows that a read is blocked and the file text never reaches the reply.
+- **Open check for agy (#7948):** whether agy asks permission before a workspace read. If it does not, agy gets the same flag and rule at once.
+
+### 18.6 Tests
+
+- Endings: local cancel; a denial with `cancelled`; a denial with `end_turn`; `MidTurnAbort` with no denial.
+- Catalog: from `configOptions` for grok, and the byte-identical agy catalog.
+- `context_pct` from the prompt result.
+- A `deny_all` turn on a provider with `enforces_read_permission: false` never starts the provider turn.
+- The child environment lacks `GROK_SESSION_ID` and `GROK_AGENT`.
