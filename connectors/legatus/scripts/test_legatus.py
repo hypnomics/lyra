@@ -356,6 +356,7 @@ class FilterTests(IsolatedHome, unittest.TestCase):
     # The expected board state depends on the logical prefix received, never its partition.
     transcripts = [
       ('**Checking fixtures**\r\nbody **PRIVATE**\n', 'Checking fixtures'),
+      ('**Checking fixtures**\r\n\n**PRIVATE body heading**\n', 'Checking fixtures'),
       ('**PRIVATE** is inline prose\n**PRIVATE body heading**\n', None),
       ('ordinary body **PRIVATE**\n', None),
       ('ordinary body\n**PRIVATE**\n', None),
@@ -411,18 +412,56 @@ class FilterTests(IsolatedHome, unittest.TestCase):
       self.assertEqual(deliver('**' + 'y' * 100 + '**\n', 'c')['summary'], 'y' * 80)
       self.assertIsNone(deliver('**PRIVATE late body**\n', 'b'))
 
-  def test_ambiguous_ids_and_anonymous_oversize_replace_stale_activity(self):
-    def feed(parser, text, mid=None):
-      return parser.feed(dict(messageId=mid, content={'type': 'text', 'text': text}))
-    for first_id, next_id in ((None, 'later-id'), ('first-id', None)):
-      parser = ThoughtHeadline()
-      self.assertEqual(feed(parser, 'ordinary prose ', first_id), '')
-      self.assertEqual(feed(parser, '**PRIVATE continuation**\n', next_id), '')
-    parser = ThoughtHeadline()
-    self.assertEqual(feed(parser, '**Previous**\n'), 'Previous')
-    self.assertIsNone(feed(parser, '**' + 'x' * 4094))
-    self.assertEqual(feed(parser, 'x' * 106 + '**\n'), '')
-    self.assertIsNone(feed(parser, 'ordinary body\n'))
+  def test_mixed_or_invalid_ids_remain_ambiguous_until_the_next_turn(self):
+    for ids in (('a', None, 'b', 'b', 'c'), (None, 'a', 'a', 'b', 'c'),
+                ('a', [], 'b', None, 'c'), ('a', '', 'b', 'a', 'd')):
+      with self.subTest(ids=ids):
+        parser = ThoughtHeadline()
+        clock = [0]
+        summary = Summary(clock=lambda: clock[0], workspace=self.workspace)
+        def progress(update):
+          for event in normalize(update, self.workspace, thought=parser):
+            self.assertNotIn('PRIVATE', str(event))
+            summary.consume(event)
+          clock[0] += 4
+          return summary.progress()
+        current = None
+        for i, mid in enumerate(ids):
+          text = ('**Initial**\n' if i == 0 else 'ordinary body ' if i == 1 else '**PRIVATE**\n')
+          update = dict(sessionUpdate='agent_thought_chunk', content={'type': 'text', 'text': text})
+          if mid is not None:
+            update['messageId'] = mid
+          packet = progress(update)
+          if packet:
+            current = packet['summary']
+          self.assertEqual(current, 'Initial' if i == 0 else 'Working')
+        self.assertEqual(progress(dict(sessionUpdate='notice', title='Reviewing tests'))['summary'],
+                         'Reviewing tests')
+
+  def test_settled_title_survives_body_lines_at_every_split(self):
+    logical = '**Checking fixtures**\n\n**PRIVATE body heading**\n'
+    for mid in ('one', None):
+      def update(parser, text):
+        item = dict(content={'type': 'text', 'text': text, 'annotations': {'audience': ['user']}})
+        if mid is not None:
+          item['messageId'] = mid
+        return parser.feed(item)
+      for split in range(len(logical) + 1):
+        with self.subTest(mid=mid, split=split):
+          parser = ThoughtHeadline()
+          last = None
+          prefix = ''
+          for part in (logical[:split], logical[split:]):
+            if not part:
+              continue
+            result = update(parser, part)
+            prefix += part
+            if result is not None:
+              last = result
+            self.assertEqual(last, 'Checking fixtures' if '\n' in prefix else '')
+          self.assertIsNone(update(parser, '**' + 'x' * 4200 + '**\n'))
+          self.assertIsNone(parser.feed(dict(messageId=mid, content={
+              'type': 'text', 'text': 'PRIVATE', 'annotations': {'audience': ['assistant']}})))
 
   def test_private_thought_and_public_notice(self):
     parser = ThoughtHeadline()

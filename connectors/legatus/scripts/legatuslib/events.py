@@ -270,6 +270,7 @@ def command_program(raw):
 
 HEADLINE_LIMIT = 4096
 LINE_END = re.compile(r'[\r\n]')
+LEADING_NEWLINES = re.compile(r'[\r\n]*')
 
 
 def safe_title(value):
@@ -284,81 +285,59 @@ class ThoughtHeadline:
   """Only the opening, newline-terminated bold line of an ACP thought may be its label."""
   def __init__(self):
     self.seen = set()
-    self.current = object()
-    self.opening = True
-    self.line = ''
+    self.current = None
+    self.ambiguous = False
+    self.line = None
 
   def feed(self, update):
-    # A notification, tool call or usage update does not delimit a thought.
-    # Without message ids the turn has just one unambiguously identifiable opening.
+    # None preserves the summary; '' selects Working. Once framing is lost,
+    # subsequent chunks cannot restore it. ACP notices remain independently public.
+    if self.ambiguous:
+      return None
     ident = update.get('messageId')
-    if ident is not None and (not isinstance(ident, str) or not 0 < len(ident) <= 256):
+    valid = ident is None or (isinstance(ident, str) and 0 < len(ident) <= 256)
+    mixed = self.seen and ((ident is None) != (self.current is None))
+    if not valid or mixed or (ident not in self.seen and len(self.seen) >= 256):
+      self.ambiguous = True
       self.line = None
-      self.opening = False
       return ''
-    result = None  # None preserves the summary; '' explicitly requests the generic label.
-    if ident != self.current:
-      if self.seen and (ident is None or self.current is None):
-        # Adding or omitting an id midstream does not prove a new message began.
-        self.line = None
-        self.opening = False
-        if ident is None:
-          return ''
-        if len(self.seen) < 256:
-          self.seen.add(ident)
-          self.current = ident
-        return ''
-      if ident in self.seen:
-        return None  # Late continuation, never a fresh opening.
-      if len(self.seen) >= 256:
-        self.line = None
-        self.opening = False
-        return ''
+
+    result = None
+    if ident not in self.seen:
       self.seen.add(ident)
       self.current = ident
       self.line = ''
-      self.opening = True
       result = ''
+    elif ident != self.current or self.line is None:
+      return None  # Late continuation, or the opening of this message is already settled.
 
     content = update.get('content')
     if not isinstance(content, dict) or content.get('type') != 'text' or not isinstance(content.get('text'), str):
-      self.opening = False
       self.line = None
       return ''
     annotations = content.get('annotations')
     if annotations is not None:
       audience = annotations.get('audience') if isinstance(annotations, dict) else []
       if audience is not None and (not isinstance(audience, list) or 'user' not in audience):
-        self.opening = False
         self.line = None
         return ''
 
     chunk = content['text']
-    pos = 0
-    while pos < len(chunk):
-      newline = LINE_END.search(chunk, pos)
-      end = newline.start() if newline else len(chunk)
-      if self.line is not None and end > pos:
-        room = HEADLINE_LIMIT - len(self.line)
-        candidate = self.line + chunk[pos:min(end, pos + room + 1)]
-        if candidate != '*' and not candidate.startswith('**'):
-          self.line = None  # Ignore the rest of a body or prose line.
-        elif len(candidate) > HEADLINE_LIMIT:
-          self.line = None
-          result = ''  # Do not retain a stale title or publish a cropped raw prefix.
-        else:
-          self.line = candidate
-      if not newline:
-        break
-      if self.line:
-        title = HEADLINE.fullmatch(self.line.rstrip(' '))
-        if title:
-          result = safe_title(title[1]) if self.opening else ''
-      if self.line != '':
-        self.opening = False
-      self.line = ''
-      pos = end + 1
-    return result
+    start = 0 if self.line else LEADING_NEWLINES.match(chunk).end()
+    if start == len(chunk):
+      return result
+    limit = min(len(chunk), start + HEADLINE_LIMIT - len(self.line) + 1)
+    newline = LINE_END.search(chunk, start, limit)
+    candidate = self.line + chunk[start:newline.start() if newline else limit]
+    if len(candidate) > HEADLINE_LIMIT or (candidate != '*' and not candidate.startswith('**')):
+      self.line = None
+      return ''
+    if newline is None:
+      self.line = candidate
+      return result
+    self.line = None
+    title = HEADLINE.fullmatch(candidate.rstrip(' '))
+    return safe_title(title[1]) if title else ''
 
 
 def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SHOW_PROGRAM_NAMES, thought=None):
