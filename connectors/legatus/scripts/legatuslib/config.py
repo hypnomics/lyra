@@ -8,6 +8,9 @@ import subprocess
 from .connector import check_url, store
 
 
+DEFAULT_LYRA_PROVIDERS = {"agy": "google", "google": "google", "anthropic": "anthropic", "openai": "openai"}
+
+
 def local_path(value):
     path = Path(value).expanduser().resolve()
     cloud = {"google drive", "icloud drive", "iclouddrive", "mobile documents", "cloudstorage"}
@@ -67,7 +70,12 @@ def load():
         workspace = local_path(row["workspace"]).resolve(strict=True)
         if not workspace.is_dir() or not any(workspace.is_relative_to(root) for root in roots):
             raise ValueError("workspace outside configured roots")
-        provider = cfg["providers"][row["provider"]]
+        provider_key = row["provider"]
+        provider = cfg["providers"][provider_key]
+        lyra_provider = provider.get("lyra_provider", DEFAULT_LYRA_PROVIDERS.get(provider_key))
+        if "lyra_provider" in provider and (not isinstance(lyra_provider, str) or not lyra_provider.strip()
+                                            or len(lyra_provider) > 40 or not lyra_provider.isprintable()):
+            raise ValueError("lyra_provider must be a nonempty provider name of at most 40 characters")
         argv = provider["command"]
         if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x for x in argv):
             raise ValueError("provider command must be a nonempty argv list")
@@ -83,7 +91,8 @@ def load():
         capabilities = {k: row.get(k, cfg.get(k)) for k in ("images", "files") if k in row or k in cfg}
         if any(type(v) is not bool for v in capabilities.values()):
             raise ValueError("images and files must be booleans")
-        sessions[handle] = dict(handle=handle, provider=row["provider"], argv=argv + args, env=env,
+        sessions[handle] = dict(handle=handle, provider=provider_key, lyra_provider=lyra_provider,
+                                argv=argv + args, env=env,
                                 workspace=workspace, **capabilities,
                                 permission_policy=policy, teammate_policy=teammate_policy, guest_policy=guest_policy,
                                 profile_dir=profile, server=server, ca_bundle=cfg.get("ca_bundle"))

@@ -15,6 +15,7 @@ from . import attachments, config, identity
 from .acp import AcpSession
 from .events import NO_TEXT, Summary
 from .jsonrpc import RpcError, TransportError
+from .models import ModelChoices
 
 
 # Fallback sizes for an explicit server rejection when the server supplies no limit.
@@ -69,7 +70,7 @@ def join(cfg, invite):
         store.write_json(pending, record)
     client = Client(cfg["server"], ca_bundle=cfg["ca_bundle"])
     res = client.join({"handle": h, "invite_code": invite, "client_key": record["client_key"],
-                       "provider": cfg["provider"], "runtime": "acp", "connector": "legatus", "modes": ["queue", "jump"]})
+                       "provider": cfg["lyra_provider"], "runtime": "acp", "connector": "legatus", "modes": ["queue", "jump"]})
     if res["principal"]["handle"] != h:
         raise ValueError("invite assigned a different handle")
     principal_id = res["principal"]["id"]
@@ -83,7 +84,7 @@ def join(cfg, invite):
 
 class ACPClient(Client):
     def model_config_ack(self, request_id, status, error=None, **fields):
-        if status == "failed" and error == model_adapter.withdrawn(None, None, None):
+        if status == "failed" and isinstance(error, str) and error.startswith("withdrawn:"):
             error = "unsupported"
         return super().model_config_ack(request_id, status, error=error, **fields)
 
@@ -113,7 +114,7 @@ class Session:
         self.identity = [cfg["provider"], cfg["argv"], str(cfg["profile_dir"] or ""), str(cfg["workspace"])]
         self.status_path = self.directory / "status.json"
         previous = store.read_json(self.status_path) or {}
-        self.status = dict(phase="starting", message_id=None, model=None, last_error=previous.get("last_error"),
+        self.status = dict(phase="starting", message_id=None, model=None, effort=None, last_error=previous.get("last_error"),
                            stop_reason=previous.get("stop_reason"))
         self.principal = {}
         self.introduction_version = 0
@@ -129,6 +130,8 @@ class Session:
         self.turn_active = False
         self.claim_cancel = None
         self.catalog_connection = None
+        self.choices = ModelChoices([])
+        self.context_pct = None
         self.awaiting_reconciliation = False
         self.next_beat = 0
         self.models = None
@@ -151,6 +154,8 @@ class Session:
     def on_event(self, event):
         kind = event["kind"]
         if kind == "session.opened":
+            self.choices = ModelChoices(self.adapter.models.get("availableModels") or [])
+            self.context_pct = None
             saved = store.read_json(self.state_path) or {}
             reuse = (event["resumed"] and saved.get("identity") == self.identity
                      and saved.get("id") == self.adapter.session_id and self.header_tag is not None
@@ -164,6 +169,10 @@ class Session:
         elif self.introduction_pending and kind in ("message.delta", "message.final", "plan", "tool.started",
                                                     "approval.decided", "usage"):
             self.introduction_version, self.introduction_pending = INTRODUCTION_VERSION, False
+        if kind == "usage":
+            used, size = event["usage"].get("used"), event["usage"].get("size")
+            if type(used) is int and type(size) is int and size > 0:
+                self.context_pct = (100 * min(size, max(0, used)) + size // 2) // size
         self.summary.consume(event)
         if event["kind"] == "turn.started":
             self.turn_active = True
@@ -226,8 +235,7 @@ class Session:
         conn = self.adapter.connection
         if conn is None or conn.closed:
             return model_adapter.unavailable()
-        entries = self.adapter.models.get("availableModels") or []
-        models = [{"id": m.get("modelId"), "label": m.get("name")} for m in entries if isinstance(m, dict)]
+        models = self.choices.catalog(self.adapter.models.get("currentModelId"))
         return model_adapter.clean_catalog({"hot_switch": bool(models), "models": models,
                                             "source": "acp"}) or model_adapter.unavailable()
 
@@ -236,10 +244,12 @@ class Session:
         return asyncio.run_coroutine_threadsafe(self.apply_model(model, effort), self.loop).result()
 
     async def apply_model(self, model, effort):
-        if effort is not None:
+        raw = self.choices.resolve(model, effort, self.adapter.models.get("currentModelId"))
+        if raw is None:
             return dict(ok=False, error="unsupported")
+        selected = self.choices.selection(raw)
         try:
-            await self.adapter.set_model(model)
+            await self.adapter.set_model(raw)
         except (asyncio.TimeoutError, TimeoutError):
             # The old child can still complete this RPC. Close and reap it before
             # trusting another model report. The claim loop is awaiting this result.
@@ -252,15 +262,17 @@ class Session:
                     await self.adapter.close()
                     failures += 1
                     continue
-                actual = self.adapter.models.get("currentModelId")
-                if actual == model:
-                    return dict(ok=True, model=actual)
-                return dict(ok=False, error="model_switch_timeout: replacement did not report the requested model")
-            # Leave ModelControl's applying record for the next healthy startup.
-            raise TransportError("model_reconciliation_stopped")
+                if self.choices.selection(self.adapter.models.get("currentModelId")) != selected:
+                    return dict(ok=False, error="model_switch_timeout: replacement did not report the requested model")
+                break
+            else:
+                # Leave ModelControl's applying record for the next healthy startup.
+                raise TransportError("model_reconciliation_stopped")
         except (RpcError, TransportError, OSError) as exc:
             return dict(ok=False, error=getattr(exc, "kind", "model_switch_failed"))
-        return dict(ok=True, model=model)
+        if self.models is not None:
+            self.models.pending = self.catalog()
+        return dict(ok=True, model=selected[0], effort=selected[1])
 
     async def open_adapter(self):
         previous = store.read_json(self.state_path) or {}
@@ -292,15 +304,16 @@ class Session:
         self.models.sent, self.models.pending = self.models.pending, None
         self.catalog_connection = self.adapter.connection
         await self.beat(False)
-        self.save(phase="idle", model=self.adapter.models.get("currentModelId"), message_id=None,
-                  last_error=recovery_error)
+        self.save(phase="idle", message_id=None, last_error=recovery_error)
 
     def presence(self, attached, busy):
+        model, effort = self.choices.selection(self.adapter.models.get("currentModelId")) if attached else (None, None)
+        status = {"busy": busy, "attached": attached, "model": model, "effort": effort}
+        if attached and self.context_pct is not None:
+            status["context_pct"] = self.context_pct
         return {"instance_id": f"legatus-{self.handle}", "modes": ["queue", "jump"] if attached else ["queue"],
-                "provider": self.cfg["provider"], "runtime": "acp", "connector": "legatus",
-                "capabilities": self.capabilities,
-                "status": {"busy": busy, "attached": attached,
-                           "model": self.adapter.models.get("currentModelId") if attached else None}}
+                "provider": self.cfg["lyra_provider"], "runtime": "acp", "connector": "legatus",
+                "capabilities": self.capabilities, "status": status}
 
     async def beat(self, busy):
         conn = self.adapter.connection
@@ -319,9 +332,10 @@ class Session:
         # predecessor. Recheck an active directive until the board reports none.
         self.awaiting_reconciliation = bool(request) or any(
             rec["status"] in ("queued", "applying") for rec in self.models.ledger().values())
-        model = self.adapter.models.get("currentModelId") if self.adapter.connection else None
-        if model != self.status["model"]:
-            self.save(model=model)
+        raw = self.adapter.models.get("currentModelId") if self.adapter.connection else None
+        model, effort = self.choices.selection(raw)
+        if (model, effort) != (self.status["model"], self.status["effort"]):
+            self.save(model=model, effort=effort)
         self.next_beat = time.monotonic() + max(1, min(10, answer.get("checkin_interval_sec", 10)))
 
     async def interrupt(self):
