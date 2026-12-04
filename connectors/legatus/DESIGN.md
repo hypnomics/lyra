@@ -469,3 +469,69 @@ Status: contract draft by deni for Task #91, open to co-design by Gem and Claude
 - `add` and `remove` keep `host.json` valid and owner-only, and are atomic and idempotent.
 - `doctor` reports each failure kind.
 - The generated service files are valid.
+
+## 17. Wave 1e: what each step is for (Owner #7611, #7639, #7733, relayed by Serg #7738)
+
+### 17.1 The problem
+
+During real turns the live view shows that the agent is alive, but not what each step is for:
+
+- the header stays on "Working";
+- the same opaque bullets repeat, such as "Read <outside workspace>" three times;
+- "Ran `grep`" does not say what the search is for.
+
+### 17.2 Bullet shape: a tag and a step abstract
+
+- A progress bullet gains an optional `tag`: `{tag, text, state}`. For example, `tag` is `grep` and `text` is "Check provider icon mapping".
+- **`tag`** is the program basename for `execute` (the §14.1 rule, `[A-Za-z0-9._+-]{1,32}`), or one of `read`, `edit`, `search`, `fetch`, `think` or `plan` for the other tool kinds. Nothing else is accepted.
+- **`text`** is the step abstract, plain text with no leading colon, capped at 80 characters after the filter.
+- The board shows the tag as a small inline capsule followed by the text, with no separator (server and board half: Claude and Gem, per #7738).
+- **Compatibility:** Legatus sends `tag` only when the server's check-in reply advertises `progress_bullet_tag`. Otherwise it sends the §14.1 text ("Ran `grep`"). Old boards are not affected.
+
+### 17.3 Where the step abstract comes from
+
+Sources, in order. Each candidate must pass the purpose filter; the first one that passes is used.
+
+i. The tool call's own short intent, when the provider supplies one: agy's `rawInput.toolSummary`. The ACP `title` is used only for kinds other than `execute`, because agy puts the raw command line in it.
+ii. For `read` and `edit`: the workspace-relative path (§6).
+iii. The active plan entry.
+iv. Otherwise, the §14.1 label without the tag ("Ran a command", "Read a file").
+
+**Purpose filter.** The text passes `OutboundText.clean()` (§13.2, §13.11). After that, it is rejected and the next source is tried if any of these hold:
+
+- it contains a path that is not workspace-relative;
+- it contains shell metacharacters (`|`, `;`, `&`, `$`, `<`, `>`, a backtick), or a token starting with `-`;
+- it contains the raw command line, or any argument token of it longer than 3 characters;
+- it is empty or longer than 80 characters after trimming.
+
+Raw arguments, tool output, file contents and paths outside the workspace never leave the host.
+
+### 17.4 A header that says what it is doing
+
+The summary line uses the first of these that is available, through the same filter and the 80-character cap:
+
+i. the thought headline (§14.1);
+ii. an ACP `notice` title (§14.1);
+iii. the active plan entry;
+iv. the latest step abstract that came from source i, ii or iii.
+
+It falls back to "Working" only when none of these exist.
+
+### 17.5 Collapse repeats
+
+- Consecutive bullets with the same `tag`, `text` and `state` merge into one, with a count: "Read a file ×3".
+- A bullet that only says something is outside the workspace is never stacked. It merges with the previous one of the same kind.
+
+### 17.6 Audience tiers (§13.12)
+
+- **Owner and teammate turns:** tag plus step abstract, and the §17.4 header.
+- **Guest turns:** stay coarse. No tag and no step abstract; the bullets are the §14.1 labels without program names ("Ran a command", "Read a file"). The header is "Working". Thought headlines and notices are not sent.
+
+### 17.7 Tests
+
+- Each source in §17.3, including fall-through when a candidate fails the filter.
+- The filter rejects outside paths, shell metacharacters, flags and argument tokens taken from the raw command.
+- `tag` is omitted when the server does not advertise `progress_bullet_tag`.
+- Repeats collapse with a count.
+- Guest turns carry no tag, no abstract, no program name and no headline.
+- The header order in §17.4.
