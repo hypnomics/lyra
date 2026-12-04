@@ -121,6 +121,7 @@ class Bullet:
   text: str
   state: str
   count: int = 1
+  denied: bool = False
 
   def as_dict(self):
     suffix = f' ×{self.count}' if self.count > 1 else ''
@@ -131,7 +132,9 @@ class Bullet:
 
 
 def append_bullet(rows, row, *, outside=False):
-  if rows:
+  # A denial and a completed action both have wire state "done". Keep their
+  # outcomes distinct even when their visible text or tool kind matches.
+  if rows and rows[-1].denied == row.denied:
     last = rows[-1]
     same = (last.tag, last.text, last.state) == (row.tag, row.text, row.state)
     if same or (outside and last.kind == row.kind):
@@ -290,8 +293,9 @@ class WorkSteps:
     state = 'active' if step.status == 'active' else 'done'
     if step.status == 'failed':
       label = label[:71].rstrip() + ' (failed)'
-    append_bullet(rows, Bullet(step.kind, tag, label, state, count),
-                  outside=step.target == '<outside workspace>' and not abstract)
+    location_only = step.status in ('active', 'done') and step.target == '<outside workspace>' and not abstract
+    append_bullet(rows, Bullet(step.kind, tag, label, state, count, denied=step.status == 'denied'),
+                  outside=location_only)
     return abstract
 
   def packet(self):

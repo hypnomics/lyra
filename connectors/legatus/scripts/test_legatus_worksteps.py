@@ -182,6 +182,43 @@ class WorkStepTests(unittest.TestCase):
     self.assertEqual([b['text'] for b in p['bullets']], ['Read a file ×20','Searched','Read a file','Read a file'])
     self.assertEqual(p['summary'], 'Working')
     self.assertNotIn('outside workspace',str(p))
+    self.start()
+    for path in ('notes.md', '../private/notes.md'):
+      self.tool(path, 'edit', status='completed', locations=[{'path': path}])
+    self.assertEqual(self.packet()['bullets'], [{'tag': 'edit', 'state': 'done', 'text': 'notes.md ×2'}])
+
+  def test_adjacent_denied_and_completed_edits_stay_separate(self):
+    for guest in (False, True):
+      for denied_first in (False, True):
+        for denied_outside in (True, False):
+          with self.subTest(guest=guest, denied_first=denied_first, denied_outside=denied_outside):
+            self.start(guest=guest)
+            expected = []
+            for denied in (denied_first, not denied_first):
+              outside = denied == denied_outside
+              path = '../private/notes.md' if outside else 'notes.md'
+              ident = 'denied' if denied else 'completed'
+              self.tool(ident, 'edit', locations=[{'path': path}])
+              if denied:
+                self.s.consume({'kind': 'approval.decided', 'id': ident, 'tool': 'edit',
+                                'denied': True, 'policy': 'read_only'})
+                text = 'Permission denied' if guest else 'Permission denied (read-only)'
+              else:
+                self.update('tool_call_update', toolCallId=ident, status='completed')
+                text = 'Edited a file' if guest or outside else 'notes.md'
+              row = {'state': 'done', 'text': text}
+              if not guest:
+                row['tag'] = 'edit'
+              expected.append(row)
+            self.assertEqual(self.packet()['bullets'], expected)
+
+  def test_completed_edit_with_denial_text_is_not_a_denial(self):
+    label = 'Permission denied (read-only)'
+    self.tool('completed', 'edit', status='completed', title=label)
+    self.s.consume({'kind': 'approval.decided', 'id': 'denied', 'tool': 'edit',
+                    'denied': True, 'policy': 'read_only'})
+    row = {'tag': 'edit', 'state': 'done', 'text': label}
+    self.assertEqual(self.packet()['bullets'], [row, row])
 
   def test_distinct_reads_collapse_by_audience_before_the_display_limit(self):
     paths = [f'chapters/chapter-{i:02}.md' for i in range(32)]
