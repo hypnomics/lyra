@@ -1,6 +1,6 @@
 import asyncio
 from http.client import HTTPResponse, IncompleteRead
-from io import BytesIO
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
@@ -129,6 +129,17 @@ class UnitTests(Isolated, unittest.TestCase):
             return rows
 
         self.assertEqual(check(entries), check(reversed(entries)))
+
+    def test_structured_catalog_distinguishes_removed_and_unreported_effort(self):
+        model = {"id": "model", "category": "model", "type": "select",
+                 "currentValue": "beta", "options": [{"value": "beta"}]}
+        effort = {"id": "effort", "category": "thought_level", "type": "select",
+                  "currentValue": "low", "options": [{"value": "low"}]}
+        choices = ModelChoices([], [model, effort])
+        self.assertTrue(choices.confirms_absence({}, [model, effort], "missing", "High"))
+        self.assertTrue(choices.confirms_absence({}, [model, effort], "beta", "High"))
+        self.assertFalse(choices.confirms_absence({}, [model], "beta", "High"))
+        self.assertFalse(choices.confirms_absence({"partial": True}, [model, effort], "missing", "High"))
 
     def test_grok_provider_defaults_profile_tokens_and_structured_models(self):
         self.assertEqual(config.DEFAULT_LYRA_PROVIDERS["agy"], "google")
@@ -2123,13 +2134,16 @@ class Loopback(Isolated, fixture.ServerCase):
             mid = 1010
             store.ledger_set(self.h, mid, state="reply_pending", reply="uncertain")
             with patch.object(worker.client, "reply", side_effect=LyraError(0, "unreachable")) as reply:
-                for _ in range(REPLY_ATTEMPTS - 1):
+                for _ in range(REPLY_ATTEMPTS + 2):
                     with self.assertRaises(LyraError):
                         worker.recover()
+                self.assertEqual(reply.call_count, REPLY_ATTEMPTS + 2)
+            self.assertEqual(store.ledger_get(self.h, mid)["state"], "reply_pending")
+            with patch.object(worker.client, "reply", return_value={}) as reply:
                 worker.recover()
                 worker.recover()
-                self.assertEqual(reply.call_count, REPLY_ATTEMPTS)
-            self.assertEqual(store.ledger_get(self.h, mid)["state"], "reply_unconfirmed")
+                self.assertEqual(reply.call_count, 1)
+            self.assertEqual(store.ledger_get(self.h, mid)["state"], "acked")
             # A removed conversation during startup recovery must not stop this
             # same worker before it claims a real message from a healthy one.
             lost = 1020
@@ -2152,6 +2166,304 @@ class Loopback(Isolated, fixture.ServerCase):
                                "content": {"type": "text", "text": current}}}],
                   session={"models": {"currentModelId": current, "availableModels": [
                       {"modelId": m, "name": (labels or {}).get(m, m)} for m in available]}})
+
+    def test_selection_restores_before_first_prompt_and_defers_to_new_directive(self):
+        labels = {"a": "Neon (Low)", "b": "Neon (High)", "c": "Third"}
+        self.model_script("a", labels, labels)
+        async def verify():
+            worker = self.session()
+            path = f"/api/v1/admin/principals/{self.pid}/model-config"
+            await worker.connect()
+            try:
+                st, _ = self.owner_client.call("PUT", path, {"effort": "High"})
+                self.assertEqual(st, 200)
+                await worker.beat(False)
+                expected = dict(model="Neon", effort="High", target_id="b")
+                self.assertEqual(store.read_json(worker.state_path)["selection"], expected)
+            finally:
+                await worker.adapter.close()
+            restarted = self.session()
+            for mode in ("restart", "reconnect", "new directive"):
+                with self.subTest(mode=mode):
+                    if mode == "new directive":
+                        st, _ = self.owner_client.call("PUT", path, {"model": "c"})
+                        self.assertEqual(st, 200)
+                    msg = self.send(mode)
+                    start = len(self.trace.read_text(encoding="utf-8").splitlines())
+                    try:
+                        if mode == "restart":
+                            await restarted.connect()
+                        else:
+                            await restarted.open_adapter()
+                        self.assertTrue(await restarted.step(once=True))
+                        self.assertEqual(len(self.answers(msg)), 1)
+                        trace = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines()[start:]]
+                        choices = [r["params"]["modelId"] for r in trace if r.get("method") == "session/set_model"]
+                        self.assertEqual(choices, ["c" if mode == "new directive" else "b"])
+                        methods = [r.get("method") for r in trace]
+                        self.assertLess(methods.index("session/set_model"), methods.index("session/prompt"))
+                    finally:
+                        await restarted.adapter.close()
+        asyncio.run(verify())
+
+    def test_partial_catalog_preserves_new_directive_until_next_complete_open(self):
+        models = ("default", "old", "new")
+        self.model_script("old", models)
+        async def verify():
+            worker = self.session()
+            path = f"/api/v1/admin/principals/{self.pid}/model-config"
+            await worker.connect()
+            await worker.adapter.close()
+            st, _ = self.owner_client.call("PUT", path, {"model": "new"})
+            self.assertEqual(st, 200)
+            st, _ = self.owner_client.call("POST", path.replace("model-config", "model-catalog/refresh"), {})
+            self.assertEqual(st, 200)
+            partial = {"currentModelId": "default", "hasMore": True,
+                       "availableModels": [{"modelId": m} for m in ("default", "old")]}
+            self.fake([], session={"models": partial})
+            msg = self.send("new directive on reconnect")
+            await worker.open_adapter()
+            try:
+                with patch.object(worker.adapter, "set_model", wraps=worker.adapter.set_model) as switch:
+                    await worker.beat(False)
+                    await worker.beat(False)
+                    self.assertTrue(worker.awaiting_reconciliation)
+                    self.assertIsNotNone(self.app.model_control(self.pid)["refresh_requested_at"])
+                    self.assertEqual(self.app.model_config_view(self.pid)["status"], "queued")
+                    switch.assert_not_awaited()
+                    self.assertEqual(self.prompt_count(), 0)
+                    self.assertEqual(store.read_json(worker.state_path)["selection"]["model"], "old")
+            finally:
+                await worker.adapter.close()
+            self.model_script("default", models)
+            await worker.open_adapter()
+            try:
+                with patch.object(worker.adapter, "set_model", wraps=worker.adapter.set_model) as switch:
+                    self.assertTrue(await worker.step(once=True))
+                    switch.assert_awaited_once_with("new")
+                self.assertEqual(self.app.model_config_view(self.pid)["status"], "applied")
+                self.assertEqual(store.read_json(worker.state_path)["selection"]["model"], "new")
+                self.assertEqual(len(self.answers(msg)), 1)
+            finally:
+                await worker.adapter.close()
+        asyncio.run(verify())
+
+    def test_draining_omits_model_until_replacement_model_decision(self):
+        self.model_script("old", ("old", "default"))
+        async def verify():
+            worker = self.session()
+            await worker.connect()
+            await worker.adapter.close()
+            self.model_script("default", ("old", "default"))
+            await worker.open_adapter()
+            try:
+                worker.active_mid = 123
+                worker.stop.set()
+                with patch.object(worker, "checkin", wraps=worker.checkin) as checkin:
+                    await worker.announce_draining()
+                status = checkin.await_args.args[0]["status"]
+                self.assertEqual((status["gate"], status["busy"], status["attached"]), ("draining", True, True))
+                self.assertNotIn("model", status)
+                self.assertNotIn("effort", status)
+            finally:
+                await worker.adapter.close()
+        asyncio.run(verify())
+
+    def test_structured_selection_waits_for_missing_options_across_restart(self):
+        entries = [{"modelId": m, "_meta": {"reasoningEfforts": ["low", "high"] if m == "beta" else []}}
+                   for m in ("alpha", "beta", "bare")]
+        models = {"currentModelId": "alpha", "availableModels": entries}
+        options = [{"id": "model", "type": "select", "category": "model", "currentValue": "alpha",
+                    "options": [{"value": m} for m in ("alpha", "beta", "bare")]},
+                   {"id": "effort", "type": "select", "category": "thought_level", "currentValue": "high",
+                    "options": [{"value": "high"}, {"value": "low"}]}]
+        async def verify():
+            for model, effort in (("beta", "Low"), ("bare", None)):
+                with self.subTest(model=model):
+                    self.fake([], session={"models": models, "configOptions": options})
+                    worker = self.session()
+                    await worker.connect()
+                    try:
+                        self.assertTrue((await worker.apply_model(model, effort))["ok"])
+                        saved = store.read_json(worker.state_path)["selection"]
+                    finally:
+                        await worker.adapter.close()
+                    self.fake([], session={"models": models})
+                    restarted = self.session()
+                    try:
+                        with patch.object(restarted.adapter, "set_model", wraps=restarted.adapter.set_model) as switch:
+                            await restarted.connect()
+                            switch.assert_not_awaited()
+                        self.assertEqual(restarted.status["model_warning"], "saved model catalog incomplete")
+                        self.assertEqual(store.read_json(restarted.state_path)["selection"], saved)
+                    finally:
+                        await restarted.adapter.close()
+                    self.fake([], session={"models": models, "configOptions": options})
+                    await restarted.open_adapter()
+                    try:
+                        await restarted.ready_for_turn(refresh=True)
+                        self.assertEqual((restarted.status["model"], restarted.status["effort"]), (model, effort))
+                        self.assertIsNone(restarted.status.get("model_warning"))
+                    finally:
+                        await restarted.adapter.close()
+        asyncio.run(verify())
+
+    def test_missing_catalog_keeps_last_confirmed_choice(self):
+        from legatuslib import health
+        async def verify():
+            worker = self.session()
+            self.model_script("chosen", ("chosen", "default"))
+            await worker.connect()
+            await worker.adapter.close()
+            for models, warning in (
+                ({"currentModelId": "default"}, "saved model catalog incomplete"),
+                ({"currentModelId": "default", "availableModels": [{"modelId": "default"}],
+                  "hasMore": True}, "saved model catalog incomplete"),
+                ({"currentModelId": "default", "availableModels": [{"modelId": "default"}]}, "saved model unavailable"),
+            ):
+                self.fake([], session={"models": models})
+                await worker.open_adapter()
+                try:
+                    await worker.ready_for_turn(refresh=True)
+                    self.assertEqual(worker.status["model"], "default")
+                    self.assertEqual(worker.status["model_warning"], warning)
+                    self.assertEqual(store.read_json(worker.state_path)["selection"]["target_id"], "chosen")
+                    with patch.object(health, "inspect_session", return_value={}), patch("sys.stdout", new_callable=StringIO) as out:
+                        health.print_status([self.h])
+                        self.assertIn(warning, out.getvalue())
+                    with patch.object(health, "process_commands", return_value=[]), patch("sys.stdout", new_callable=StringIO) as out:
+                        health.doctor()
+                        self.assertIn(warning, out.getvalue())
+                finally:
+                    await worker.adapter.close()
+        asyncio.run(verify())
+
+    def test_restore_timeout_replacement_settles_without_second_switch(self):
+        async def verify():
+            self.model_script("large")
+            worker = self.session()
+            await worker.connect()
+            await worker.adapter.close()
+            self.model_script("small")
+            await worker.open_adapter()
+            old = worker.adapter.connection
+            msg = self.send("first prompt after restore timeout")
+            try:
+                with patch.object(worker.adapter, "set_model", side_effect=asyncio.TimeoutError()) as switch:
+                    await worker.step(once=True)
+                switch.assert_awaited_once_with("large")
+                self.assertIsNot(worker.adapter.connection, old)
+                self.assertIsNotNone(old.process.returncode)
+                self.assertEqual(self.answers(msg), ["small"])
+                self.assertEqual(worker.status["model"], "small")
+                self.assertEqual(worker.status["model_warning"], "saved model restore failed")
+                self.assertEqual(store.read_json(worker.state_path)["selection"]["target_id"], "large")
+            finally:
+                await worker.adapter.close()
+        asyncio.run(verify())
+
+    def test_superseded_connection_cannot_overwrite_replacement_selection(self):
+        self.model_script("small", ("small", "large", "third"))
+        async def verify():
+            worker = self.session()
+            await worker.connect()
+            started, release = asyncio.Event(), asyncio.Event()
+            control = worker.adapter._control
+            async def delayed(method, params):
+                if method == "session/set_model" and params["modelId"] == "large":
+                    started.set()
+                    await release.wait()
+                    return {}
+                return await control(method, params)
+            try:
+                with patch.object(worker.adapter, "_control", side_effect=delayed):
+                    stale = asyncio.create_task(worker.apply_model("large", None))
+                    await asyncio.wait_for(started.wait(), 5)
+                    try:
+                        await worker.adapter.close()
+                        await worker.open_adapter()
+                        self.assertTrue((await worker.apply_model("third", None))["ok"])
+                    finally:
+                        release.set()
+                        old_result = await stale
+                self.assertFalse(old_result["ok"])
+                self.assertEqual(worker.adapter.models["currentModelId"], "third")
+                self.assertEqual(store.read_json(worker.state_path)["selection"]["target_id"], "third")
+            finally:
+                await worker.adapter.close()
+        asyncio.run(verify())
+
+    def test_board_outage_and_lost_commit_response_keep_child_and_one_reply(self):
+        msg = self.send("respond once, even if the reply acknowledgement is lost")
+        async def verify():
+            worker = self.session()
+            original = worker.client.reply
+            request = worker.client.request
+            calls = []
+            down_since = None
+            lost_response = False
+            recovered = threading.Event()
+            async def short_backoff(failures, wake=None):
+                await asyncio.sleep(0.5)
+                return not worker.stop.is_set()
+            def board(method, path, *args, **kwargs):
+                if down_since is not None and time.monotonic() - down_since < 60:
+                    raise LyraError((0, 408, 429, 503)[len(calls) % 4], "board_unavailable")
+                return request(method, path, *args, **kwargs)
+            def outage(mid, body, *, client_msg_id):
+                nonlocal down_since, lost_response
+                now = time.monotonic()
+                calls.append((now, worker.adapter.connection.process.pid, int(mid), client_msg_id, body))
+                if len(calls) == 1:
+                    down_since = now
+                answer = original(mid, body, client_msg_id=client_msg_id)
+                if not lost_response:
+                    lost_response = True
+                    raise LyraError(0, "lost_response")
+                recovered.set()
+                return answer
+            with patch.object(worker.client, "request", side_effect=board), \
+                    patch.object(worker.client, "reply", side_effect=outage), patch.object(worker, "retry_delay", short_backoff):
+                task = asyncio.create_task(worker.run())
+                try:
+                    async def wait_for_outage():
+                        while len(calls) < REPLY_ATTEMPTS + 1:
+                            await asyncio.sleep(0.1)
+                    await asyncio.wait_for(wait_for_outage(), 20)
+                    self.assertEqual(self.answers(msg), [])
+                    self.assertEqual(store.ledger_get(self.h, msg["id"])["state"], "reply_pending")
+                    self.assertTrue(await asyncio.to_thread(recovered.wait, 80))
+                finally:
+                    worker.stop.set()
+                    await asyncio.wait_for(task, 12)
+            self.assertGreater(len(calls), REPLY_ATTEMPTS)
+            self.assertGreaterEqual(calls[-1][0] - calls[0][0], 60)
+            self.assertEqual(len({call[1:] for call in calls}), 1)
+            self.assertEqual(store.ledger_get(self.h, msg["id"])["state"], "acked")
+            self.assertEqual(self.prompt_count(), 1)
+            self.assertEqual(self.answers(msg), ["hello world"])
+        asyncio.run(verify())
+
+    def test_revocation_stops_child_after_transient_attach_and_claim_retries(self):
+        async def verify():
+            worker = self.session()
+            checkin = worker.client.checkin
+            pids = []
+            def heartbeat(payload):
+                if payload["status"]["attached"]:
+                    pids.append(worker.adapter.connection.process.pid)
+                    if len(pids) == 1:
+                        raise LyraError(503, "unavailable")
+                return checkin(payload)
+            with patch.object(worker.client, "checkin", side_effect=heartbeat), \
+                    patch.object(worker.client, "claim", side_effect=[LyraError(408, "timeout"), LyraError(401, "revoked")]) as poll:
+                self.assertFalse(await asyncio.wait_for(worker.run(), 20))
+            self.assertEqual(poll.call_count, 2)
+            self.assertGreaterEqual(len(pids), 3)
+            self.assertEqual(len(set(pids)), 1)
+            self.assertIsNone(worker.adapter.connection)
+            self.assertEqual(worker.status["last_error"], "revoked")
+        asyncio.run(verify())
 
     def test_effort_switch_round_trip_uses_opaque_acp_ids(self):
         entries = [{"modelId": key, "name": label} for key, label in (
@@ -2772,6 +3084,67 @@ class Loopback(Isolated, fixture.ServerCase):
         methods = [row.get("method") for row in trace]
         self.assertNotIn("session/set_model", methods)
         self.assertNotIn("authenticate", methods)
+
+    def test_options_restore_model_and_effort_before_first_prompt(self):
+        entries = [{"modelId": model, "name": model} for model in ("alpha", "beta")]
+        options = [
+            {"id": "model", "category": "model", "type": "select", "currentValue": "alpha",
+             "options": [{"value": "alpha"}, {"value": "beta"}]},
+            {"id": "effort", "category": "thought_level", "type": "select", "currentValue": "high",
+             "options": [{"value": "low"}, {"value": "high"}]},
+        ]
+        self.fake([{"update": {"sessionUpdate": "agent_message_chunk",
+                               "content": {"type": "text", "text": "done"}}}],
+                  session={"models": {"currentModelId": "alpha", "availableModels": entries},
+                           "configOptions": options})
+
+        async def verify():
+            worker = self.session()
+            path = f"/api/v1/admin/principals/{self.pid}/model-config"
+            await worker.connect()
+            try:
+                status, _ = self.owner_client.call("PUT", path, {"model": "beta", "effort": "Low"})
+                self.assertEqual(status, 200)
+                await worker.beat(False)
+                selection = {"model": "beta", "effort": "Low", "target_id": "beta:low"}
+                self.assertEqual(store.read_json(worker.state_path)["selection"], selection)
+            finally:
+                await worker.adapter.close()
+            for newer in (False, True):
+                with self.subTest(new_directive=newer):
+                    if newer:
+                        status, _ = self.owner_client.call("PUT", path, {"model": "alpha", "effort": "Low"})
+                        self.assertEqual(status, 200)
+                    start = len(self.trace.read_text(encoding="utf-8").splitlines())
+                    msg = self.send("check restored options")
+                    await worker.open_adapter()
+                    try:
+                        with patch.object(worker, "checkin", wraps=worker.checkin) as checkin:
+                            self.assertTrue(await worker.step(once=True))
+                        first_status = checkin.await_args_list[0].args[0]["status"]
+                        self.assertNotIn("model", first_status)
+                        self.assertNotIn("effort", first_status)
+                        settled_status = checkin.await_args_list[1].args[0]["status"]
+                        self.assertEqual((settled_status["model"], settled_status["effort"]),
+                                         ("alpha" if newer else "beta", "Low"))
+                        self.assertEqual(self.answers(msg), ["done"])
+                        raw = worker.adapter.models["currentModelId"]
+                        model = "alpha" if newer else "beta"
+                        self.assertEqual(worker.choices.selection(raw, worker.adapter.config_options), (model, "Low"))
+                        self.assertEqual(store.read_json(worker.state_path)["selection"],
+                                         {"model": model, "effort": "Low", "target_id": model + ":low"})
+                        trace = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines()[start:]]
+                        methods = [r.get("method") for r in trace]
+                        prompt = methods.index("session/prompt")
+                        switches = [(r["params"]["configId"], r["params"]["value"])
+                                    for r in trace[:prompt] if r.get("method") == "session/set_config_option"]
+                        expected = [("effort", "low")] if newer else [("model", "beta"), ("effort", "low")]
+                        self.assertEqual(switches, expected)
+                        self.assertNotIn("session/set_config_option", methods[prompt:])
+                        self.assertNotIn("session/set_model", methods)
+                    finally:
+                        await worker.adapter.close()
+        asyncio.run(verify())
 
     def test_config_option_timeout_reconciles_to_the_replacement_target(self):
         entries = [
