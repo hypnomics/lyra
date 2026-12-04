@@ -20,18 +20,121 @@ TOOL_KINDS = frozenset(('read', 'edit', 'delete', 'move', 'search', 'execute',
 KINDS = {'read', 'edit', 'search', 'fetch', 'think', 'plan'}
 COARSE = {'execute': 'Ran a command', 'read': 'Read a file', 'edit': 'Edited a file',
           'search': 'Searched', 'fetch': 'Fetched a page', 'think': 'Thinking', 'plan': 'Plan'}
-WORDS = re.compile(r"""[^\s"'()`|;&<>,=\[\]{}]+""")
+# Command text is built only from these pairs. An unlisted program stays generic.
+COMMAND_PAIRS = {'git': frozenset(('status',))}
+SECRET_FLAG = re.compile(
+  r'(?i)^(pass(?:word|wd)?|secret|token|key|api[_-]?key|access[_-]?key|private[_-]?key|'
+  r'credential|authorization|auth|session(?:[_-]?token)?)$')
+SECRET_ENV = re.compile(r'(?i)pass(?:word|wd)?|secret|token|api[_-]?key|credential|authorization')
+URL_RE = re.compile(r'(?i)\b(?:https?|ftp|file)://\S+')
+EMAIL_RE = re.compile(r'\b[^\s@/]+@[^\s@/]+\.[A-Za-z]{2,}\b')
+IPV4_RE = re.compile(r'\b(?:\d{1,3}\.){3}\d{1,3}\b')
+HOST_RE = re.compile(r'\b(?:[A-Za-z0-9-]+\.){2,}[A-Za-z]{2,}\b')
+PATH_RE = re.compile(r'(?:~[/\\]|\.\.[/\\]|[A-Za-z]:[/\\]|[/\\])[^\s|;&$<>`]+|(?<!\S)[^\s|;&$<>`]*[/\\][^\s|;&$<>`]*')
+FLAG_RE = re.compile(r'(?:^|\s)-\S')
+ELLIPSIS_ONLY = re.compile(r'(?:…|\.{3}|<redacted>|[\s.])*')
+RANDOM_TOKEN = re.compile(r'[A-Za-z0-9+/_=-]{20,}')
+
+
+def _random_token(word):
+  if not isinstance(word, str) or not RANDOM_TOKEN.fullmatch(word):
+    return False
+  if re.fullmatch(r'[0-9a-fA-F]{20,}', word):
+    return True
+  digits = sum(c.isdigit() for c in word)
+  letters = sum(c.isalpha() for c in word)
+  return digits >= 2 and letters >= 2
 
 
 class PurposeFilter:
-  """Keep raw command material out of tool descriptions, plan entries and headers alike."""
+  """Redact private command values. Ordinary shared words stay readable."""
   def __init__(self, text):
     self.text = text
-    self.blocked = set()
+    self.lines = set()
+    self.secrets = set()
     self.opaque = False
+    self.pending = None
+    self.pending_id = None
+
+  def _seal(self):
+    if len(self.secrets) > 2048 or len(self.lines) > 2048:
+      self.opaque = True
+      self.secrets.clear()
+      self.lines.clear()
+
+  def _take_secret(self, value):
+    if not isinstance(value, str):
+      return
+    value = value.strip().strip('\'"')
+    if len(value) < 4 or len(value) > 256 or value.startswith('-'):
+      return
+    self.secrets.add(value)
+
+  def _harvest(self, words):
+    index = 0
+    while index < len(words):
+      word = words[index]
+      flag = re.match(r'^--([A-Za-z0-9_.-]+)(?:=(.*))?$', word)
+      if flag and SECRET_FLAG.match(flag.group(1)):
+        if flag.group(2) is not None:
+          self._take_secret(flag.group(2))
+        elif index + 1 < len(words):
+          self._take_secret(words[index + 1])
+          index += 1
+      else:
+        env = re.match(r'^([A-Za-z_][A-Za-z0-9_]*)=(.*)$', word)
+        if env and SECRET_ENV.search(env.group(1)):
+          self._take_secret(env.group(2))
+        elif word.lower().rstrip(':') in ('authorization', 'bearer') and index + 1 < len(words):
+          self._take_secret(words[index + 1])
+          index += 1
+      if _random_token(word):
+        self._take_secret(word)
+      index += 1
+
+  def _remember_line(self, line):
+    folded = ' '.join(line.split()).casefold()
+    if 0 < len(folded) <= 80:
+      self.lines.add(folded)
+
+  def _relative_target(self, word):
+    if not isinstance(word, str) or word.startswith(('-', '~', '.', '/', '\\')) or '://' in word or '@' in word:
+      return ''
+    if PureWindowsPath(word).drive or ':' in word or any(c in word for c in '|;&$<>`'):
+      return ''
+    if self.redact(word) != word:
+      return ''
+    try:
+      relative = (self.text.root / Path(word.replace('\\', '/'))).resolve().relative_to(self.text.root)
+    except (ValueError, OSError, RuntimeError):
+      return ''
+    if not relative.parts or '..' in relative.parts:
+      return ''
+    text = relative.as_posix()
+    if len(text) > 80 or self.redact(text) != text or FLAG_RE.search(text):
+      return ''
+    return text
+
+  def _command_label(self, words):
+    program = re.split(r'[/\\]', words[0])[-1]
+    if program not in COMMAND_PAIRS or not PROGRAM.fullmatch(program) or len(words) < 2:
+      return ''
+    if words[1] not in COMMAND_PAIRS[program] or not PROGRAM.fullmatch(words[1]):
+      return ''
+    label = f'Ran {program} {words[1]}'
+    for arg in words[2:]:
+      if arg.startswith('-'):
+        continue
+      target = self._relative_target(arg)
+      if target:
+        label = f'{label} {target}'
+      break
+    return label
 
   def command(self, raw):
-    """Record comparable tokens and report whether this update supplied a usable command."""
+    """Record secrets from one call. A parse failure does not blank the rest of the turn."""
+    self.pending = None
+    self.pending_id = None
     if self.opaque:
       return False
     cmd = raw.get('command', raw.get('CommandLine', raw.get('argv'))) if isinstance(raw, dict) else raw
@@ -39,36 +142,65 @@ class PurposeFilter:
       return False
     if isinstance(cmd, str):
       line = cmd.strip()
-      args = WORDS.findall(line)[1:]
       try:
         words = shlex.split(line)
       except ValueError:
-        self.opaque = True
+        self._harvest(re.findall(r'\S+', line))
+        self.pending = {'failed': True, 'label': ''}
+        self._seal()
         return False
       if not words or not words[0].strip():
         return False
-      args.extend(words[1:])  # Include whole quoted arguments and escaped spaces.
-    elif isinstance(cmd, list) and all(isinstance(s, str) for s in cmd):
+    elif isinstance(cmd, list) and all(isinstance(item, str) for item in cmd):
       if not cmd or not cmd[0].strip():
         return False
       line = ' '.join(cmd)
-      args = cmd[1:]
+      words = cmd
     else:
       self.opaque = True
       return False
-    # Keep only local comparisons that can match an 80-character candidate.
-    if 0 < len(line) <= 80:
-      self.blocked.add(line.casefold())
-    for arg in args:
-      for part in [arg, *WORDS.findall(arg)]:
-        if 3 < len(part) <= 80:
-          self.blocked.add(part.casefold())
-      if len(self.blocked) > 2048:
-        break
-    if len(self.blocked) > 2048:
-      self.opaque = True
-      self.blocked.clear()
+    self._harvest(words)
+    label = self._command_label(words)
+    if not label:
+      self._remember_line(line)
+    self.pending = {'failed': False, 'label': label}
+    self._seal()
     return not self.opaque
+
+  def redact(self, line):
+    for secret in sorted(self.secrets, key=len, reverse=True):
+      line = re.sub(re.escape(secret), '…', line, flags=re.IGNORECASE)
+    return line
+
+  def _scrub(self, line):
+    line = URL_RE.sub('…', line)
+    line = EMAIL_RE.sub('…', line)
+    line = IPV4_RE.sub('…', line)
+    line = HOST_RE.sub('…', line)
+    def replace(match):
+      word = match.group(0)
+      return word if self._path_ok(word) else '…'
+    return PATH_RE.sub(replace, line)
+
+  def _path_ok(self, word):
+    if word.startswith(('~', '/', '\\', '.')) or PureWindowsPath(word).drive or '://' in word or '@' in word:
+      return False
+    try:
+      candidate = self.text.root / Path(word.replace('\\', '/'))
+      if candidate.is_symlink():
+        return False
+      relative = candidate.resolve().relative_to(self.text.root)
+    except (ValueError, OSError, RuntimeError):
+      return False
+    return bool(relative.parts) and '..' not in relative.parts
+
+  def useful(self, line):
+    if not isinstance(line, str):
+      return ''
+    text = line.strip()
+    if not text or ELLIPSIS_ONLY.fullmatch(text):
+      return ''
+    return text
 
   def safe(self, value):
     if self.opaque or not isinstance(value, str) or not value or len(value) > 4096:
@@ -78,24 +210,13 @@ class PurposeFilter:
     line = self.text.clean(value).strip()
     if not line or len(line) > 80 or line.startswith(':') or any(c in line for c in '|;&$<>`'):
       return ''
-    folded, original = line.casefold(), value.casefold()
-    if any(token in folded or token in original for token in self.blocked):
+    folded = line.casefold()
+    if any(token in folded for token in self.lines):
       return ''
-    # Check quoted paths as a whole as well as individual words. Resolve relative
-    # paths against the workspace so a symlink cannot disguise an outside target.
-    if re.search(r'(?:^|[^\w])(?:[A-Za-z]:|\w+:/{1,2})', line):
+    line = self._scrub(self.redact(line))
+    if FLAG_RE.search(line) or re.search(r'(?:^|[^\w])(?:[A-Za-z]:|\w+:/{1,2})', line):
       return ''
-    words = WORDS.findall(line.replace(':', ' ')) + re.findall(r"""["']([^"']+)["']""", line)
-    for word in words:
-      if word.startswith(('-', '~', '/', '\\')) or PureWindowsPath(word).drive or '://' in word:
-        return ''
-      if '/' in word or '\\' in word or '.' in word or (self.text.root / word).is_symlink():
-        try:
-          path = Path(word.replace('\\', '/'))
-          (self.text.root / path).resolve().relative_to(self.text.root)
-        except (ValueError, OSError, RuntimeError):
-          return ''
-    return line
+    return self.useful(line)
 
 
 @dataclass
@@ -108,10 +229,12 @@ class Step:
   target: str = ''
   plan: str = ''
   command_checked: bool = False
+  command_label: str = ''
+  parse_failed: bool = False
   denial: tuple[str, str] | None = None
 
   def source_ready(self):
-    return self.kind not in ('execute', 'other') or self.command_checked
+    return self.kind not in ('execute', 'other') or (self.command_checked and not self.parse_failed)
 
 
 @dataclass
@@ -202,15 +325,47 @@ class WorkSteps:
         folded += 1
       del runs[:folded]
 
+  def _apply_pending(self, step, ident):
+    pending = self.filter.pending
+    if not pending or step is None:
+      return
+    if self.filter.pending_id is None:
+      self.filter.pending_id = ident
+    elif self.filter.pending_id != ident:
+      return
+    if pending.get('failed'):
+      # The failed call stays generic. Other calls keep the abstracts already checked.
+      step.parse_failed = True
+      step.command_checked = False
+      step.command_label = ''
+      step.program = ''
+      step.intent = ''
+      return
+    step.parse_failed = False
+    step.command_label = pending.get('label') or ''
+
   def consume(self, event):
     kind = event['kind']
     if kind in ('activity.headline', 'activity.notice') and not self.guest:
+      # Shared text has no tool id. Drop it while an unchecked call is active
+      # so a later packet cannot reuse text from that window.
+      if self.unresolved_commands:
+        # Drop this update and the shared text it would replace. Neither can be reused.
+        if kind == 'activity.headline':
+          self.thought = None
+        else:
+          self.notice = None
+        return
       title = self.filter.safe(event['text'])
       if kind == 'activity.headline':
         self.thought = title
       else:
         self.notice = title
     elif kind == 'plan':
+      if self.unresolved_commands and not self.guest:
+        self.plan = []
+        self.plan_active = None
+        return
       self.plan = []
       self.plan_active = None
       states = {'pending':'pending', 'in_progress':'active', 'completed':'done'}
@@ -266,13 +421,24 @@ class WorkSteps:
           step.command_checked |= event.get('command_checked', False)
           if event['intent']:
             step.intent = event['intent']
-      if step is not None:
-        if step.source_ready():
+      if step is not None and (kind.startswith('tool.') or kind == 'approval.decided'):
+        if kind in ('tool.started', 'tool.program', 'tool.intent', 'tool.finished'):
+          self._apply_pending(step, ident)
+        if kind == 'tool.finished':
+          self.filter.pending = None
+        if step.status != 'active' or step.source_ready():
           self.unresolved_commands.discard(step.order)
         else:
           self.unresolved_commands.add(step.order)
 
   def describe(self, step):
+    # Redact before the bullet is stored. A later secret still applies on replay.
+    if step.intent:
+      step.intent = self.filter.safe(step.intent)
+    if step.plan:
+      step.plan = self.filter.safe(step.plan)
+    if step.command_label:
+      step.command_label = self.filter.safe(step.command_label)
     if step.status == 'denied':
       if step.denial:
         tool, policy = step.denial
@@ -282,11 +448,21 @@ class WorkSteps:
     if self.guest or not step.source_ready():
       return None, fallback, ''
     tag = step.kind if step.kind in KINDS else None
-    if step.kind == 'execute' and PROGRAM.fullmatch(step.program) and self.filter.text.clean(step.program) == step.program:
-      tag = step.program
+    program = step.program
+    if (step.kind == 'execute' and PROGRAM.fullmatch(program) and self.filter.text.clean(program) == program
+        and program not in self.filter.secrets and self.filter.redact(program) == program):
+      tag = program
     target = step.target if step.kind in ('read', 'edit') and not step.target.endswith('…') else ''
-    abstract = self.filter.safe(step.intent) or self.filter.safe(target) or self.checked_purpose(step.plan)
-    return tag, abstract or fallback, abstract
+    intent = self.filter.safe(step.intent)
+    target_text = self.filter.safe(target) if target else ''
+    plan = '' if self.unresolved_commands else self.filter.safe(step.plan)
+    abstract = intent or target_text or plan
+    label = abstract
+    if not label and step.command_label and not self.guest:
+      label = self.filter.safe(step.command_label)
+    if not self.filter.useful(label):
+      label = fallback
+    return tag, label, abstract
 
   def append_step(self, rows, step, count):
     tag, label, abstract = self.describe(step)
@@ -298,11 +474,23 @@ class WorkSteps:
                   outside=location_only)
     return abstract
 
+  def _resanitize(self):
+    self.thought = self.filter.safe(self.thought) if self.thought else self.thought
+    self.notice = self.filter.safe(self.notice) if self.notice else self.notice
+    self.plan_active = self.filter.safe(self.plan_active) if self.plan_active else self.plan_active
+    cleaned = []
+    for state, item in self.plan:
+      label = self.filter.safe(item) if item else ''
+      if label:
+        cleaned.append((state, label))
+    self.plan = cleaned
+
   def packet(self):
+    if not self.guest:
+      self._resanitize()
     plan = []
     # append_bullet can extend the last prefix row; a packet must not change stored counts.
     steps = deque((replace(row) for row in self.guest_prefix), maxlen=12)
-    latest = ''
     for state, item in self.plan:
       label = 'Plan' if self.guest else self.checked_purpose(item)
       if label:
@@ -311,8 +499,31 @@ class WorkSteps:
     recent = sorted(self.recently_finished.values(), key=lambda step: step.order)
     settled = ((step, n) for _, step, n in self.finished_runs)
     for step, count in merge(settled, ((step, 1) for step in recent), active, key=lambda run: run[0].order):
-      latest = self.append_step(steps, step, count) or latest
+      self.append_step(steps, step, count)
     rows = plan + list(steps)[-(12 - len(plan)):]
-    header = '' if self.guest else (self.checked_purpose(self.thought) or self.checked_purpose(self.notice)
-                                    or self.checked_purpose(self.plan_active) or latest)
+    header = '' if self.guest else self._header()
     return {'phase': 'working', 'summary': header or 'Working', 'bullets': [row.as_dict() for row in rows]}
+
+  def _header(self):
+    # A finished step never supplies the header. The newest active abstract wins.
+    chosen = ''
+    for step in self.active.values():
+      if not step.source_ready():
+        continue
+      intent = self.filter.safe(step.intent)
+      target = step.target if step.kind in ('read', 'edit') and not str(step.target).endswith('…') else ''
+      target_text = self.filter.safe(target) if target else ''
+      plan = '' if self.unresolved_commands else self.filter.safe(step.plan)
+      abstract = self.filter.useful(intent or target_text or plan or step.command_label)
+      if abstract:
+        chosen = abstract
+    if chosen:
+      return chosen
+    if self.unresolved_commands:
+      return ''
+    shared = self.checked_purpose(self.thought) or self.checked_purpose(self.notice) or self.checked_purpose(self.plan_active)
+    if shared:
+      return shared
+    if any(step.kind == 'think' for step in self.active.values()):
+      return 'Thinking'
+    return ''

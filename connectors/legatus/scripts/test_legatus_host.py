@@ -845,7 +845,7 @@ class Loopback(Isolated, fixture.ServerCase):
                 self.assertEqual(self.answers(msg), ["Finished."])
                 self.assertNotIn("NEVER_SEND", str(packets))
                 if flag is True:
-                    self.assertEqual(packets[-1]["summary"], "Check the headings")
+                    self.assertEqual(packets[-1]["summary"], "Working")
                     self.assertEqual(packets[-1]["bullets"], [{"tag":"grep","state":"done","text":"Check the headings"}])
                 else:
                     self.assertEqual(packets[-1]["bullets"], [{"state":"done","text":"Ran `grep`"}])
@@ -902,7 +902,7 @@ class Loopback(Isolated, fixture.ServerCase):
                 publish(worker, "tool_call", "late", kind="execute", rawInput={"toolSummary": "Verify OrangeToken"})
                 publish(worker, "notice", title="Verify OrangeToken")
                 publish(worker, "plan", entries=[{"content": "Find OrangeToken", "status": "in_progress"}])
-                publish(worker, "tool_call_update", "late", rawInput={"command": "grep OrangeToken"})
+                publish(worker, "tool_call_update", "late", rawInput={"command": "grep --token=OrangeToken"})
                 publish(worker, "tool_call_update", "late", rawInput={"toolSummary": "Check the headings"}, status="completed")
                 publish(worker, "tool_call", "never", kind="execute", rawInput={"toolSummary": "Inspect UnknownToken"})
                 publish(worker, "notice", title="Inspect UnknownToken")
@@ -941,25 +941,26 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual(normal["summary"], "Check the index")
         self.assertEqual(normal["bullets"][0]["text"], "Read the index")
         for packet in packets:
-            for token in ("OrangeToken", "UnknownToken", "AfterNoticeToken", "AfterHeadlineToken", "AfterPlanToken",
-                          "Prepare the fixture", "Prepare the input", "PreviewToken"):
+            for token in ("OrangeToken", "UnknownToken", "Prepare the fixture", "Prepare the input", "PreviewToken"):
                 self.assertNotIn(token, str(packet))
-        self.assertEqual(len(packets), 8)
         self.assertEqual(packets[0]["bullets"], [{"text": "Ran a command", "state": "active"}])
         if flag is not True:
             for packet in packets + next_turn:
                 for row in packet.get("bullets") or ():
                     self.assertNotIn("tag", row)
-            self.assertTrue(all(p["summary"] == "Working" for p in packets[:-1]))
             self.assertEqual(packets[1]["bullets"], [{"text": "Ran `grep`", "state": "active"}])
             self.assertEqual(normal["bullets"][-1], {"text": "Ran `grep`", "state": "active"})
+            self.assertIn("AfterNoticeToken", [p.get("summary") for p in packets])
             return
         self.assertEqual(normal["bullets"][-1]["tag"], "grep")
-        self.assertEqual([p["summary"] for p in packets[:3]], ["Working", "Working", "Check the headings"])
-        self.assertEqual(packets[1]["bullets"], [{"tag": "grep", "text": "Ran a command", "state": "active"}])
+        self.assertEqual(packets[0]["summary"], "Working")
+        self.assertEqual(packets[1]["summary"], "Verify …")
+        self.assertEqual(packets[1]["bullets"], [{"tag": "grep", "text": "Verify …", "state": "active"}])
+        self.assertEqual(packets[2]["summary"], "Working")
         self.assertEqual(packets[2]["bullets"], [{"tag": "grep", "text": "Check the headings", "state": "done"}])
         self.assertEqual(packets[4]["bullets"][-1], {"text": "Ran a command", "state": "done"})
-        self.assertEqual(packets[-2]["bullets"][-1], {"tag": "search", "text": "Searched", "state": "done"})
+        self.assertEqual(packets[-2]["bullets"][-1], {"tag": "search", "text": "AfterPlanToken", "state": "done"})
+        self.assertIn("AfterNoticeToken", [p.get("summary") for p in packets])
 
     def test_headlines_reach_board_without_thought_body_or_command_arguments(self):
         for flag in (False, True):
@@ -1042,12 +1043,15 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual(self.answers(replay), ["Recovered <outside workspace>."])
         view = next(p for p in payloads if p.get("phase") == "working" and p.get("summary"))
         self.assertEqual(view["summary"], "Working")
-        # This execute supplied only unstructured input. Its denial cannot
-        # release the earlier plan while the command is still unresolved.
+        # The unchecked command never becomes a label. Once it is no longer active,
+        # an earlier redacted plan can show on the legacy card. Tagged cards drop
+        # that plan because the outside-path placeholder is not a useful abstract.
         if self.progress_bullet_tag:
             self.assertEqual(view["bullets"], [{"state": "done", "tag": "execute", "text": "Permission denied (read-only)"}])
         else:
-            self.assertEqual(view["bullets"], [{"state": "done", "text": "Permission denied for `execute` (read-only)"}])
+            self.assertEqual(view["bullets"], [
+                {"state": "active", "text": "Review inside.md and <outside workspace>"},
+                {"state": "done", "text": "Permission denied for `execute` (read-only)"}])
         wire = str(payloads).casefold()
         for secret in (str(self.root), "private-key", "synthetic-login", "imaginary-host", sensitive):
             self.assertNotIn(secret.casefold(), wire)
