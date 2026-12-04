@@ -11,7 +11,7 @@ from .policy import permission_choice
 
 
 STOP_REASONS = {'end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled'}
-KNOWN_UPDATES = {'agent_thought_chunk', 'agent_message_chunk', 'tool_call', 'tool_call_update', 'plan', 'usage_update'}
+KNOWN_UPDATES = {'notice', 'agent_thought_chunk', 'agent_message_chunk', 'tool_call', 'tool_call_update', 'plan', 'usage_update'}
 
 
 class AcpSession:
@@ -71,7 +71,7 @@ class AcpSession:
     try:
       init = await self._control('initialize', {
         'protocolVersion': 1, 'clientCapabilities': {
-          'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False}})
+          'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False, 'session': {'notices': {}}}})
       if init.get('protocolVersion') != 1:
         raise TransportError('unsupported_protocol')
       self.capabilities = init.get('agentCapabilities') or {}
@@ -138,8 +138,6 @@ class AcpSession:
     if not self._active:
       return  # History replayed during session/load belongs to an earlier turn.
     self.last_update = time.monotonic()
-    if kind != 'agent_thought_chunk' and (self._thought.prefix or self._thought.body_continues):
-      self._thought = ThoughtHeadline()
     for event in normalize(update, self.workspace, hide_tag=self.hide_tag, thought=self._thought,
                            show_program_names=self.show_program_names):
       if event['kind'] == 'message.delta':

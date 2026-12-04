@@ -268,53 +268,108 @@ def command_program(raw):
   return name if PROGRAM.fullmatch(name) and name not in ('.', '..') else ''
 
 
-class ThoughtHeadline:
-  """Keep only a possible opening bold line across ACP text chunks."""
-  def __init__(self):
-    self.prefix = ''
-    self.body_continues = False
+HEADLINE_LIMIT = 4096
+LINE_END = re.compile(r'[\r\n]')
 
-  def feed(self, chunk):
-    # Never scan the rest of the chunk for a heading in the thought body.
-    if not chunk:
-      return ''
-    continuation = self.body_continues and not chunk.startswith(('\r', '\n'))
-    self.body_continues = not chunk.endswith(('\r', '\n'))
-    first = chunk if self.prefix else chunk.lstrip()
-    first = first[:4097]
-    end = re.search(r'[\r\n]', first)
-    line = self.prefix + (first[:end.start()] if end else first)
-    self.prefix = ''
-    if len(line) > 4096:
-      return ''
-    # A complete new heading line may begin the next ACP update. A bold token
-    # split out of an unfinished body line alone is only inline emphasis.
-    if continuation and not end:
-      return ''
-    match = HEADLINE.fullmatch(line.strip())
-    if match:
-      if not end:
-        self.body_continues = False
-      heading = match[1].strip()
-      if not any(unicodedata.category(c) in ('Cc', 'Cf', 'Cs', 'Zl', 'Zp') for c in heading):
-        return heading
-      return ''
-    if not end and (line == '*' or re.fullmatch(r'\*\*[^*\r\n]*\*?', line)):
-      self.prefix = line
-      self.body_continues = False
+
+def safe_title(value):
+  if not isinstance(value, str) or len(value) > HEADLINE_LIMIT:
     return ''
+  if any(unicodedata.category(c) in ('Cc', 'Cf', 'Cs', 'Zl', 'Zp') for c in value):
+    return ''
+  return value.strip()
+
+
+class ThoughtHeadline:
+  """Only the opening, newline-terminated bold line of an ACP thought may be its label."""
+  def __init__(self):
+    self.seen = set()
+    self.current = object()
+    self.opening = True
+    self.line = ''
+
+  def feed(self, update):
+    # A notification, tool call or usage update does not delimit a thought.
+    # Without message ids the turn has just one unambiguously identifiable opening.
+    ident = update.get('messageId')
+    if ident is not None and (not isinstance(ident, str) or not 0 < len(ident) <= 256):
+      self.line = None
+      self.opening = False
+      return ''
+    result = None  # None preserves the summary; '' explicitly requests the generic label.
+    if ident != self.current:
+      if self.seen and (ident is None or self.current is None):
+        # Adding or omitting an id midstream does not prove a new message began.
+        self.line = None
+        self.opening = False
+        if ident is None:
+          return ''
+        if len(self.seen) < 256:
+          self.seen.add(ident)
+          self.current = ident
+        return ''
+      if ident in self.seen:
+        return None  # Late continuation, never a fresh opening.
+      if len(self.seen) >= 256:
+        self.line = None
+        self.opening = False
+        return ''
+      self.seen.add(ident)
+      self.current = ident
+      self.line = ''
+      self.opening = True
+      result = ''
+
+    content = update.get('content')
+    if not isinstance(content, dict) or content.get('type') != 'text' or not isinstance(content.get('text'), str):
+      self.opening = False
+      self.line = None
+      return ''
+    annotations = content.get('annotations')
+    if annotations is not None:
+      audience = annotations.get('audience') if isinstance(annotations, dict) else []
+      if audience is not None and (not isinstance(audience, list) or 'user' not in audience):
+        self.opening = False
+        self.line = None
+        return ''
+
+    chunk = content['text']
+    pos = 0
+    while pos < len(chunk):
+      newline = LINE_END.search(chunk, pos)
+      end = newline.start() if newline else len(chunk)
+      if self.line is not None and end > pos:
+        room = HEADLINE_LIMIT - len(self.line)
+        candidate = self.line + chunk[pos:min(end, pos + room + 1)]
+        if candidate != '*' and not candidate.startswith('**'):
+          self.line = None  # Ignore the rest of a body or prose line.
+        elif len(candidate) > HEADLINE_LIMIT:
+          self.line = None
+          result = ''  # Do not retain a stale title or publish a cropped raw prefix.
+        else:
+          self.line = candidate
+      if not newline:
+        break
+      if self.line:
+        title = HEADLINE.fullmatch(self.line.rstrip(' '))
+        if title:
+          result = safe_title(title[1]) if self.opening else ''
+      if self.line != '':
+        self.opening = False
+      self.line = ''
+      pos = end + 1
+    return result
 
 
 def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SHOW_PROGRAM_NAMES, thought=None):
   """Return zero or more events; a tool may arrive already completed."""
   kind = update.get('sessionUpdate')
+  if kind == 'notice':
+    # ACP defines this title as public plain text. Descriptions and metadata stay local.
+    return [{'kind': 'activity.notice', 'text': safe_title(update.get('title'))}]
   if kind == 'agent_thought_chunk':
-    content = update.get('content')
-    if isinstance(content, dict) and content.get('type') == 'text' and isinstance(content.get('text'), str):
-      headline = (thought if thought is not None else ThoughtHeadline()).feed(content['text'])
-      if headline:
-        return [{'kind': 'activity.headline', 'text': headline}]
-    return []
+    headline = thought.feed(update) if thought is not None else ''
+    return [] if headline is None else [{'kind': 'activity.headline', 'text': headline}]
   if kind == 'agent_message_chunk':
     content = update.get('content')
     if isinstance(content, dict) and content.get('type') == 'text' and isinstance(content.get('text'), str):
@@ -374,7 +429,8 @@ class Summary:
   def _reset(self):
     self.tools = OrderedDict()
     self.plan = []
-    self.headline = ''
+    self.headline = None
+    self.has_notice = False
     self.chunks = []
     self._step_offsets = [0]
     self._text_length = 0
@@ -452,16 +508,17 @@ class Summary:
           if len(self.plan) == 4:
             break
       self._dirty = True
-    elif kind == 'activity.headline':
-      headline = self.text.clean(event['text']).strip()
-      if headline:
-        self.headline = headline[:80]
-        self._dirty = True
+    elif kind == 'activity.notice' or (kind == 'activity.headline' and not self.has_notice):
+      self.has_notice = kind == 'activity.notice'
+      self.headline = self.text.clean(event['text']).strip()[:80]
+      self._dirty = True
     elif kind == 'message.delta':
       self.chunks.append(event['text'])
       self._text_length += len(event['text'])
       if event['text'].strip():
         self._denial = None
+        if self.headline == '':
+          self.headline = None  # Public answer text can now replace the generic activity.
       self._dirty = True
     elif kind == 'tool.started':
       tool = event['tool_kind']
@@ -517,7 +574,9 @@ class Summary:
     self._dirty = False
     # Filter across ACP chunk boundaries before clipping. A cropped path can look relative.
     snippet = self.headline
-    if not snippet:
+    if snippet == '':
+      snippet = 'Working'
+    if snippet is None:
       visible = self._final_progress
       if visible is None:
         visible = self.text.clean(''.join(self.chunks), partial=True)

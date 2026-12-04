@@ -352,17 +352,96 @@ class FilterTests(IsolatedHome, unittest.TestCase):
           if not enabled:
             self.assertNotIn('program', events[0])
 
-  def test_only_complete_heading_lines_leave_the_stream_parser(self):
+  def test_every_progress_packet_is_invariant_to_thought_chunk_splits(self):
+    # The expected board state depends on the logical prefix received, never its partition.
+    transcripts = [
+      ('**Checking fixtures**\r\nbody **PRIVATE**\n', 'Checking fixtures'),
+      ('**PRIVATE** is inline prose\n**PRIVATE body heading**\n', None),
+      ('ordinary body **PRIVATE**\n', None),
+      ('ordinary body\n**PRIVATE**\n', None),
+      ('**PRIVATE**', None),
+      ('**Broken\u2028PRIVATE**\n', None),
+    ]
+    for transcript, heading in transcripts:
+      partitions = [[transcript[:i], transcript[i:]] for i in range(len(transcript) + 1)]
+      partitions.append(list(transcript))
+      for chunks in partitions:
+        with self.subTest(transcript=transcript, chunks=chunks):
+          clock = [0]
+          summary = Summary(clock=lambda: clock[0], workspace=self.workspace)
+          adapter = AcpSession(self.workspace, summary.consume)
+          adapter.session_id = 'test'
+          adapter._active = True
+          current = None
+          prefix = ''
+          for chunk in chunks:
+            if not chunk:
+              continue
+            prefix += chunk
+            update = dict(sessionUpdate='agent_thought_chunk', content={'type': 'text', 'text': chunk})
+            adapter._notification('session/update', {'sessionId': 'test', 'update': update})
+            adapter._notification('session/update', {'sessionId': 'test', 'update': {'sessionUpdate': 'usage_update'}})
+            clock[0] += 4
+            packet = summary.progress()
+            if packet is not None:
+              self.assertNotIn('PRIVATE', str(packet))
+              current = packet.get('summary')
+            expected = heading if heading and '\r' in prefix else 'Working'
+            self.assertEqual(current, expected)
+
+  def test_oversized_title_replaces_the_previous_title_without_exposing_a_prefix(self):
+    for split in (0, 1, 2, 4095, 4096, 4097, 4204):
+      parser = ThoughtHeadline()
+      clock = [0]
+      summary = Summary(clock=lambda: clock[0], workspace=self.workspace)
+      def deliver(text, mid):
+        update = dict(sessionUpdate='agent_thought_chunk', messageId=mid, content={'type': 'text', 'text': text})
+        for event in normalize(update, self.workspace, thought=parser):
+          summary.consume(event)
+        clock[0] += 4
+        return summary.progress()
+      self.assertEqual(deliver('**Previous**\n', 'a')['summary'], 'Previous')
+      large = '**' + 'x' * 4200 + '**\n'
+      for chunk in (large[:split], large[split:]):
+        if chunk:
+          packet = deliver(chunk, 'b')
+          if packet:
+            self.assertEqual(packet['summary'], 'Working')
+      self.assertEqual(summary.headline, '')
+      self.assertEqual(deliver('**' + 'y' * 100 + '**\n', 'c')['summary'], 'y' * 80)
+      self.assertIsNone(deliver('**PRIVATE late body**\n', 'b'))
+
+  def test_ambiguous_ids_and_anonymous_oversize_replace_stale_activity(self):
+    def feed(parser, text, mid=None):
+      return parser.feed(dict(messageId=mid, content={'type': 'text', 'text': text}))
+    for first_id, next_id in ((None, 'later-id'), ('first-id', None)):
+      parser = ThoughtHeadline()
+      self.assertEqual(feed(parser, 'ordinary prose ', first_id), '')
+      self.assertEqual(feed(parser, '**PRIVATE continuation**\n', next_id), '')
     parser = ThoughtHeadline()
-    self.assertEqual(parser.feed('*'), '')
-    self.assertEqual(parser.feed('*Checking fixtures*'), '')
-    self.assertEqual(parser.feed('*\n\nPRIVATE body and '), 'Checking fixtures')
-    self.assertEqual(parser.feed('**PRIVATE inline emphasis**'), '')
-    self.assertEqual(parser.feed('**Review results**\n\nPRIVATE body'), 'Review results')
-    self.assertEqual(parser.feed('\n**PRIVATE** embedded in prose\n'), '')
-    self.assertEqual(parser.feed('**Broken\u2028PRIVATE**\n'), '')
-    self.assertEqual(parser.feed('**' + 'x' * 4200 + '**\n'), '')
-    self.assertEqual(parser.feed('**Done**'), 'Done')
+    self.assertEqual(feed(parser, '**Previous**\n'), 'Previous')
+    self.assertIsNone(feed(parser, '**' + 'x' * 4094))
+    self.assertEqual(feed(parser, 'x' * 106 + '**\n'), '')
+    self.assertIsNone(feed(parser, 'ordinary body\n'))
+
+  def test_private_thought_and_public_notice(self):
+    parser = ThoughtHeadline()
+    clock = [0]
+    summary = Summary(clock=lambda: clock[0], workspace=self.workspace)
+    def deliver(update):
+      for event in normalize(update, self.workspace, thought=parser):
+        self.assertNotIn('PRIVATE', str(event))
+        summary.consume(event)
+      clock[0] += 4
+      return summary.progress()
+    private = {'type': 'text', 'text': '**PRIVATE**\n', 'annotations': {'audience': ['assistant']}}
+    self.assertEqual(deliver(dict(sessionUpdate='agent_thought_chunk', content=private))['summary'], 'Working')
+    notice = dict(sessionUpdate='notice', severity='info', title='Checking qa-user', description='PRIVATE')
+    self.assertEqual(deliver(notice)['summary'], 'Checking <redacted>')
+    self.assertIsNone(deliver(dict(sessionUpdate='agent_thought_chunk', messageId='other', content=private)))
+    self.assertEqual(deliver(dict(notice, title='x' * 4200))['summary'], 'Working')
+    summary.consume({'kind': 'message.final', 'text': 'Answer.'})
+    self.assertEqual(summary.reply, 'Answer.')
 
   def test_late_command_input_only_updates_an_active_execute_call(self):
     summary = Summary(workspace=self.workspace)
@@ -381,17 +460,18 @@ class FilterTests(IsolatedHome, unittest.TestCase):
     clock = [0]
     summary = Summary(clock=lambda: clock[0], workspace=self.workspace)
     tag = summary.text.header_tag = '0123456789abcdef0123456789abcdef'
-    def thought(chunk):
-      update = dict(sessionUpdate='agent_thought_chunk', content={'type': 'text', 'text': chunk})
-      for event in normalize(update, self.workspace):
+    parser = ThoughtHeadline()
+    def thought(chunk, mid):
+      update = dict(sessionUpdate='agent_thought_chunk', messageId=mid, content={'type': 'text', 'text': chunk})
+      for event in normalize(update, self.workspace, thought=parser):
         summary.consume(event)
-    thought('**Checking qa-user in ' + str(self.workspace / 'test.py') + '**\n\nPRIVATE')
+    thought('**Checking qa-user in ' + str(self.workspace / 'test.py') + '**\n\nPRIVATE', 'first')
     self.assertEqual(summary.progress()['summary'], 'Checking <redacted> in test.py')
-    thought('body only\n**PRIVATE**')
+    thought('body only\n**PRIVATE**', 'first')
     clock[0] += 3
     self.assertIsNone(summary.progress())
     prefix = 'x' * 65 + ' '
-    thought('**' + prefix + tag + ' 😀😀😀😀😀😀😀😀😀😀**\nPRIVATE')
+    thought('**' + prefix + tag + ' 😀😀😀😀😀😀😀😀😀😀**\nPRIVATE', 'second')
     summary.consume({'kind': 'message.delta', 'text': 'The answer.'})
     self.assertEqual(summary.progress()['summary'], (prefix + '<redacted> 😀😀😀😀😀😀😀😀😀😀')[:80])
     summary.consume({'kind': 'message.final', 'text': 'The answer.'})
@@ -492,7 +572,7 @@ class AdapterTests(IsolatedHome, unittest.IsolatedAsyncioTestCase):
     await client.set_model('m')
     msgs = self.messages()
     self.assertEqual(msgs[0]['params'], {'protocolVersion': 1, 'clientCapabilities': {
-      'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False}})
+      'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False, 'session': {'notices': {}}}})
     self.assertEqual(msgs[1]['params'], {'cwd': str(self.workspace), 'mcpServers': []})
     self.assertEqual([m['result']['outcome']['optionId'] for m in msgs if 'result' in m],
                      ['id-allow_once', 'id-reject_once'])

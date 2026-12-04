@@ -520,12 +520,15 @@ class Loopback(Isolated, fixture.ServerCase):
 
     def test_headlines_reach_board_without_thought_body_or_command_arguments(self):
         msg = self.send("inspect")
-        def chunk(kind, value):
-            return {"update": {"sessionUpdate": kind, "content": {"type": "text", "text": value}}}
+        def chunk(kind, value, **fields):
+            if kind == "agent_thought_chunk":
+                fields.setdefault("messageId", "first")
+            return {"update": {"sessionUpdate": kind, "content": {"type": "text", "text": value}, **fields}}
         self.fake([chunk("agent_thought_chunk", "*"), chunk("agent_thought_chunk", "*Inspect"),
                    chunk("agent_thought_chunk", " tests**\nPRIVATE thought\n**PRIVATE body heading**"),
+                   {"update": {"sessionUpdate": "usage_update", "used": 5, "size": 100}},
                    chunk("agent_thought_chunk", "**PRIVATE inline emphasis**"),
-                   chunk("agent_thought_chunk", "**Review results**\n\nPRIVATE notes"),
+                   chunk("agent_thought_chunk", "**Review results**\n\nPRIVATE notes", messageId="next"),
                    {"update": {"sessionUpdate": "tool_call", "toolCallId": "one", "kind": "execute",
                                "status": "completed", "rawInput": {"command": "/usr/bin/git log --PRIVATE"}}},
                    chunk("agent_message_chunk", "All clear.")])
@@ -580,8 +583,7 @@ class Loopback(Isolated, fixture.ServerCase):
             "Ask the host owner for more access, or ask again without that step."])
         self.assertEqual(self.answers(replay), ["Recovered <outside workspace>."])
         view = next(p for p in payloads if p.get("phase") == "working" and p.get("summary"))
-        self.assertIn("inside.md", view["summary"])
-        self.assertIn("<outside workspace>", view["summary"])
+        self.assertEqual(view["summary"], "Working")
         self.assertIn({"state": "active", "text": "Review inside.md and <outside workspace>"}, view["bullets"])
         self.assertIn({"state": "done", "text": "Permission denied for `execute` (read-only)"}, view["bullets"])
         wire = str(payloads).casefold()
