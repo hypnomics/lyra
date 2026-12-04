@@ -613,3 +613,46 @@ The ending is decided by what Legatus did, never by provider labels:
 - `context_pct` from the prompt result.
 - A `deny_all` turn on a provider with `enforces_read_permission: false` never starts the provider turn.
 - The child environment lacks `GROK_SESSION_ID` and `GROK_AGENT`.
+
+## 19. Pool quota and account (Owner via Gem #8436, #8443)
+
+### 19.1 Problem
+
+Since the cutover, Legatus check-ins carry neither `usage` nor `account`, so the board's Google pools (1 and 5) went stale. A temporary sidecar on both agy hosts now mirrors check-ins with quota. Legatus takes this over and the sidecar is retired.
+
+### 19.2 Account
+
+- Each session sends `account` `{provider, key, label, subscription}` on **every** check-in once it is known. The server clears the pool key on any check-in without it.
+- `provider` is the session's `lyra_provider` (`google` for agy). `key` is `compute_key(account_secret, provider, account_id)`, the same HMAC as lyra-link's `account.py`, so an agent keeps its pool.
+- **agy account id:** `id_token_email`, trimmed and lower-cased, from `<profile_dir>/antigravity-cli/antigravity-oauth-token`; otherwise `active` from `<profile_dir>/google_accounts.json`. If neither exists (an interactive macOS session may keep the token in the keyring), the session omits `account` and `doctor` says why.
+- Legatus reads only the email field. Token fields are never read into memory beyond the JSON parse, never logged and never sent.
+- `account_secret` comes from the credentials or the check-in reply. It is stored with the handle's credentials (`0600`) and never logged. `doctor` shows only the key's first 8 hex characters.
+- `label` is omitted, so the server keeps the pool's label. `subscription` is omitted, because `/quota` has no plan tier.
+- **Enable per host:** `account_report` defaults to `false`. Before setting it to `true`, the operator checks that `doctor`'s key prefix matches the agent's current pool. Otherwise the server would move the agent into a new pool.
+
+### 19.3 Quota
+
+- The provider entry names a zero-token `quota_cmd`. For agy this is `agy -p /quota --output-format json`, run with the session's profile (`profile_arg` / `profile_env`).
+- It runs **once per distinct profile** every `quota_interval_seconds` (default 180, minimum 60). It runs in a worker thread off the turn and check-in path, with a 30 s timeout. It never starts a provider turn.
+- **agy parser:** `command.data.groups[].buckets[]` maps to `usage.metrics` as follows. The names match the sidecar's, so the board does not change at cutover.
+  - `gemini-weekly` gives "Gemini Weekly", and `gemini-5h` gives "Gemini 5-hour", both in group "Gemini".
+  - `3p-weekly` gives "Claude/GPT Weekly", and `3p-5h` gives "Claude/GPT 5-hour", both in group "Claude/GPT".
+  - An unknown bucket uses its `name`, clipped to 40 characters, with the group clipped to 32.
+  - `remaining_pct = round(remaining_fraction * 100, 1)` and `used_pct = round(100 - remaining_pct, 1)`.
+  - `resets_at` is the bucket's `reset_time`, omitted when it is empty or starts with `1970-01-01`. At most 12 metrics are sent.
+- Every session sends its profile's latest metrics as `usage`. The server keeps them only from the pool's reporter.
+- **Failures:** a timeout, a non-zero exit or a parse failure keeps the last good metrics for 10 minutes, then `usage` is omitted. The error is logged locally without command output.
+- **Providers without a `quota_cmd`** (grok for now) omit `usage`. Grok gets its own command and parser later.
+
+### 19.4 Cutover
+
+Install the release, set `account_report` on each host after the prefix check, and confirm that `accepted_usage` is true for the reporters. Only then stop the sidecar. The sidecar and Legatus must not both report after that.
+
+### 19.5 Tests
+
+- The parser turns Gem's #8443 sample into the four metrics above, with the 1970 reset omitted.
+- The key equals lyra-link's `compute_key` for the same email. The token-file email wins over `google_accounts.json`. No file means no `account`, and `doctor` says why.
+- No token field and no secret appear in logs, `status`, `doctor` or the check-in, apart from the account key.
+- Once the account is known, every check-in carries it. With `account_report: false`, none does.
+- Two handles on one profile give one quota run per interval. Two profiles give two.
+- The timeout, the 10-minute expiry and a parse failure behave as described in 19.3, and no check-in or turn waits on the quota command.
