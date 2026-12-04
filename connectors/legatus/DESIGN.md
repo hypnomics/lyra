@@ -675,3 +675,23 @@ iv. **If a first `account` report moves a handle:** Legatus stops its `account` 
 - The grace period counts from the last successful poll. Retries and accepted check-ins do not extend it.
 - **Cold start:** from a clean install with `account_report: false` and nothing verified, the reporter reaches its first fresh accepted sample. Then enabling `account_report` covers both outcomes: a matching `/me` verifies the handle, and a changed pool id stops `account` and is reported.
 - The timeout, the 10-minute expiry and a parse failure behave as described in 19.3, and no check-in or turn waits on the quota command.
+
+## 20. Model kept across reconnects; ACP kept across board outages (Owner #8638, Gem #8643)
+
+### 20.1 The selected model survives a restart or reconnect
+
+- **Problem:** every fresh ACP connection (`session/new` or `session/load`) starts on the provider's default model. The board's last directive is already `applied`, so Legatus never sends `session/set_model` again, and the agent silently reverts on each restart or reconnect.
+- **Rule:** each session saves its last **confirmed** selection `{model, effort, target_id}` in `sessions/<handle>/`, written only after a switch is confirmed (§18.3).
+  - After every ACP open, and before the first prompt or check-in that reports `status.model`, Legatus compares the provider's current model with the saved selection. If they differ, it re-applies the saved selection through the normal switch path, with the same confirmation.
+  - **Validate against the fresh catalog.** If the saved model or effort is no longer offered, Legatus keeps the provider default. It reports that model truthfully, and `status` and `doctor` show "saved model unavailable". A missing model never blocks startup or turns.
+  - **A pending board directive wins.** If the check-in reply carries a newer request, that request is applied instead, and becomes the saved selection once it is confirmed.
+  - **No saved selection** (first start): Legatus behaves as today.
+- **Tests:** a host restart and an ACP reconnect each restore the saved model and effort before the first prompt; a saved model missing from the new catalog leaves the session up and is reported; a pending directive beats the saved one; the agy catalog stays byte-identical.
+
+### 20.2 A board outage never restarts a healthy ACP child
+
+- **Problem:** `Session.run()` closes the adapter in the `finally` of its outer loop. A transient `LyraError` during a server deploy therefore tears down and respawns healthy `agy acp` children, even though the host did not restart.
+- **Rule:** transient board or network failures retry with the existing backoff (1, 2, 4, then 30 s) **inside** the loop, while the ACP connection stays open. Transient means status `0`, `408`, `429` or `5xx`, a connection error, or a timeout.
+  - The adapter closes only on an ACP transport or process failure, a revoked credential (`401` / `403`), a stop or shutdown, or a configuration change that needs a new child.
+  - A turn that finishes while the board is down keeps its reply in the ledger (`reply_pending`) and delivers it once, on recovery. The provider is never prompted again for it.
+- **Tests:** a board outage of 60 s keeps the same child PID and session id before and after, and check-ins resume; a turn finishing during the outage is delivered exactly once afterwards; a `401` still stops the session; an ACP crash still reopens the child.
