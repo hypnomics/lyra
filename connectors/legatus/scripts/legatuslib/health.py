@@ -28,7 +28,7 @@ def cell(value):
 
 def print_status(configs):
     root, _ = service.paths()
-    print("HANDLE\tPRINCIPAL_ID\tPHASE\tMESSAGE\tMODEL\tLAST ERROR\tSTOP REASON\tEFFORT\tCONTEXT\tUPTIME")
+    print("HANDLE\tPRINCIPAL_ID\tPHASE\tMESSAGE\tMODEL\tLAST ERROR\tSTOP REASON\tEFFORT\tCONTEXT\tUPTIME\tMODEL WARNING")
     for handle in configs:
         live = inspect_session(root, handle)
         directory = store.hdir(handle)
@@ -43,7 +43,8 @@ def print_status(configs):
         uptime = live.get("uptime")
         values = [handle, row.get("principal_id"), phase, data.get("message_id"), data.get("model"),
                   data.get("last_error"), data.get("stop_reason"), data.get("effort"),
-                  f"{pct}%" if pct is not None else None, f"{uptime}s" if uptime is not None else None]
+                  f"{pct}%" if pct is not None else None, f"{uptime}s" if uptime is not None else None,
+                  data.get("model_warning")]
         print("\t".join(map(cell, values)))
 
 
@@ -274,6 +275,7 @@ def doctor():
             private_path(directory, directory=True)
             return private_json(directory / "credentials.json")
         creds = check(handle, "private session credentials", credentials)
+        files_ok = False
         if creds is not None:
             check(handle, "CLI root and marker", lambda: marker_check(directory, handle, creds, check_url(raw["server"]), cli=cli))
             check(handle, "board presence", lambda: presence_check(raw, creds, handle))
@@ -282,11 +284,16 @@ def doctor():
                     path = directory / name
                     if os.path.lexists(path):
                         private_path(path)
-            check(handle, "session file modes", modes)
+                return True
+            files_ok = check(handle, "session file modes", modes)
         else:
             for label in ("CLI root and marker", "board presence", "session file modes"):
                 print(f"SKIP\t{handle}\t{label}\tprivate session credentials unavailable")
         live = inspect_session(root, handle)
+        if files_ok:
+            status = live or store.read_json(directory / "status.json") or {}
+            if status.get("model_warning"):
+                print(f"WARN\t{handle}\tmodel selection\t{cell(status['model_warning'])}")
         check(handle, "provider sign-in", lambda: profile_check(row, raw, live))
         if commands is not None:
             roles = process_roles(handle, commands)
