@@ -581,6 +581,7 @@ It falls back to "Working" only when none of these exist.
   - the `model` option, with each model's `_meta.reasoningEfforts`;
   - the `reasoning_effort` option, category `thought_level`.
 - **Switching:** grok switches with `session/set_config_option`, using a bare-string `value`.
+- **Confirming a switch:** when the provider reports the current model or effort back (grok's `configOptions`), a switch is acknowledged as applied only if that report matches the target; otherwise Legatus reconciles once or reports a mismatch. agy's `session/set_model` returns no state, so its successful response counts as applied, as before (Elon #8381).
 - **No change for agy:** a recorded agy handshake must produce a byte-identical catalog and `status.model`.
 - **Context:** grok sends no `usage_update`. `context_pct` is `_meta.usage.totalTokens` from the `session/prompt` result, divided by the model's `_meta.totalContextTokens`.
 - **Tool kind:** read from `_meta["x.ai/tool"].kind` on `tool_call`, then from the generic `kind`.
@@ -593,7 +594,6 @@ The ending is decided by what Legatus did, never by provider labels:
 - **No local cancel, and a permission was denied this turn:** the §13.2 denial reply, whatever the `stopReason` is. Grok ends a rejected permission with `cancelled`.
 - **No local cancel and no denial:** the final answer if there is one, otherwise the §13.3 fallback.
 - The public reply is resolved once, in this order, whatever the `stopReason` (`end_turn`, `cancelled`, `refusal`, ...) and whatever trailing text came with it. A `refusal` never discards a non-empty final answer.
-- **Switches (§18.3):** when the provider reports the current model or effort back (grok's `configOptions`), a switch is acknowledged as applied only if that report matches the target; otherwise Legatus reconciles once or reports a mismatch. agy's `session/set_model` returns no state, so its successful response counts as applied, as before (Elon #8381).
 
 `_meta.cancellationCategory` may be logged locally, but never decides the outcome.
 
