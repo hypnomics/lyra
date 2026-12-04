@@ -40,7 +40,7 @@ def main(argv=None):
         else:
             root, configs = config.load(migrate=args.command == "run", allow_empty=args.command == "status")
         if args.command == "run":
-            return 0 if asyncio.run(host.run(root, configs, args.once)) else 1
+            return 0 if asyncio.run(host.run(root, configs, args.once, globals().get("_legatus_selection"))) else 1
         elif args.command == "status":
             print("HANDLE\tPRINCIPAL_ID\tPHASE\tMESSAGE\tMODEL\tLAST ERROR\tSTOP REASON\tEFFORT")
             for h in configs:

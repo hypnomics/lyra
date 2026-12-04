@@ -1,7 +1,10 @@
 import json
 import os
+from pathlib import Path
+import shutil
 import subprocess
 import sys
+import time
 import unittest
 from unittest.mock import Mock, call, patch
 
@@ -87,7 +90,7 @@ class Releases(Isolated, unittest.TestCase):
         self.assertNotIn("before_restart", release.read_pointers(self.state))
         self.assertEqual(self.launch(), "v2")
 
-    def test_interrupted_commit_preserves_already_serving_activation(self):
+    def test_stale_receipt_with_a_live_unrelated_pid_restarts_once(self):
         self.install()
         def started():
             pending = release.read_pointers(self.state)
@@ -98,14 +101,67 @@ class Releases(Isolated, unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):
             release.change(self.state, upgrade=True, source=self.repo, tag="v2", tree=self.v2, restart=started)
         pending = release.read_pointers(self.state)
-        self.assertTrue(release.is_serving(self.state, pending))
+        self.assertFalse(release.is_serving(self.state, pending))
         restart = Mock()
         release.change(self.state, upgrade=True, source=self.repo, tag="v2", tree=self.v2, restart=restart)
-        restart.assert_not_called()
+        restart.assert_called_once_with()
         final = release.read_pointers(self.state)
         self.assertEqual(final["activation"], pending["activation"])
         self.assertNotIn("before_restart", final)
         self.assertEqual(self.launch(), "v2")
+
+    def test_retry_identifies_the_running_host_even_after_the_pointer_changes(self):
+        scripts = Path(legatus.__file__).parent
+        staged = self.repo / "connectors"
+        for component, library in (("legatus", "legatuslib"), ("lyra-link", "lyralib")):
+            source = scripts.parents[1] / component / "scripts" / library
+            shutil.copytree(source, staged / component / "scripts" / library,
+                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copyfile(scripts / "legatus.py", staged / "legatus/scripts/legatus.py")
+        self.git("add", "connectors")
+        self.git("commit", "-qm", "installed host")
+        self.git("tag", "host-a")
+        self.install()
+        tree = self.git("rev-parse", "host-a^{tree}")
+        self.definition["server"] = "http://127.0.0.1:9"
+        self.save_config()
+        directory = config.private_directory(self.state / "sessions/agy-test")
+        identity.private_json(directory / "credentials.json", {"server": self.definition["server"], "token": "fixture"})
+        with self.assertRaises(KeyboardInterrupt):
+            release.change(self.state, upgrade=True, source=self.repo, tag="host-a", tree=tree,
+                           restart=Mock(side_effect=KeyboardInterrupt))
+        pending_a = release.read_pointers(self.state)
+        proc = subprocess.Popen([sys.executable, "-B", str(self.state / "legatus.py"), "run"],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        try:
+            deadline = time.monotonic() + 15
+            while not release.is_serving(self.state, pending_a) and time.monotonic() < deadline:
+                self.assertIsNone(proc.poll())
+                time.sleep(0.05)
+            instance = host.request(self.state, "identify")
+            self.assertEqual(instance, {"ok": True, "pid": proc.pid, "activation": pending_a["activation"], "tree": tree})
+            restart = Mock()
+            release.change(self.state, upgrade=True, source=self.repo, tag="host-a", tree=tree, restart=restart)
+            restart.assert_not_called()
+            with self.assertRaises(KeyboardInterrupt):
+                release.change(self.state, upgrade=True, rollback=True, restart=Mock(side_effect=KeyboardInterrupt))
+            pending_b = release.read_pointers(self.state)
+            identity.private_json(self.state / "serving.json", {"pid": proc.pid, "activation": pending_b["activation"],
+                                                                "tree": pending_b["active"]["tree"]})
+            self.assertEqual(host.request(self.state, "identify"), instance)
+            self.assertFalse(release.is_serving(self.state, pending_b))
+            release.change(self.state, upgrade=True, rollback=True, restart=restart)
+            restart.assert_called_once_with()
+        finally:
+            if proc.poll() is None:
+                try:
+                    host.request(self.state, "stop")
+                    proc.wait(timeout=10)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=10)
 
 
 class Roster(Isolated, unittest.TestCase):

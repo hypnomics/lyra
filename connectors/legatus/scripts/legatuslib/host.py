@@ -37,17 +37,18 @@ def exclusive(path):
 
 
 def request(root, command, handle=None):
+    connect_timeout = 1 if command == "identify" else 5
     if os.name == "nt":
         check_private(root / "control.json")
         addr = store.read_json(root / "control.json") or {}
         if "port" not in addr:
             raise ValueError("host is offline")
-        sock = socket.create_connection(("127.0.0.1", addr["port"]), timeout=5)
+        sock = socket.create_connection(("127.0.0.1", addr["port"]), timeout=connect_timeout)
         token = addr["token"]
     else:
         check_private(root / "control.sock", control_socket=True)
         sock = socket.socket(socket.AF_UNIX)
-        sock.settimeout(5)
+        sock.settimeout(connect_timeout)
         try:
             sock.connect(str(root / "control.sock"))
         except BaseException:
@@ -55,19 +56,20 @@ def request(root, command, handle=None):
             raise
         token = ""
     with sock:
-        sock.settimeout(25)
+        sock.settimeout(1 if command == "identify" else 25)
         sock.sendall((json.dumps(dict(command=command, handle=handle, token=token)) + "\n").encode())
         with sock.makefile("rb") as stream:
             return json.loads(stream.readline(4096))
 
 
-async def run(root, configs, once=False):
+async def run(root, configs, once=False, selection=None):
     with exclusive(root / "host.lock"):
         stop = asyncio.Event()
         sessions = {h: Session(cfg, stop) for h, cfg in configs.items()}
         token = secrets.token_urlsafe(32) if os.name == "nt" else ""
         path = root / ("control.json" if os.name == "nt" else "control.sock")
         clients = set()
+        serving = None
 
         async def control(reader, writer):
             clients.add(asyncio.current_task())
@@ -76,6 +78,10 @@ async def run(root, configs, once=False):
                 data = json.loads(line)
                 ok = False
                 if isinstance(data, dict) and hmac.compare_digest(str(data.get("token", "")), token):
+                    if data.get("command") == "identify":
+                        writer.write((json.dumps({"ok": serving is not None, **(serving or {})}) + "\n").encode())
+                        await writer.drain()
+                        return
                     if data.get("command") == "stop":
                         stop.set()
                         ok = True
@@ -116,7 +122,7 @@ async def run(root, configs, once=False):
                     previous[sig] = signal.signal(sig, lambda *_: loop.call_soon_threadsafe(stop.set))
             await server.start_serving()
             from .release import announce_serving
-            announce_serving(root)
+            serving = announce_serving(root, selection)
             tasks = [asyncio.create_task(session.run(once)) for session in sessions.values()]
             results = await asyncio.gather(*tasks, return_exceptions=True)
             for session, result in zip(sessions.values(), results):

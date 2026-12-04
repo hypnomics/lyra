@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import time
 
-from . import config
+from . import config, host
 from .connector import store
 from .host import exclusive
 
@@ -24,7 +24,8 @@ LAUNCHER = '''#!/usr/bin/env python3
 import json, os, runpy, sys
 from pathlib import Path
 root = Path(__file__).resolve().parent
-active = json.loads((root / "release" / "active.json").read_text(encoding="utf-8"))["active"]
+pointers = json.loads((root / "release" / "active.json").read_text(encoding="utf-8"))
+active = pointers["active"]
 tag = active["tag"]
 if Path(tag).name != tag or tag in ("", ".", ".."):
     raise SystemExit("invalid active release")
@@ -33,7 +34,8 @@ os.environ.setdefault("LYRA_LEGATUS_STATE_DIR", str(root))
 sys.dont_write_bytecode = True
 sys.path[0] = str(script.parent)
 sys.argv[0] = str(script)
-runpy.run_path(str(script), run_name="__main__")
+selection = (tag, active["tree"], pointers["activation"])
+runpy.run_path(str(script), run_name="__main__", init_globals={"_legatus_selection": selection})
 '''
 
 
@@ -124,24 +126,35 @@ def verify_active(root):
     return verify_at(root / "release" / valid_tag(pin["tag"]), pin)
 
 
-def announce_serving(root):
+def announce_serving(root, selection):
     """Called only after the host owns the lock and its control socket is serving."""
     if not (root / "release/active.json").is_file():
         return
-    pointers = read_pointers(root)
-    pin = pointers["active"]
-    installed = root / "release" / valid_tag(pin["tag"]) / "connectors/legatus/scripts/legatuslib/release.py"
+    if selection is None:
+        # Direct invocation of the installed script, without the stable launcher.
+        pointers = read_pointers(root)
+        selection = pointers["active"]["tag"], pointers["active"]["tree"], pointers["activation"]
+    tag, tree, activation = selection
+    installed = root / "release" / valid_tag(tag) / "connectors/legatus/scripts/legatuslib/release.py"
     if installed == Path(__file__).resolve():
-        store.atomic_write_bytes(root / "serving.json", json.dumps({
-            "activation": pointers["activation"], "tree": pin["tree"], "pid": os.getpid()
-        }).encode(), private_acl=True)
+        identity = {"activation": activation, "tree": tree, "pid": os.getpid()}
+        store.atomic_write_bytes(root / "serving.json", json.dumps(identity).encode(), private_acl=True)
+        return identity
 
 
 def is_serving(root, pointers):
     from lyralib import procwatch
     receipt = store.read_json(root / "serving.json") or {}
-    return (bool(pointers.get("activation")) and receipt.get("activation") == pointers["activation"]
-            and receipt.get("tree") == pointers["active"]["tree"] and procwatch.is_alive(receipt.get("pid")))
+    if not (pointers.get("activation") and receipt.get("activation") == pointers["activation"]
+            and receipt.get("tree") == pointers["active"]["tree"] and type(receipt.get("pid")) is int
+            and receipt["pid"] > 0 and procwatch.is_alive(receipt["pid"])):
+        return False
+    try:
+        live = host.request(root, "identify")
+    except (OSError, ValueError, EOFError):
+        return False
+    return (isinstance(live, dict) and live.get("ok") is True and
+            all(live.get(key) == receipt[key] for key in ("activation", "tree", "pid")))
 
 
 def restart_service(root, pointers):
