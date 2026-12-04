@@ -578,13 +578,13 @@ Ordinary words shared with the command (`pool`, `quota`, `status`, `test`) no lo
   - URLs, `user@host` and IP addresses;
   - host-shaped words, meaning two or more dots and an alphabetic last label (such as `api.example.com`), unless the word names an existing workspace path;
   - paths outside the workspace.
-- Redaction replaces the span with `…`. If fewer than two words remain afterwards, the next source is tried.
+- Redaction replaces the span with `…`. If fewer than two words remain afterwards, the next source is tried. A word is a run of letters or digits, so `…` and punctuation do not count (Isaac #8704).
 - **A parse failure stays local to its call (Rick #8689).** A command that `shlex` cannot split, such as a multi-line one, is still scanned for sensitive values with the plain word pattern.
   - That call's bullet is the §14.1 label, with no program tag and no §17.8.2 label.
   - Other calls that were checked on their own keep their abstracts, because there is no turn-wide opaque state.
   - A thought, notice or plan entry has no call id, so it could describe the unchecked call. While an unchecked call is active, the header skips them and shows "Working". Text that arrived during that window is never reused later.
   - Sensitive values stay protected after their call finishes, for the rest of the turn.
-- **One redaction point.** Text is redacted before it is truncated, cached or stored. The same rule covers headers, bullets and tags, including replayed packets, and raw text is never stored. If nothing useful remains, the §14.1 label is used.
+- **One redaction point.** Text is redacted before it is truncated, cached or stored. The same rule covers headers, bullets and tags, including replayed packets, and raw text is never stored. If nothing useful remains: a bullet uses the §14.1 label, a header falls to its next source and finally "Working", and a tag is omitted. An empty or ellipsis-only field is never emitted.
 - The sensitive set holds at most 2048 values per turn. On overflow, the turn's remaining abstracts use the §14.1 labels.
 
 #### 17.8.2 A command label when there is no intent
