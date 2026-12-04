@@ -365,14 +365,32 @@ def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SH
       return []
     events = []
     if kind == 'tool_call':
-      tool = update.get('kind')
-      if not isinstance(tool, str) or tool not in TOOL_KINDS:
+      # A nested x.ai/tool kind wins over a generic top-level kind. agy has no such meta.
+      meta = update.get('_meta')
+      nested = meta.get('x.ai/tool') if isinstance(meta, dict) else None
+      nested_kind = nested.get('kind') if isinstance(nested, dict) else None
+      top_kind = update.get('kind')
+      if isinstance(nested_kind, str) and nested_kind in TOOL_KINDS:
+        tool = nested_kind
+      elif isinstance(top_kind, str) and top_kind in TOOL_KINDS:
+        tool = top_kind
+      else:
         tool = 'other'
       locations = update.get('locations')
       first = locations[0] if isinstance(locations, list) and locations else {}
       target = ''
-      if tool in ('read', 'edit', 'delete', 'move') and isinstance(first, dict):
-        target = relative_target(first.get('path'), workspace, hide_tag=hide_tag)
+      if tool in ('read', 'edit', 'delete', 'move'):
+        path = first.get('path') if isinstance(first, dict) else None
+        if not isinstance(path, str) or not path:
+          raw_input = update.get('rawInput')
+          path = ''
+          if isinstance(raw_input, dict):
+            for key in ('path', 'file_path', 'filePath', 'target_file', 'filename'):
+              candidate = raw_input.get(key)
+              if isinstance(candidate, str) and candidate:
+                path = candidate
+                break
+        target = relative_target(path, workspace, hide_tag=hide_tag) if isinstance(path, str) and path else ''
       # Free-form titles may contain shell commands, paths or output.
       event = {'kind': 'tool.started', 'id': ident, 'name': tool, 'tool_kind': tool, 'target': target}
       if tool == 'execute' and show_program_names:
@@ -421,6 +439,7 @@ class Summary:
     self._text_length = 0
     self.last_denial = None
     self._denial_step = -1
+    self._final_transcript = None
     self._final_progress = None
     self._has_final_answer = False
     self.reply = self._last = self._sent = None
@@ -439,43 +458,48 @@ class Summary:
       self.tools.popitem(last=False)
     self._dirty = True
 
-  def _finish_answer(self, transcript):
+  def _denial_reply(self):
+    tool, policy = self.last_denial
+    if self.guest:
+      return guest_denial(policy)
+    action = DENIED_ACTIONS.get(tool, 'that tool action')
+    setting = POLICY_LABELS.get(policy, 'current')
+    return (f"Stopped: this host's {setting} setting doesn't allow {action}. "
+            "Ask the host owner for more access, or ask again without that step.")
+
+  def _last_narration(self, transcript, offsets, *, before, ignore_no_reply=False):
+    limit = min(before, len(offsets) - 1)
+    for step in range(limit - 1, -1, -1):
+      segment = transcript[offsets[step]:offsets[step + 1]]
+      substantive = segment.replace(NO_REPLY, '') if ignore_no_reply else segment
+      if substantive.strip():
+        return self.text.clean(segment).rstrip()
+    return ''
+
+  def _resolve_reply(self, transcript, *, local_cancel=False, stop_reason=None):
+    # One decision order for all providers: local cancel, then recorded denial,
+    # then final answer text or the section 13.3 fallback.
+    if local_cancel:
+      self._has_final_answer = False
+      return 'Stopped on request.'
     transcript, offsets = self.text.redact_turn(transcript, self._step_offsets)
     self._final_progress = self.text.clean(transcript)
+    if self.last_denial is not None:
+      self._has_final_answer = False
+      narration = self._last_narration(transcript, offsets, before=self._denial_step, ignore_no_reply=True)
+      ending = self._denial_reply()
+      return narration + '\n' + ending if narration else ending
     end = offsets[-1]
     answer = self.text.clean(transcript[end:]) if end else self._final_progress
-    # Decide only after ACP chunks have been joined and step boundaries resolved.
-    denied_marker = self.last_denial is not None and NO_REPLY in answer and not answer.replace(NO_REPLY, '').strip()
-    self._has_final_answer = bool(answer.strip()) and not denied_marker
+    self._has_final_answer = bool(answer.strip())
     if self._has_final_answer:
+      if stop_reason == 'max_turn_requests':
+        return answer.rstrip() + '\n' + STEP_END
       return answer
-    narration = ''
-    narration_step = -1
-    for step in range(len(offsets) - 2, -1, -1):
-      start = offsets[step]
-      segment = transcript[start:end]
-      substantive = segment.replace(NO_REPLY, '') if self.last_denial else segment
-      if substantive.strip():
-        narration = self.text.clean(segment).rstrip()
-        narration_step = step
-        break
-      end = start
-    # A later substantive explanation follows the usual trailing-step rule.
-    # An explicit attempt to go silent must still surface this turn's denial.
-    if self.last_denial and (denied_marker or narration_step < self._denial_step):
-      tool, policy = self.last_denial
-      if self.guest:
-        ending = guest_denial(policy)
-      else:
-        action = DENIED_ACTIONS.get(tool, 'that tool action')
-        setting = POLICY_LABELS.get(policy, 'current')
-        ending = (f"Stopped: this host's {setting} setting doesn't allow {action}. "
-                  "Ask the host owner for more access, or ask again without that step.")
-    elif narration:
-      ending = STEP_END
-    else:
-      return NO_TEXT
-    return narration + '\n' + ending if narration else ending
+    narration = self._last_narration(transcript, offsets, before=len(offsets) - 1)
+    if narration:
+      return narration + '\n' + STEP_END
+    return NO_TEXT
 
   def consume(self, event):
     kind = event['kind']
@@ -534,7 +558,8 @@ class Summary:
       name = tool if isinstance(tool, str) and tool in TOOL_KINDS else 'other'
       policy = event['policy']
       self.last_denial = (name, policy)
-      self._denial_step = len(self._step_offsets) - 1
+      if self._denial_step < 0:
+        self._denial_step = len(self._step_offsets) - 1
       setting = POLICY_LABELS.get(policy, 'current policy')
       self._tool(event['id'], 'denied', f'Permission denied for `{name}` ({setting})')
     elif kind == 'tool.finished' and event['id'] in self.tools:
@@ -542,22 +567,27 @@ class Summary:
       if state != 'denied':
         self._tool(event['id'], 'done' if event['ok'] else 'failed', label)
     elif kind == 'message.final':
-      self.reply = self._finish_answer(event['text'])
+      self._final_transcript = event['text']
+      self.reply = self._resolve_reply(self._final_transcript)
       self.chunks.clear()
       self._dirty = True
     elif kind == 'error':
       self._reset()
       self._closed = True
       self.reply = 'The agent could not complete this turn.'
-    elif kind == 'turn.finished' and event['stop_reason'] in ('refusal', 'cancelled'):
-      self._reset()
-      self._closed = True
-      self.reply = ('Stopped on request.' if event['stop_reason'] == 'cancelled'
-                    else 'The agent declined this request.')
     elif kind == 'turn.finished':
-      if event['stop_reason'] == 'max_turn_requests' and self._has_final_answer:
-        self.reply = self.reply.rstrip() + '\n' + STEP_END
-      self._closed = True
+      local_cancel = event.get('local_cancel')
+      if local_cancel is None:
+        local_cancel = event.get('stop_reason') == 'cancelled'
+      if local_cancel:
+        self._reset()
+        self._closed = True
+        self.reply = self._resolve_reply('', local_cancel=True, stop_reason=event.get('stop_reason'))
+      else:
+        transcript = ''.join(self.chunks) if self._final_transcript is None else self._final_transcript
+        self.reply = self._resolve_reply(transcript, local_cancel=False, stop_reason=event.get('stop_reason'))
+        self.chunks.clear()
+        self._closed = True
 
   def progress(self):
     now = self.clock()

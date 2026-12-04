@@ -19,6 +19,7 @@ import test_server as fixture
 from legatuslib import attachments, config, host
 from legatuslib.acp import AcpSession
 from legatuslib.connector import LyraError, model_adapter, store
+from legatuslib.events import guest_denial
 from legatuslib.models import ModelChoices
 from legatuslib.session import INTRODUCTION_VERSION, NO_TEXT, REPLY_ATTEMPTS, Session, TRUNCATED
 
@@ -108,6 +109,9 @@ class UnitTests(Isolated, unittest.TestCase):
         self.assertEqual(choices.resolve("Neon", None, "plain"), "auto")
         self.assertEqual(choices.resolve(None, "Max", "hi"), "max")
         self.assertIsNone(choices.resolve("plain", "High", "hi"))
+        self.assertEqual(choices.mode, "set_model")
+        self.assertEqual(choices.target_id("hi"), "hi")
+        self.assertEqual(choices.resolve_steps("Neon", None, "plain"), ("auto", [], ("Neon", None)))
 
     def test_model_choices_preserve_standalone_ids_across_name_collisions(self):
         entries = [{"modelId": raw, "name": label} for raw, label in (
@@ -123,6 +127,195 @@ class UnitTests(Isolated, unittest.TestCase):
             return rows
 
         self.assertEqual(check(entries), check(reversed(entries)))
+
+    def test_grok_provider_defaults_profile_tokens_and_structured_models(self):
+        self.assertEqual(config.DEFAULT_LYRA_PROVIDERS["agy"], "google")
+        self.assertEqual(config.DEFAULT_LYRA_PROVIDERS["google"], "google")
+        self.assertEqual(config.DEFAULT_LYRA_PROVIDERS["anthropic"], "anthropic")
+        self.assertEqual(config.DEFAULT_LYRA_PROVIDERS["openai"], "openai")
+        self.assertEqual(config.DEFAULT_LYRA_PROVIDERS["grok"], "xai")
+        self.assertEqual(config.DEFAULT_LYRA_PROVIDERS["xai"], "xai")
+        agy = config.load()[1]["agy-test"]
+        self.assertEqual((agy["lyra_provider"], agy["profile_arg"], agy["profile_env"]),
+                         ("google", "--gemini-dir", None))
+
+        self.definition["providers"]["grok"] = {}
+        self.definition["sessions"][0]["provider"] = "grok"
+        self.save_config()
+        cfg = config.load()[1]["agy-test"]
+        self.assertEqual((cfg["provider"], cfg["lyra_provider"], cfg["profile_arg"], cfg["profile_env"]),
+                         ("grok", "xai", None, "GROK_HOME"))
+        self.assertEqual(cfg["argv"], [
+            "grok", "agent", "--no-leader", "--leader-socket",
+            str(self.state / "sessions" / "agy-test" / "leader.sock"), "stdio"])
+        self.assertIsNone(cfg["profile_dir"])
+
+        self.definition["providers"]["grok"] = {"command": ["grok", "agent", "stdio"]}
+        self.save_config()
+        cfg = config.load()[1]["agy-test"]
+        self.assertEqual(cfg["argv"], ["grok", "agent", "stdio"])
+
+        self.definition["providers"]["grok"]["lyra_provider"] = "custom"
+        self.definition["providers"]["grok"]["profile_arg"] = "--agent-profile"
+        self.definition["providers"]["grok"]["profile_env"] = None
+        self.save_config()
+        cfg = config.load()[1]["agy-test"]
+        self.assertEqual((cfg["lyra_provider"], cfg["profile_arg"], cfg["profile_env"]),
+                         ("custom", "--agent-profile", None))
+
+        self.definition["providers"]["xai"] = {"command": ["grok", "agent", "stdio"]}
+        self.definition["sessions"][0]["provider"] = "xai"
+        self.save_config()
+        cfg = config.load()[1]["agy-test"]
+        self.assertEqual((cfg["lyra_provider"], cfg["profile_arg"], cfg["profile_env"]),
+                         ("xai", None, "GROK_HOME"))
+
+        self.definition["providers"]["work-profile"] = {"command": ["agy", "acp"]}
+        self.definition["sessions"][0]["provider"] = "work-profile"
+        self.save_config()
+        cfg = config.load()[1]["agy-test"]
+        self.assertIsNone(cfg["lyra_provider"])
+        self.assertEqual(cfg["profile_arg"], "--gemini-dir")
+        self.assertIsNone(cfg["profile_env"])
+
+        self.definition["sessions"][0]["provider"] = "agy"
+        self.definition["providers"]["agy"]["profile_arg"] = None
+        self.save_config()
+        self.assertIsNone(config.load()[1]["agy-test"]["profile_arg"])
+        self.definition["providers"]["agy"]["profile_arg"] = "   "
+        self.save_config()
+        with self.assertRaisesRegex(ValueError, "profile_arg"):
+            config.load()
+        self.definition["providers"]["agy"]["profile_arg"] = "--gemini-dir=value"
+        self.definition["providers"]["agy"]["profile_env"] = None
+        self.save_config()
+        loaded = config.load()[1]["agy-test"]
+        self.assertEqual(loaded["profile_arg"], "--gemini-dir=value")
+        self.assertIsNone(loaded["profile_env"])
+        self.definition["providers"]["agy"]["profile_arg"] = None
+        for bad in ("", "   ", "bad\nflag", "GROK=HOME", 1):
+            self.definition["providers"]["agy"]["profile_env"] = bad
+            self.save_config()
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, "profile_env"):
+                    config.load()
+
+        entries = [
+            {"modelId": "grok-4.7", "name": "Grok 4.7", "_meta": {"reasoningEfforts": [
+                {"id": "xhigh"}, {"id": "high"}, {"id": "medium"}, {"id": "low"}]}},
+            {"modelId": "grok-4.7-build-fast", "name": "Ignored Fast Label", "_meta": {"reasoningEfforts": [
+                {"value": "low"}, {"value": "high"}]}},
+            {"modelId": "grok-4.6", "name": "Grok 4.6"},
+            {"modelId": "grok-4.5", "name": "Grok 4.5", "_meta": {"reasoningEfforts": [
+                {"id": "high", "value": "high"}, {"id": "medium"}, {"id": "low"}]}},
+        ]
+        options = [
+            {"id": "model", "category": "model", "type": "select", "currentValue": "grok-4.7", "options": [
+                {"value": "grok-4.7", "name": "Grok 4.7"},
+                {"value": "grok-4.7-build-fast", "name": "Grok 4.7 Fast"},
+                {"value": "grok-4.6", "name": "Grok 4.6"},
+                {"value": "grok-4.5", "name": "Grok 4.5"}]},
+            {"id": "reasoning_effort", "category": "thought_level", "type": "select", "currentValue": "high",
+             "options": [{"value": "xhigh", "name": "Extra"}, {"value": "high"}, {"value": "medium"}, {"value": "low"}]},
+        ]
+        choices = ModelChoices(entries, options)
+        self.assertEqual(choices.mode, "config_options")
+        rows = {row["id"]: row for row in choices.catalog("ignored")}
+        self.assertEqual(rows["grok-4.7"]["label"], "Grok 4.7")
+        self.assertEqual(rows["grok-4.7"]["efforts"], ["Low", "Medium", "High", "XHigh"])
+        self.assertEqual(rows["grok-4.7"]["default_effort"], "High")
+        updated_options = [dict(options[0]), dict(options[1], currentValue="low")]
+        updated_rows = {row["id"]: row for row in choices.catalog("ignored", updated_options)}
+        self.assertEqual(updated_rows["grok-4.7"]["default_effort"], "Low")
+        self.assertEqual(updated_rows["grok-4.5"]["efforts"], ["Low", "Medium", "High"])
+        stored = {row["id"]: row["default_effort"] for row in choices.catalog("ignored")}
+        self.assertEqual(stored["grok-4.7"], "High")
+        self.assertEqual(rows["grok-4.7-build-fast"]["label"], "Grok 4.7 Fast")
+        self.assertEqual(rows["grok-4.7-build-fast"]["efforts"], ["Low", "High"])
+        self.assertEqual(rows["grok-4.6"]["efforts"], ["Low", "Medium", "High", "XHigh"])
+        self.assertEqual(rows["grok-4.5"]["efforts"], ["Low", "Medium", "High"])
+        self.assertIsNone(rows["grok-4.5"]["default_effort"])
+        self.assertEqual(choices.selection("other"), ("grok-4.7", "High"))
+        self.assertEqual(choices.target_id("other"), "grok-4.7:high")
+        self.assertEqual(choices.resolve_steps("grok-4.6", "xhigh", "ignored"), (
+            "grok-4.6:xhigh",
+            [("model", "grok-4.6"), ("reasoning_effort", "xhigh")],
+            ("grok-4.6", "XHigh")))
+        self.assertEqual(choices.resolve_steps(None, "LOW", "grok-4.7"), (
+            "grok-4.7:low", [("reasoning_effort", "low")], ("grok-4.7", "Low")))
+        self.assertEqual(choices.resolve_steps("grok-4.7", "High", "grok-4.7")[1], [])
+        self.assertIsNone(choices.resolve_steps("grok-4.5", "XHigh", "grok-4.7"))
+        self.assertIsNone(choices.resolve_steps("grok-4.5", "xhigh", "grok-4.7"))
+        self.assertEqual(choices.resolve("grok-4.6", "low", "grok-4.7"), "grok-4.6:low")
+        preserved = choices.resolve_steps("grok-4.6", None, "grok-4.7")
+        self.assertEqual(preserved[0], "grok-4.6:high")
+        self.assertEqual(preserved[1], [("model", "grok-4.6"), ("reasoning_effort", "high")])
+        self.assertEqual(preserved[2], ("grok-4.6", "High"))
+        xhigh = [dict(options[0], currentValue="grok-4.7"), dict(options[1], currentValue="xhigh")]
+        shifted = choices.resolve_steps("grok-4.5", None, "grok-4.7", xhigh)
+        self.assertEqual(shifted[0], "grok-4.5:low")
+        self.assertEqual(shifted[1], [("model", "grok-4.5"), ("reasoning_effort", "low")])
+        self.assertEqual(shifted[2], ("grok-4.5", "Low"))
+        stale = [dict(options[0], currentValue="grok-4.5")]
+        kept = choices.resolve_steps("grok-4.7", "xhigh", "grok-4.5", stale)
+        self.assertEqual(kept[0], "grok-4.7:xhigh")
+        self.assertEqual(kept[1], [("model", "grok-4.7"), ("reasoning_effort", "xhigh")])
+        remembered = {row["id"]: row["efforts"] for row in choices.catalog("grok-4.7")}
+        self.assertEqual(remembered["grok-4.7"], ["Low", "Medium", "High", "XHigh"])
+        self.assertEqual(remembered["grok-4.5"], ["Low", "Medium", "High"])
+        self.assertEqual(remembered["grok-4.6"], ["Low", "Medium", "High", "XHigh"])
+
+        bare = [
+            {"id": "model", "type": "select", "category": "model", "currentValue": "grok-4.7",
+             "options": [{"value": "grok-4.7", "name": "Grok 4.7"}]},
+        ]
+        empty = ModelChoices([], bare)
+        self.assertEqual(empty.mode, "config_options")
+        self.assertEqual(empty.target_id(None), "grok-4.7")
+        self.assertEqual(empty.resolve_steps("grok-4.7", None, None), ("grok-4.7", [], ("grok-4.7", None)))
+        self.assertIsNone(empty.resolve_steps("grok-4.7", "High", None))
+        plain = [{"modelId": "grok-4.7", "name": "Grok 4.7"}]
+        model_only = [{"id": "model", "category": "model", "type": "select", "currentValue": "grok-4.7",
+                       "options": [{"value": "grok-4.7", "name": "Grok 4.7"}]}]
+        effort_only = [{"id": "thought_level", "category": "thought_level", "type": "select",
+                        "currentValue": "high", "options": [{"value": "high"}]}]
+        self.assertEqual(ModelChoices(plain, model_only).mode, "config_options")
+        effort_choices = ModelChoices(plain, effort_only)
+        self.assertEqual(effort_choices.mode, "set_model")
+        self.assertEqual(effort_choices.target_id("grok-4.7"), "grok-4.7")
+        self.assertEqual(effort_choices.resolve_steps("grok-4.7", None, "grok-4.7"),
+                         ("grok-4.7", [], ("grok-4.7", None)))
+
+        agy_entries = [
+            {"modelId": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)"},
+            {"modelId": "gemini-4-neon-medium", "name": "Gemini 4 Neon (Medium)"},
+            {"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
+            {"modelId": "gemini-4-neon-xhigh", "name": "Gemini 4 Neon (XHigh)"},
+            {"modelId": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"},
+        ]
+        agy_options = [
+            {"id": "model", "category": "model", "type": "select", "currentValue": "gemini-4-neon", "options": [
+                {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                {"value": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"}]},
+            {"id": "thought_level", "category": "thought_level", "type": "select", "currentValue": "high",
+             "options": [{"value": "low"}, {"value": "medium"}, {"value": "high"}, {"value": "xhigh"}]},
+        ]
+        alone = ModelChoices(agy_entries)
+        both = ModelChoices(agy_entries, agy_options)
+        self.assertEqual(both.mode, "set_model")
+        self.assertEqual(both.selection("gemini-4-neon-high"), ("Gemini 4 Neon", "High"))
+        self.assertEqual(both.selection("gemini-pro-orchestrator-neon"),
+                         ("gemini-pro-orchestrator-neon", None))
+        for current in ("gemini-4-neon-high", "gemini-pro-orchestrator-neon"):
+            self.assertEqual(both.selection(current), alone.selection(current))
+            self.assertEqual(json.dumps(both.catalog(current)), json.dumps(alone.catalog(current)))
+            self.assertEqual(both.target_id(current), alone.target_id(current))
+        self.assertEqual(both.resolve("Gemini 4 Neon", "XHigh", "gemini-pro-orchestrator-neon"),
+                         "gemini-4-neon-xhigh")
+        self.assertEqual(both.resolve("Gemini 4 Neon", "XHigh", "gemini-pro-orchestrator-neon"),
+                         alone.resolve("Gemini 4 Neon", "XHigh", "gemini-pro-orchestrator-neon"))
+        self.assertEqual(ModelChoices(agy_entries, []).mode, "set_model")
+        self.assertEqual(ModelChoices(agy_entries, [{"id": "fast", "type": "boolean"}]).mode, "set_model")
 
     def test_provider_alias_keeps_local_session_identity(self):
         provider = self.definition["providers"].pop("agy")
@@ -575,10 +768,10 @@ class Loopback(Isolated, fixture.ServerCase):
                 ("mixed marker", [text("First<no-re"), text("ply> line.\n<no-reply>Second.")], "First line.\nSecond."),
                 ("marker in earlier step", [text("<no-reply>"), call, done, text("Result.")], "Result."),
                 ("two markers", [text("<no-reply><no-reply>")], NO_TEXT),
-                ("cancel overrides marker", [text("<no-reply>"), {"stop": "cancelled"}], "Stopped on request."),
+                ("provider cancel keeps no-reply marker", [text("<no-reply>"), {"stop": "cancelled"}], None),
                 ("silent denial", [denied], reason),
                 ("narrated denial", [text("Checking."), call, denied, plan, text("  ")], "Checking.\n" + reason),
-                ("answered denial", [denied, text("I can explain.")], "I can explain."),
+                ("answered denial", [denied, text("I can explain.")], reason),
                 ("final only", [text("Checking."), call, done, text("All "), text("done.")], "All done."),
                 ("trailing steps", [text("First"), call, text("Most recent."), done, plan], "Most recent.\n" + ended),
                 ("request limit", [text("Partial"), {"stop": "max_turn_requests"}], "Partial\n" + ended)]:
@@ -586,7 +779,13 @@ class Loopback(Isolated, fixture.ServerCase):
                 self.fake(steps)
                 message = self.send(label)
                 self.cli("run", "--once")
-                self.assertEqual(self.answers(message), [expected])
+                if expected is None:
+                    self.assertEqual(self.answers(message), [])
+                    record = store.ledger_get(self.h, message["id"])
+                    self.assertEqual(record["outcome"], "no_reply")
+                    self.assertNotIn("Stopped on request.", self.answers(message))
+                else:
+                    self.assertEqual(self.answers(message), [expected])
 
     def test_control_marker_preserves_permission_denial(self):
         def text(value):
@@ -603,12 +802,10 @@ class Loopback(Isolated, fixture.ServerCase):
                 ("denied whole marker", [denied, text("<no-reply>")], [reason]),
                 ("denied marker before plan", [denied, *marker, plan], [reason]),
                 ("denied after narration", [text("Checking."), denied, *marker], ["Checking.\n" + reason]),
-                ("real explanation", [denied, text("I can explain.")], ["I can explain."]),
-                ("mixed explanation", [denied, *marker, text("I can explain.")], [" \n\tI can explain."]),
-                ("explanation before trailing step", [denied, text("Access was denied."), plan],
-                 ["Access was denied.\nEnded after a tool step, without a final answer."]),
-                ("later marker after explanation", [denied, text("Access was denied."), plan, *marker],
-                 ["Access was denied.\n" + reason]),
+                ("real explanation", [denied, text("I can explain.")], [reason]),
+                ("mixed explanation", [denied, *marker, text("I can explain.")], [reason]),
+                ("explanation before trailing step", [denied, text("Access was denied."), plan], [reason]),
+                ("later marker after explanation", [denied, text("Access was denied."), plan, *marker], [reason]),
                 ("plain split marker", marker, [])]:
             with self.subTest(label=label):
                 self.fake(steps)
@@ -1592,6 +1789,302 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual([text.split("--- Message body ---\n", 1)[1].rsplit("\n--- End message body ", 1)[0]
                           for text in prompts], ["crash", "next"])
         self.assertTrue(any(m.get("method") == "session/load" for m in trace))
+
+    def test_unattested_deny_never_prompts(self):
+        self.definition["permission_policy"] = "deny_all"
+        self.save_config()
+        msg = self.send("do not run tools")
+        self.cli("run", "--once")
+        self.assertEqual(self.answers(msg), [guest_denial("deny_all")])
+        self.assertEqual(self.prompt_count(), 0)
+        self.assertEqual(store.ledger_get(self.h, msg["id"])["state"], "acked")
+
+    def test_allow_all_still_prompts(self):
+        self.definition["permission_policy"] = "allow_all"
+        self.save_config()
+        msg = self.send("go")
+        self.cli("run", "--once")
+        self.assertEqual(self.answers(msg), ["hello world"])
+        self.assertEqual(self.prompt_count(), 1)
+
+    def test_enforced_deny_still_prompts(self):
+        self.definition["permission_policy"] = "deny_all"
+        self.definition["providers"]["agy"]["enforces_read_permission"] = True
+        self.save_config()
+        self.fake([
+            {"permission": {"toolCall": {"toolCallId": "read-1", "kind": "read"},
+                            "options": [{"kind": "reject_once", "optionId": "no"},
+                                        {"kind": "allow_once", "optionId": "yes"}]}},
+            {"update": {"sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "read ok"}}}])
+        msg = self.send("read please")
+        self.cli("run", "--once")
+        self.assertEqual(self.prompt_count(), 1)
+        self.assertEqual(self.answers(msg), [
+            "Stopped: this host's no-tools setting doesn't allow that tool action. "
+            "Ask the host owner for more access, or ask again without that step."])
+
+    def test_child_env_strips_grok_ids_and_keeps_agy_gemini_dir(self):
+        grok_home = self.root / "grok-home"
+        command = self.definition["providers"]["agy"]["command"]
+        self.definition["providers"]["grok"] = {
+            "command": command, "profile_dir": str(grok_home),
+            "env": {"GROK_HOME": "from-config", "GROK_SESSION_ID": "cfg-sid",
+                    "Grok_Agent": "cfg-agent", "grok_session_id": "cfg-lower-sid"}}
+        self.definition["sessions"][0]["provider"] = "grok"
+        self.save_config()
+
+        async def verify_grok():
+            parent = {"GROK_SESSION_ID": "sid", "GROK_AGENT": "agent",
+                      "grok_agent": "lower-agent", "GROK_HOME": "parent-grok-home"}
+            with patch.dict(os.environ, parent, clear=False):
+                configured = self.session()
+            lowered = {key.upper() for key in configured.adapter.env}
+            self.assertNotIn("GROK_SESSION_ID", lowered)
+            self.assertNotIn("GROK_AGENT", lowered)
+            self.assertEqual(configured.adapter.env["GROK_HOME"], "from-config")
+            self.definition["providers"]["grok"].pop("env")
+            self.save_config()
+            with patch.dict(os.environ, parent, clear=False):
+                worker = self.session()
+            self.assertEqual(worker.adapter.env["GROK_HOME"], str(grok_home))
+            self.assertNotEqual(worker.adapter.env["GROK_HOME"], "parent-grok-home")
+            lowered = {key.upper() for key in worker.adapter.env}
+            self.assertNotIn("GROK_SESSION_ID", lowered)
+            self.assertNotIn("GROK_AGENT", lowered)
+            await worker.connect()
+            try:
+                command = worker.adapter._launch[0]
+                self.assertNotIn("--gemini-dir", command)
+                self.assertNotIn(str(grok_home), command)
+                self.assertNotIn("authenticate", [json.loads(line).get("method")
+                                                  for line in self.trace.read_text(encoding="utf-8").splitlines()])
+            finally:
+                await worker.adapter.close()
+        asyncio.run(verify_grok())
+
+        self.definition["sessions"][0]["provider"] = "agy"
+        self.save_config()
+
+        async def verify_agy():
+            agy = self.session()
+            await agy.connect()
+            try:
+                self.assertIn("--gemini-dir", agy.adapter._launch[0])
+            finally:
+                await agy.adapter.close()
+        asyncio.run(verify_agy())
+
+    def test_absent_model_id_keeps_option_target(self):
+        self.fake([], session={
+            "models": {},
+            "configOptions": [
+                {"id": "model", "type": "select", "category": "model", "currentValue": "grok-4.7",
+                 "options": [{"value": "grok-4.7", "name": "Grok 4.7"}]},
+            ],
+        })
+
+        async def verify():
+            worker = self.session()
+            await worker.connect()
+            try:
+                seen = []
+                original = worker.models.after_checkin
+
+                def capture(client, response, busy, sent_catalog, reported=None, **kwargs):
+                    seen.append(reported)
+                    return original(client, response, busy, sent_catalog, reported, **kwargs)
+
+                with patch.object(worker.models, "after_checkin", side_effect=capture):
+                    await worker.beat(False)
+                    self.assertEqual(seen[-1]["target_id"], "grok-4.7")
+                    self.assertTrue(seen[-1]["attached"])
+                    self.assertIsNone(worker.adapter.models.get("currentModelId"))
+                await worker.adapter.close()
+                with patch.object(worker.models, "after_checkin", side_effect=capture):
+                    await worker.beat(False)
+                self.assertIsNone(seen[-1]["target_id"])
+                self.assertFalse(seen[-1]["attached"])
+            finally:
+                await worker.adapter.close()
+
+        asyncio.run(verify())
+
+    def test_grok_config_options_switch_usage_and_permission_endings(self):
+        entries = [
+            {"modelId": "grok-4.7", "name": "Grok 4.7", "_meta": {
+                "totalContextTokens": 256000, "reasoningEfforts": [{"id": "xhigh"}, {"id": "high"}, {"id": "low"}]}},
+            {"modelId": "grok-4.5", "name": "Grok 4.5", "_meta": {
+                "totalContextTokens": 128000, "reasoningEfforts": [{"id": "high"}, {"id": "low"}]}},
+        ]
+        options = [
+            {"id": "model", "category": "model", "type": "select", "currentValue": "grok-4.7", "options": [
+                {"value": "grok-4.7", "name": "Grok 4.7"}, {"value": "grok-4.5", "name": "Grok 4.5"}]},
+            {"id": "reasoning_effort", "category": "thought_level", "type": "select", "currentValue": "high",
+             "options": [{"value": "xhigh"}, {"value": "high"}, {"value": "low"}]},
+        ]
+        self.fake([], session={"models": {"currentModelId": "grok-4.7", "availableModels": entries},
+                               "configOptions": options})
+
+        async def verify():
+            worker = self.session()
+            await worker.connect()
+            try:
+                self.assertEqual(worker.choices.mode, "config_options")
+                self.assertEqual(await worker.apply_model("grok-4.5", "XHigh"), {"ok": False, "error": "unsupported"})
+                applied = await worker.apply_model("grok-4.5", "Low")
+                self.assertEqual(applied, {"ok": True, "model": "grok-4.5", "effort": "Low"})
+            finally:
+                await worker.adapter.close()
+            self.fake([
+                {"permission": {"toolCall": {"toolCallId": "exec-1", "kind": "execute"},
+                                "options": [{"kind": "reject_once", "optionId": "no"},
+                                            {"kind": "allow_once", "optionId": "yes"}]}},
+                {"stop": "cancelled"},
+            ], session={"models": {"currentModelId": "grok-4.5", "availableModels": entries},
+                        "configOptions": [dict(options[0], currentValue="grok-4.5"),
+                                          dict(options[1], currentValue="low")]})
+            worker.state_path.unlink()
+            await worker.open_adapter()
+            denial = self.send("denied command")
+            self.assertTrue(await worker.step(once=True))
+            self.assertEqual(self.answers(denial), [
+                "Stopped: this host's read-only setting doesn't allow running commands. "
+                "Ask the host owner for more access, or ask again without that step."])
+            await worker.adapter.close()
+            self.fake([
+                {"update": {"sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "measured"}}},
+            ], promptMeta={"usage": {"totalTokens": 2560, "cachedReadTokens": 100}, "totalTokens": 9},
+               session={"models": {"currentModelId": "grok-4.5", "availableModels": entries},
+                        "configOptions": [dict(options[0], currentValue="grok-4.5"),
+                                          dict(options[1], currentValue="low")]})
+            worker.state_path.unlink()
+            await worker.open_adapter()
+            measured = self.send("measure")
+            self.assertTrue(await worker.step(once=True))
+            self.assertEqual(self.answers(measured), ["measured"])
+            self.assertEqual(worker.presence(True, False)["status"].get("context_pct"), 2)
+            await worker.adapter.close()
+
+        asyncio.run(verify())
+        trace = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines()]
+        values = [row["params"]["value"] for row in trace if row.get("method") == "session/set_config_option"]
+        self.assertEqual(values, ["grok-4.5", "low"])
+        self.assertTrue(all(isinstance(value, str) for value in values))
+        methods = [row.get("method") for row in trace]
+        self.assertNotIn("session/set_model", methods)
+        self.assertNotIn("authenticate", methods)
+
+    def test_config_option_timeout_reconciles_to_the_replacement_target(self):
+        entries = [
+            {"modelId": "grok-4.7", "name": "Grok 4.7", "_meta": {"reasoningEfforts": [{"id": "high"}, {"id": "low"}]}},
+            {"modelId": "grok-4.5", "name": "Grok 4.5", "_meta": {"reasoningEfforts": [{"id": "high"}, {"id": "low"}]}},
+        ]
+        options = [
+            {"id": "model", "category": "model", "type": "select", "currentValue": "grok-4.7", "options": [
+                {"value": "grok-4.7"}, {"value": "grok-4.5"}]},
+            {"id": "reasoning_effort", "category": "thought_level", "type": "select", "currentValue": "high",
+             "options": [{"value": "high"}, {"value": "low"}]},
+        ]
+        self.fake([], session={"models": {"currentModelId": "grok-4.7", "availableModels": entries},
+                               "configOptions": options})
+        target = [
+            dict(options[0], currentValue="grok-4.5"),
+            dict(options[1], currentValue="low"),
+        ]
+
+        async def verify():
+            worker = self.session()
+            await worker.connect()
+            try:
+                original = worker.adapter.set_config_option
+                calls = {"n": 0}
+
+                async def flaky(config_id, value):
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        self.fake([], session={"models": {"currentModelId": "grok-4.5", "availableModels": entries},
+                                               "configOptions": target})
+                        raise TimeoutError()
+                    return await original(config_id, value)
+
+                with patch.object(worker.adapter, "set_config_option", side_effect=flaky):
+                    applied = await worker.apply_model("grok-4.5", "Low")
+                self.assertEqual(applied, {"ok": True, "model": "grok-4.5", "effort": "Low"})
+                self.assertEqual(calls["n"], 1)
+                self.assertEqual(worker.choices.target_id("grok-4.5", worker.adapter.config_options), "grok-4.5:low")
+            finally:
+                await worker.adapter.close()
+        asyncio.run(verify())
+
+    def test_unapplied_config_option_switch_reports_mismatch(self):
+        entries = [
+            {"modelId": "alpha", "name": "Alpha", "_meta": {"reasoningEfforts": [{"id": "high"}, {"id": "low"}]}},
+            {"modelId": "beta", "name": "Beta", "_meta": {"reasoningEfforts": [{"id": "high"}, {"id": "low"}]}},
+        ]
+        options = [
+            {"id": "model", "category": "model", "type": "select", "currentValue": "alpha", "options": [
+                {"value": "alpha", "name": "Alpha"}, {"value": "beta", "name": "Beta"}]},
+            {"id": "reasoning_effort", "category": "thought_level", "type": "select", "currentValue": "high",
+             "options": [{"value": "high"}, {"value": "low"}]},
+        ]
+        self.fake([], ignore_config_option=True,
+                  session={"models": {"currentModelId": "alpha", "availableModels": entries},
+                           "configOptions": options})
+
+        async def verify():
+            worker = self.session()
+            await worker.connect()
+            try:
+                switched = await worker.apply_model("beta", None)
+                self.assertFalse(switched["ok"])
+                self.assertIn("mismatch", switched["error"])
+                self.assertEqual(worker.choices.selection(
+                    worker.adapter.models.get("currentModelId"), worker.adapter.config_options), ("alpha", "High"))
+                effort_only = await worker.apply_model("alpha", "Low")
+                self.assertFalse(effort_only["ok"])
+                self.assertIn("mismatch", effort_only["error"])
+                self.assertEqual(worker.choices.selection(
+                    worker.adapter.models.get("currentModelId"), worker.adapter.config_options), ("alpha", "High"))
+                with patch.object(worker.adapter, "set_config_option", return_value={}):
+                    empty_ack = await worker.apply_model("beta", "Low")
+                self.assertFalse(empty_ack["ok"])
+                self.assertIn("mismatch", empty_ack["error"])
+            finally:
+                await worker.adapter.close()
+        asyncio.run(verify())
+
+    def test_leader_socket_expansion_isolates_two_handles(self):
+        other = self.join_sibling()
+        base_command = list(self.definition["providers"]["agy"]["command"])
+        self.definition["providers"]["grok"] = {
+            "command": base_command + ["--leader-socket", "{session_dir}/leader.sock"]}
+        self.definition["sessions"][0]["provider"] = "grok"
+        self.definition["sessions"][1]["provider"] = "grok"
+        self.definition["sessions"][1]["args"] = ["--leader-socket={session_dir}/custom.sock"]
+        self.save_config()
+
+        async def verify():
+            sessions = config.load()[1]
+            first = Session(sessions[self.h], asyncio.Event())
+            second = Session(sessions[other], asyncio.Event())
+            await first.connect()
+            await second.connect()
+            try:
+                cmd_a = first.adapter._launch[0]
+                cmd_b = second.adapter._launch[0]
+                sock_a = cmd_a[cmd_a.index("--leader-socket") + 1]
+                sock_b = cmd_b[cmd_b.index("--leader-socket") + 1]
+                self.assertEqual(sock_a, str(self.state / "sessions" / self.h / "leader.sock"))
+                self.assertEqual(sock_b, str(self.state / "sessions" / other / "leader.sock"))
+                self.assertNotEqual(sock_a, sock_b)
+                self.assertIn(f"--leader-socket={self.state / 'sessions' / other}/custom.sock", cmd_b)
+                self.assertNotIn("{session_dir}", " ".join(cmd_a + cmd_b))
+            finally:
+                await first.adapter.close()
+                await second.adapter.close()
+        asyncio.run(verify())
 
 if __name__ == "__main__":
     unittest.main()

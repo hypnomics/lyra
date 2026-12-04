@@ -86,6 +86,60 @@ class FilterTests(IsolatedHome, unittest.TestCase):
       self.skipTest('symlink creation unavailable')
     self.assertEqual(relative_target('linked/outside', self.workspace), '<outside workspace>')
 
+  def test_grok_tool_kind_and_raw_input_path(self):
+    meta = {'_meta': {'x.ai/tool': {'kind': 'execute', 'name': 'run_terminal_command'}}}
+    call = {'sessionUpdate': 'tool_call', 'toolCallId': 't', 'title': 'run_terminal_command',
+            'rawInput': {'command': 'git status --secret', 'description': 'secret'}, **meta}
+    event, = normalize(call, self.workspace)
+    self.assertEqual((event['tool_kind'], event['program']), ('execute', 'git'))
+    self.assertNotIn('secret', str(event))
+    agy_read, = normalize(
+        {'sessionUpdate': 'tool_call', 'toolCallId': 't', 'kind': 'read',
+         'locations': [{'path': 'src/book.py'}]}, self.workspace)
+    self.assertEqual((agy_read['tool_kind'], agy_read['target']), ('read', 'src/book.py'))
+    self.assertNotIn('program', agy_read)
+    shadowed, = normalize(
+        {'sessionUpdate': 'tool_call', 'toolCallId': 't', 'kind': 'other',
+         'rawInput': {'command': 'git diff --secret'}, **meta}, self.workspace)
+    self.assertEqual((shadowed['tool_kind'], shadowed['program']), ('execute', 'git'))
+    self.assertNotIn('secret', str(shadowed))
+    kept, = normalize(
+        {'sessionUpdate': 'tool_call', 'toolCallId': 't', 'kind': 'read',
+         'locations': [{'path': 'src/book.py'}],
+         'rawInput': {'path': 'other.txt'}}, self.workspace)
+    self.assertEqual((kept['tool_kind'], kept['target']), ('read', 'src/book.py'))
+    for key in ('path', 'file_path', 'filePath', 'target_file', 'filename'):
+      with self.subTest(key=key):
+        event, = normalize(
+            {'sessionUpdate': 'tool_call', 'toolCallId': 't', 'locations': [{}],
+             'rawInput': {key: 'src/book.py', 'command': 'rm secret'},
+             '_meta': {'x.ai/tool': {'kind': 'edit'}}}, self.workspace)
+        self.assertEqual((event['tool_kind'], event['target']), ('edit', 'src/book.py'))
+        self.assertNotIn('secret', str(event))
+    preferred, = normalize(
+        {'sessionUpdate': 'tool_call', 'toolCallId': 't', 'kind': 'delete', 'locations': [],
+         'rawInput': {'filename': 'other.txt', 'path': 'src/book.py'}}, self.workspace)
+    self.assertEqual(preferred['target'], 'src/book.py')
+    outside = str(self.home / 'secret.txt')
+    hidden, = normalize(
+        {'sessionUpdate': 'tool_call', 'toolCallId': 't', 'kind': 'move', 'locations': [{'path': ''}],
+         'rawInput': {'file_path': outside, 'command': 'mv secret'}}, self.workspace)
+    self.assertEqual(hidden['target'], '<outside workspace>')
+    self.assertNotIn('secret', str(hidden))
+    self.assertNotIn(str(self.home), str(hidden))
+    tagged, = normalize(
+        {'sessionUpdate': 'tool_call', 'toolCallId': 't', 'kind': 'read',
+         'rawInput': {'path': 'secret-token.txt'}}, self.workspace,
+        hide_tag=lambda text: text.replace('secret-token', 'HIDDEN'))
+    self.assertEqual(tagged['target'], 'HIDDEN.txt')
+    unknown, = normalize(
+        {'sessionUpdate': 'tool_call', 'toolCallId': 't',
+         '_meta': {'x.ai/tool': {'kind': 'shell'}},
+         'rawInput': {'path': 'src/book.py', 'command': 'secret'}}, self.workspace)
+    self.assertEqual(unknown['tool_kind'], 'other')
+    self.assertFalse(unknown['target'])
+    self.assertNotIn('secret', str(unknown))
+
   def test_normalization_and_privacy(self):
     now = [0]
     summary = Summary(clock=lambda: now[0])
@@ -564,8 +618,9 @@ class FilterTests(IsolatedHome, unittest.TestCase):
     self.assertEqual(bullets[-1]['text'], 'Edited')
     s.consume({'kind': 'message.final', 'text': 'answer'})
     self.assertEqual(s.reply, 'answer')
-    s.consume({'kind': 'turn.finished', 'stop_reason': 'refusal'})
-    self.assertIn('declined', s.reply)
+    s.consume({'kind': 'turn.finished', 'stop_reason': 'refusal', 'local_cancel': False})
+    self.assertEqual(s.reply, 'answer')
+    s.consume({'kind': 'turn.started'})
     s.consume({'kind': 'error', 'error_kind': 'raw-secret'})
     self.assertNotIn('raw-secret', s.reply)
 
@@ -606,7 +661,8 @@ class AdapterTests(IsolatedHome, unittest.IsolatedAsyncioTestCase):
     self.assertEqual(client.modes['currentModeId'], 'ask')
     self.assertEqual((await client.prompt('question'))['stopReason'], 'end_turn')
     self.assertEqual(client.unknown_updates['future_kind'], 1)
-    self.assertEqual(self.events[-1], {'kind': 'turn.finished', 'stop_reason': 'end_turn', 'usage': {'used': 2, 'size': 100}})
+    self.assertEqual(self.events[-1], {'kind': 'turn.finished', 'stop_reason': 'end_turn', 'usage': {'used': 2, 'size': 100},
+                                       'local_cancel': False})
     self.assertEqual(self.events[-2], {'kind': 'message.final', 'text': 'Hi 世界'})
     await client.set_model('m')
     msgs = self.messages()
@@ -657,9 +713,14 @@ class AdapterTests(IsolatedHome, unittest.IsolatedAsyncioTestCase):
 
   async def test_refusal_and_crash(self):
     client = await self.start({'steps': [{'update': {'sessionUpdate': 'agent_message_chunk',
-                               'content': {'type': 'text', 'text': 'do not forward'}}}, {'stop': 'refusal'}]})
+                               'content': {'type': 'text', 'text': 'keep this answer'}}}, {'stop': 'refusal'}]})
     await client.prompt('question')
-    self.assertNotIn('do not forward', self.events[-2]['text'])
+    self.assertEqual(self.events[-2]['text'], 'keep this answer')
+    self.assertEqual(self._summary_reply(), 'keep this answer')
+    await client.close()
+    client = await self.start({'steps': [{'stop': 'refusal'}]})
+    await client.prompt('empty refusal')
+    self.assertEqual(self._summary_reply(), 'The turn produced no text.')
     await client.close()
     client = await self.start({'steps': [{'crash': True}]})
     with self.assertRaisesRegex(TransportError, 'agent_exited'):
@@ -798,12 +859,142 @@ sys.stdin.buffer.read()
                       if m.get('method') == 'session/prompt'], ['first', 'second'])
     self.assertIn('session/load', [m.get('method') for m in self.messages()])
 
-  async def test_cancelled_turn_never_publishes_partial_text(self):
+  def _summary_reply(self):
+    summary = Summary()
+    for event in self.events:
+      summary.consume(event)
+    return summary.reply
+
+  async def test_provider_cancel_keeps_the_answer(self):
     client = await self.start({'steps': [
       {'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'unfinished'}}},
       {'stop': 'cancelled'}]})
     await client.prompt('first')
-    self.assertEqual(self.events[-2], {'kind': 'message.final', 'text': 'Stopped on request.'})
+    self.assertEqual(self.events[-2], {'kind': 'message.final', 'text': 'unfinished'})
+    self.assertEqual(self.events[-1]['stop_reason'], 'cancelled')
+    self.assertIs(self.events[-1]['local_cancel'], False)
+    self.assertEqual(self._summary_reply(), 'unfinished')
+    self.assertNotIn('Stopped on request.', [event.get('text') for event in self.events])
+
+  async def test_provider_cancel_without_text_uses_section_13_3_fallback(self):
+    client = await self.start({'steps': [{'stop': 'cancelled'}]})
+    await client.prompt('first')
+    self.assertIs(self.events[-1]['local_cancel'], False)
+    self.assertEqual(self._summary_reply(), 'The turn produced no text.')
+
+  async def test_permission_denial_survives_provider_cancel_and_end_turn(self):
+    denial = ("Stopped: this host's read-only setting doesn't allow running commands. "
+              "Ask the host owner for more access, or ask again without that step.")
+    step_end = 'Ended after a tool step, without a final answer.'
+    permission = {'toolCall': {'toolCallId': 'exec-1', 'kind': 'execute'},
+                  'options': [{'kind': 'reject_once', 'optionId': 'no'},
+                              {'kind': 'allow_once', 'optionId': 'yes'}]}
+    chunk = lambda text: {'update': {'sessionUpdate': 'agent_message_chunk',
+                                     'content': {'type': 'text', 'text': text}}}
+    for reason in ('end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled'):
+      for denied in (False, True):
+        for trailing in (None, 'trailing answer'):
+          with self.subTest(reason=reason, denied=denied, trailing=trailing):
+            steps = []
+            if denied:
+              steps.append({'permission': permission})
+            if trailing is not None:
+              steps.append(chunk(trailing))
+            steps.append({'stop': reason})
+            client = await self.start({'steps': steps})
+            await client.prompt('matrix')
+            if denied:
+              expected = denial
+            elif trailing is not None:
+              expected = trailing + '\n' + step_end if reason == 'max_turn_requests' else trailing
+            else:
+              expected = 'The turn produced no text.'
+            self.assertEqual(self._summary_reply(), expected)
+            self.assertNotIn('Stopped on request.', [event.get('text') for event in self.events])
+            await client.close()
+
+  async def test_local_cancel_beats_recorded_denial_and_trailing_text(self):
+    permission = {'toolCall': {'toolCallId': 'exec-1', 'kind': 'execute'},
+                  'options': [{'kind': 'reject_once', 'optionId': 'no'},
+                              {'kind': 'allow_once', 'optionId': 'yes'}]}
+    client = await self.start({'steps': [
+      {'permission': permission},
+      {'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'after denial'}}},
+      {'wait_cancel': True}]})
+    turn = asyncio.create_task(client.prompt('cancel-after-denial'))
+    try:
+      async def wait_for_denied_chunk():
+        while not (any(e['kind'] == 'approval.decided' and e.get('denied') for e in self.events)
+                   and any(e['kind'] == 'message.delta' for e in self.events)):
+          await asyncio.sleep(.01)
+      await asyncio.wait_for(wait_for_denied_chunk(), 4)
+      await asyncio.wait_for(client.cancel(), 4)
+      self.assertEqual((await asyncio.wait_for(turn, 4))['stopReason'], 'cancelled')
+      self.assertIs(self.events[-1]['local_cancel'], True)
+      self.assertEqual(self._summary_reply(), 'Stopped on request.')
+    finally:
+      if not turn.done():
+        turn.cancel()
+      await asyncio.gather(turn, return_exceptions=True)
+
+  async def test_usage_fallback_uses_total_tokens_over_context_window(self):
+    client = await self.start({
+      'promptMeta': {'usage': {'totalTokens': 1280, 'cachedReadTokens': 9000}, 'totalTokens': 5},
+      'steps': [{'stop': 'end_turn'}],
+      'session': {'models': {'currentModelId': 'grok-4.7', 'availableModels': [
+        {'modelId': 'grok-4.7', 'name': 'Grok 4.7', '_meta': {'totalContextTokens': 256000}}]}}})
+    await client.prompt('measure')
+    usage = [event for event in self.events if event['kind'] == 'usage']
+    self.assertEqual(usage, [{'kind': 'usage', 'usage': {'used': 1280, 'size': 256000}}])
+    self.assertEqual(self.events[-1]['usage'], {'used': 1280, 'size': 256000})
+
+  async def test_usage_update_beats_prompt_meta(self):
+    client = await self.start({
+      'promptMeta': {'usage': {'totalTokens': 1280}},
+      'steps': [{'update': {'sessionUpdate': 'usage_update', 'used': 2, 'size': 100}}, {'stop': 'end_turn'}],
+      'session': {'models': {'currentModelId': 'grok-4.7', 'availableModels': [
+        {'modelId': 'grok-4.7', 'name': 'Grok 4.7', '_meta': {'totalContextTokens': 256000}}]}}})
+    await client.prompt('measure')
+    self.assertEqual(self.events[-1]['usage'], {'used': 2, 'size': 100})
+
+  async def test_config_option_update_is_idle_and_value_is_a_bare_string(self):
+    options = [
+      {'id': 'model', 'category': 'model', 'type': 'select', 'currentValue': 'grok-4.7', 'options': [
+        {'value': 'grok-4.7'}, {'value': 'grok-4.5'}]},
+      {'id': 'reasoning_effort', 'category': 'thought_level', 'type': 'select', 'currentValue': 'high',
+       'options': [{'value': 'high'}, {'value': 'low'}]}]
+    client = await self.start({'session': {
+      'configOptions': options,
+      'models': {'currentModelId': 'grok-4.7', 'availableModels': [
+        {'modelId': 'grok-4.7', 'name': 'Grok 4.7'}, {'modelId': 'grok-4.5', 'name': 'Grok 4.5'}]}}})
+    self.assertTrue(client.can_set_model)
+    self.assertIn('--gemini-dir', client._launch[0])
+    client._notification('session/update', {'sessionId': client.session_id, 'update': {
+      'sessionUpdate': 'config_option_update', 'configOptions': [
+        dict(options[0], currentValue='grok-4.5'), options[1]]}})
+    self.assertEqual(client.config_options[0]['currentValue'], 'grok-4.5')
+    self.assertIsNone(client.last_update)
+    self.assertEqual([event['kind'] for event in self.events], ['session.opened'])
+    await client.set_config_option('reasoning_effort', 'low')
+    await client.set_config_option('model', 'grok-4.5')
+    sent = [message for message in self.messages() if message.get('method') == 'session/set_config_option']
+    self.assertEqual([message['params']['value'] for message in sent], ['low', 'grok-4.5'])
+    self.assertTrue(all(isinstance(message['params']['value'], str) for message in sent))
+    self.assertEqual(client.models['currentModelId'], 'grok-4.5')
+    self.assertIsNone(client.last_update)
+    self.assertNotIn('authenticate', [message.get('method') for message in self.messages()])
+
+  async def test_profile_arg_is_omitted_when_unset(self):
+    self.events = []
+    spec = self.home / 'script.json'
+    spec.write_text('{}', encoding='utf-8')
+    client = AcpSession(self.workspace, self.events.append)
+    argv = [sys.executable, '-B', str(FAKE), '--script', str(spec)]
+    self.addAsyncCleanup(client.close)
+    await client.open(argv, log_path=self.home / 'state' / 'child.log',
+                      profile_dir=self.home / 'unused-profile', profile_arg=None)
+    self.assertNotIn('--gemini-dir', client._launch[0])
+    self.assertFalse((self.home / 'unused-profile').exists())
 
   async def test_wrong_protocol(self):
     with self.assertRaisesRegex(TransportError, 'unsupported_protocol'):
