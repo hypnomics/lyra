@@ -1184,12 +1184,13 @@ class Loopback(Isolated, fixture.ServerCase):
         async def verify():
             worker = self.session()
             published = []
-            announce = worker.client.model_catalog
-            def track(catalog):
-                result = announce(catalog)
-                published.append([m["id"] for m in catalog["models"]])
+            checkin = worker.client.checkin
+            def track(payload):
+                result = checkin(payload)
+                if "model_catalog" in payload:
+                    published.append([m["id"] for m in payload["model_catalog"]["models"]])
                 return result
-            with patch.object(worker.client, "model_catalog", side_effect=track):
+            with patch.object(worker.client, "checkin", side_effect=track):
                 task = asyncio.create_task(worker.run())
                 try:
                     async def wait_for_count(count):

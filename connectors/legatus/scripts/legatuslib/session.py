@@ -300,9 +300,6 @@ class Session:
                                 self.ca_bundle, self.capabilities)
         await self.open_adapter()
         self.models = model_adapter.ModelControl(self.handle, {}, discover=self.catalog, apply=self.switch)
-        await asyncio.to_thread(self.client.model_catalog, self.models.pending)
-        self.models.sent, self.models.pending = self.models.pending, None
-        self.catalog_connection = self.adapter.connection
         await self.beat(False)
         self.save(phase="idle", message_id=None, last_error=recovery_error)
 
@@ -320,10 +317,10 @@ class Session:
         live = conn if conn is not None and not conn.closed else None
         if live is not self.catalog_connection:
             self.models.pending = self.catalog()
-            self.catalog_connection = live
         payload = self.models.decorate(self.presence(live is not None and not self.stop.is_set(), busy))
         status = payload["status"]
         answer = await asyncio.to_thread(self.client.checkin, payload)
+        self.catalog_connection = live
         control = answer.get("model_control")
         request = (control or {}).get("request") or {}
         await asyncio.to_thread(self.models.after_checkin, self.client, answer, busy,
@@ -599,8 +596,9 @@ class Session:
                         return False
                 finally:
                     await self.adapter.close()
-                    if self.models is not None:
-                        # Drop jump as soon as the adapter detaches, including between reconnect attempts.
+                    if self.catalog_connection is not None:
+                        # Only announce a detach for an instance the board accepted.
+                        self.catalog_connection = None
                         try:
                             await asyncio.to_thread(self.client.checkin, self.presence(False, False))
                         except LyraError:
