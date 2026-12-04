@@ -1,0 +1,287 @@
+"""Per-user service definitions and read-only host diagnostics, using temporary state."""
+from contextlib import redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import plistlib
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+from xml.etree import ElementTree as ET
+
+from legatuslib import health, service
+import legatus
+import test_legatus_host as common
+
+
+class Operations(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.home = Path(scratch.name).resolve()
+        self.root = self.home / "state"
+        self.settings = self.home / "host.json"
+        env = patch.dict(os.environ, {"HOME": str(self.home), "USERPROFILE": str(self.home),
+                         "XDG_CONFIG_HOME": str(self.home / "cfg"), "LYRA_LEGATUS_STATE_DIR": str(self.root),
+                         "LYRA_LEGATUS_CONFIG": str(self.settings)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_native_formats_and_literal_arguments(self):
+        argv = ["/opt/odd space/python", "-B", '/data/a%$"b/legatus.py', "run"]
+        mac = plistlib.loads(service.definition("darwin", argv))
+        self.assertEqual(mac["ProgramArguments"], argv)
+        self.assertEqual(mac["KeepAlive"], {"SuccessfulExit": False})
+        unit = service.definition("linux", argv).decode()
+        self.assertIn('ExecStart="/opt/odd space/python" "-B" "/data/a%%$$\\"b/legatus.py" "run"', unit)
+        self.assertIn("Restart=on-failure", unit)
+        self.assertIn("WantedBy=default.target", unit)
+        sid = "S-1-5-21-125-1000"
+        task = ET.fromstring(service.definition("win32", argv, sid))
+        field = lambda name: task.find(".//{*}" + name).text
+        self.assertEqual(field("Command"), argv[0])
+        self.assertEqual(field("Arguments"), subprocess.list2cmdline(argv[1:]))
+        self.assertEqual(field("LogonType"), "InteractiveToken")
+        self.assertEqual([x.text for x in task.findall(".//{*}UserId")], [sid, sid])
+        self.assertEqual(field("RunLevel"), "LeastPrivilege")
+        self.assertEqual(field("Interval"), "PT1M")
+
+    def test_linux_lifecycle_and_overrides(self):
+        self.root.mkdir()
+        (self.root / "legatus.py").touch()
+        secret = "literal '$HELLO' %i\nsecond line"
+        self.settings.write_text(json.dumps({"service": {"env": {"RESOLVER": secret}}}), encoding="utf-8")
+        self.settings.chmod(0o600)
+        active = subprocess.CompletedProcess([], 0, b"active", b"")
+        with patch("sys.platform", "linux"), patch.object(service, "execute", return_value=active) as run, \
+                patch.object(service.config, "check_private"), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(legatus.main(["service", "install"]), 0)
+            unit = self.home / "cfg/systemd/user" / service.UNIT
+            text = unit.read_text()
+            self.assertNotIn(secret, text)
+            self.assertIn("--service-paths", text)
+            self.assertIn(service.LINGER, output.getvalue())
+            self.assertIn(["systemctl", "--user", "restart", service.UNIT], [c.args[0] for c in run.call_args_list])
+            self.assertFalse(any("enable-linger" in c.args[0] for c in run.call_args_list))
+            self.assertEqual(legatus.main(["service", "status"]), 0)
+            self.assertEqual(legatus.main(["service", "uninstall"]), 0)
+            self.assertFalse(unit.exists())
+            with patch.dict(os.environ), patch.object(os, "umask"):
+                service.configure_run(self.root, self.settings)
+                self.assertEqual(os.environ["RESOLVER"], secret)
+        for invalid in ([], {"BAD=NAME": "val"}, {"": "x"}, {"K": "\0"}, {"K": 2}, {"LYRA_LINK_STATE_DIR": "wrong"}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                service.environment({"service": {"env": invalid}})
+
+    def test_launchagent_reinstall_and_removal(self):
+        self.root.mkdir()
+        (self.root / "legatus.py").touch()
+        self.settings.write_text("{}", encoding="utf-8")
+        target = "gui/501/" + service.LABEL
+        ok = subprocess.CompletedProcess([], 0, f"{target} = {{\n\tstate = running\n}}\n".encode())
+        with patch("sys.platform", "darwin"), patch.object(os, "getuid", return_value=501, create=True), \
+                patch.object(service, "execute", return_value=ok) as run, patch.object(service.config, "check_private"):
+            self.assertEqual(service.manage("install"), 0)
+            path = self.home / "Library/LaunchAgents" / (service.LABEL + ".plist")
+            plist = plistlib.loads(path.read_bytes())
+            self.assertIn(str(self.root / "legatus.py"), plist["ProgramArguments"])
+            self.assertIn(["launchctl", "bootstrap", "gui/501", str(path)], [c.args[0] for c in run.call_args_list])
+            run.reset_mock()
+            self.assertEqual(service.manage("install"), 0)
+            inspect = ["launchctl", "print", target]
+            self.assertEqual([c.args[0] for c in run.call_args_list], [inspect])
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(service.manage("status"), 0)
+            self.assertEqual(output.getvalue().strip(), "running")
+            stopped = (f"{target} = {{\n\tresource coalition = {{\n\t\tstate = running\n\t}}\n"
+                       "\tstate = not running\n}\n")
+            run.return_value = subprocess.CompletedProcess([], 0, stopped.encode())
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(service.manage("status"), 1)
+            self.assertEqual(output.getvalue().strip(), "stopped")
+            run.reset_mock()
+            self.assertEqual(service.manage("install"), 0)
+            self.assertEqual([c.args[0] for c in run.call_args_list],
+                             [inspect, inspect, ["launchctl", "bootout", target],
+                              ["launchctl", "bootstrap", "gui/501", str(path)]])
+            run.reset_mock()
+            self.assertEqual(service.manage("uninstall"), 0)
+            self.assertEqual([c.args[0] for c in run.call_args_list], [inspect, ["launchctl", "bootout", target]])
+            self.assertFalse(path.exists())
+
+    def test_windows_install_prints_only_user_task(self):
+        self.root.mkdir()
+        (self.root / "legatus.py").touch()
+        (self.home / "pythonw.exe").touch()
+        self.settings.write_text("{}", encoding="utf-8")
+        sid = "S-1-5-21-1000"
+        with patch("sys.platform", "win32"), patch("sys.executable", str(self.home / "python.exe")), \
+                patch.object(service, "windows_name", return_value=("Lyra-Legatus-" + sid, sid)), \
+                patch.object(service, "execute") as execute, patch.object(service.config, "check_private"), \
+                patch("sys.stderr", new_callable=io.StringIO), redirect_stdout(io.StringIO()) as xml:
+            self.assertEqual(legatus.main(["service", "install"]), 0)
+            task = ET.fromstring(xml.getvalue())
+            self.assertEqual(task.find(".//{*}Command").text, str(self.home / "pythonw.exe"))
+            self.assertEqual(task.find(".//{*}LogonType").text, "InteractiveToken")
+            execute.assert_not_called()
+
+    def test_process_roles_are_handle_specific(self):
+        commands = [["python", "-X", "utf8", "-B", "/bin/agent_lyra.py", "wait", "--handle", "deni"],
+                    ["python.exe", r"C:\x y\agent_lyra.py", "daemon", "--handle=deni"],
+                    ["python", "agent_lyra.py", "agy-bridge", "--handle", "deni"],
+                    ["node", "/bin/feishu_bridge.js", "--bot", "deni"],
+                    ["sh", "-c", "agent_lyra.py", "wait", "--handle", "other"],
+                    ["python", "-m", "lyra_link", "stream", "deni"],
+                    ["rg", "agent_lyra.py", "daemon", "other"],
+                    ["python", "lyra_link.py", "history", "other"]]
+        self.assertEqual(health.process_roles("deni", commands), {"legacy wait", "legacy daemon", "legacy agy-bridge", "legacy stream", "bridge"})
+        self.assertFalse(health.process_roles("other", commands))
+
+    def test_read_only_doctor_on_unconfigured_machine(self):
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(legatus.main(["doctor"]), 1)
+        self.assertFalse(self.root.exists())
+        self.assertFalse(self.settings.exists())
+        self.assertIn("private host.json", output.getvalue())
+
+    def test_doctor_uses_startup_session_validation_without_creating_state(self):
+        raw = {"server": "http://127.0.0.1:8000", "workspaces": [str(self.home)],
+               "providers": {"agy": {"command": []}}}
+        session = {"handle": "alpha", "workspace": str(self.home), "provider": "agy"}
+        cases = [({}, KeyError), ({"sessions": []}, ValueError), ({"sessions": [session]}, ValueError)]
+        before = os.environ.get("LYRA_LINK_STATE_DIR")
+        for fields, error in cases:
+            with self.subTest(fields=fields), patch.object(health.config, "check_private"), \
+                    patch.object(health, "release_pin", return_value="verified"), redirect_stdout(io.StringIO()) as report:
+                self.settings.write_text(json.dumps({**raw, **fields}), encoding="utf-8")
+                with self.assertRaises(error):
+                    health.config.load()
+                self.assertEqual(legatus.main(["doctor"]), 1)
+                self.assertIn("FAIL\thost\tconfigured sessions", report.getvalue())
+                self.assertFalse(self.root.exists())
+                self.assertEqual(os.environ.get("LYRA_LINK_STATE_DIR"), before)
+
+    def test_doctor_checks_success_and_reports_individual_failures(self):
+        handle = "alpha"
+        server = "http://127.0.0.1:8000"
+        directory = self.root / "sessions" / handle
+        cli = directory / "cli"
+        (cli / handle).mkdir(parents=True)
+        raw = {"server": server, "workspaces": [str(self.home)], "providers": {"agy": {"command": [sys.executable]}},
+               "sessions": [{"handle": handle, "provider": "agy", "workspace": str(self.home)}]}
+        creds = {"server": server, "principal_id": 4, "token": "do-not-print-this"}
+        principal = {"id": 4, "handle": handle}
+        chosen = {self.settings: raw, directory/"credentials.json": creds, cli/".legatus-owned": {"handle": handle},
+                  cli/handle/"credentials.json": {"token": creds["token"], "principal": principal},
+                  cli/handle/"config.json": {"server_url": server}}
+        for path in (self.root, self.root/"sessions", directory, cli, cli/handle):
+            path.chmod(0o700)
+        for path, value in chosen.items():
+            path.write_text(json.dumps(value), encoding="utf-8")
+            path.chmod(0o600)
+        def snapshot():
+            return {p: (p.read_bytes(), p.stat().st_mode, p.stat().st_mtime_ns)
+                    for p in self.home.rglob("*") if p.is_file()}
+        def run():
+            with redirect_stdout(io.StringIO()) as report:
+                rc = legatus.main(["doctor"])
+            self.assertNotIn(creds["token"], report.getvalue())
+            return rc, report.getvalue()
+        board = {"principal": principal, "presence": {"online": True, "connector": "legatus", "runtime": "acp",
+                                                       "instance_id": "legatus-alpha"}}
+        live = {"attached": True, "verified_at": 12345, "profile": "", "provider": "agy"}
+        with patch.object(health, "release_pin", return_value="tag (a, b)") as release, \
+                patch.object(health, "process_commands", return_value=[]) as commands, \
+                patch.object(health, "inspect_session", return_value=live), \
+                patch.object(health.Client, "request", return_value=board) as api:
+            # Tests run in a temporary HOME. POSIX tests exercise the real mode check.
+            if os.name == "nt":
+                modes = patch.object(health.config, "check_private")
+                modes.start()
+                self.addCleanup(modes.stop)
+            before = snapshot()
+            rc, report = run()
+            self.assertEqual(rc, 0, report)
+            api.assert_called_once_with("GET", "/api/v1/me", retries=0)
+            self.assertEqual(snapshot(), before)
+            board["presence"]["online"] = False
+            live["verified_at"] = None
+            release.side_effect = ValueError("tree mismatch")
+            chosen[cli/".legatus-owned"]["handle"] = "beta"
+            (cli/".legatus-owned").write_text(json.dumps(chosen[cli/".legatus-owned"]), encoding="utf-8")
+            commands.return_value = [["python", "agent_lyra.py", "wait", "--handle", handle],
+                                     ["python", "feishu_bridge.py", "--bot", handle]]
+            if os.name != "nt":
+                (directory/"ledger.json").touch(mode=0o644)
+                (directory/"ledger.json").chmod(0o644)
+            before = snapshot()
+            rc, report = run()
+            self.assertEqual(rc, 1)
+            for label in ("release trees", "CLI root and marker", "board presence", "provider sign-in", "old waiter/daemon"):
+                self.assertRegex(report, r"FAIL\t(?:host|alpha)\t" + label)
+            self.assertIn("secondary bridges\tobserved", report)
+            if os.name != "nt":
+                self.assertIn("FAIL\talpha\tsession file modes", report)
+            self.assertEqual(snapshot(), before)
+
+    def test_status_includes_live_zero_context_and_uptime(self):
+        data = {"ok": True, "phase": "idle", "model": "Gemini", "effort": "High", "uptime": 20, "context_pct": 0}
+        with patch.object(health, "inspect_session", return_value=data), patch.object(health.store, "hdir", return_value=self.home), \
+                redirect_stdout(io.StringIO()) as output:
+            health.print_status({"alpha": {}, "beta": {}})
+        columns, *rows = [line.split("\t") for line in output.getvalue().splitlines()]
+        self.assertEqual([r[0] for r in rows], ["alpha", "beta"])
+        self.assertEqual(dict(zip(columns, rows[0]))["CONTEXT"], "0%")
+        self.assertEqual(dict(zip(columns, rows[1]))["UPTIME"], "20s")
+
+
+class LiveOperator(common.Isolated, common.fixture.ServerCase):
+    def test_operator_reads_the_running_host_and_board(self):
+        user = self.owner()
+        Path(self.definition["providers"]["agy"]["profile_dir"]).mkdir()
+        handle = "agy-test"
+        status, invite = user.call("POST", "/api/v1/admin/invites", {"handle": handle})
+        self.assertEqual(status, 200)
+        self.cli("join", handle, "--invite", "-", stdin=invite["code"] + "\n")
+        proc = subprocess.Popen([sys.executable, "-B", str(common.SCRIPTS / "legatus.py"), "run",
+                                 "--service-paths", str(self.state), str(self.cfg)],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        try:
+            def wait_for(predicate):
+                until = time.monotonic() + 22
+                while time.monotonic() < until:
+                    self.assertIsNone(proc.poll(), "fixture host exited")
+                    value = predicate()
+                    if value:
+                        return value
+                    time.sleep(0.1)
+                self.fail("timed out waiting for local fixture")
+
+            wait_for(lambda: health.inspect_session(self.state, handle).get("attached"))
+            status, _ = user.call("POST", "/api/v1/messages", {"to": handle, "body": "operator smoke"})
+            self.assertEqual(status, 200)
+            wait_for(lambda: health.inspect_session(self.state, handle).get("verified_at"))
+            live = health.inspect_session(self.state, handle)
+            self.assertTrue(live["attached"])
+            self.assertGreaterEqual(live["uptime"], 0)
+            creds = common.store.read_json(common.store.creds_path(handle))
+            self.assertEqual(health.presence_check(self.definition, creds, handle), "online")
+            self.assertIn("authenticated provider turn", health.profile_check(
+                self.definition["sessions"][0], self.definition, live))
+            table = self.cli("status").stdout.strip().splitlines()
+            data = dict(zip(table[0].split("\t"), table[1].split("\t")))
+            self.assertRegex(data["UPTIME"], r"^\d+s$")
+        finally:
+            if proc.poll() is None:
+                self.cli("stop", check=False)
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+                raise

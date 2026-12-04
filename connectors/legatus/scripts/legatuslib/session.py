@@ -133,6 +133,7 @@ class Session:
         self.catalog_connection = None
         self.choices = ModelChoices([])
         self.context_pct = None
+        self.profile_verified_at = None
         self.awaiting_reconciliation = False
         self.next_beat = 0
         self.models = None
@@ -157,6 +158,7 @@ class Session:
         if kind == "session.opened":
             self.choices = ModelChoices(self.adapter.models.get("availableModels") or [])
             self.context_pct = None
+            self.profile_verified_at = None
             saved = store.read_json(self.state_path) or {}
             reuse = (event["resumed"] and saved.get("identity") == self.identity
                      and saved.get("id") == self.adapter.session_id and self.header_tag is not None
@@ -520,7 +522,10 @@ class Session:
             else:
                 try:
                     reason = task.result()["stopReason"]
+                    if reason != "cancelled":
+                        self.profile_verified_at = time.time()
                 except (TransportError, RpcError, OSError, asyncio.TimeoutError) as exc:
+                    self.profile_verified_at = None
                     reason, error = "error", getattr(exc, "kind", "agent_error")
                 body = self.summary.reply or ("The agent could not complete this turn." if error else NO_TEXT)
             self.persist_session()

@@ -78,10 +78,16 @@ def private_directory(path):
     return path
 
 
-def read_host():
-    path = config_path()
+def settings_json(path):
     check_private(path)
-    return json.loads(path.read_text(encoding="utf-8"))
+    cfg = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(cfg, dict):
+        raise ValueError("expected an object in host.json")
+    return cfg
+
+
+def read_host():
+    return settings_json(config_path())
 
 
 def validate(cfg, *, allow_empty=False):
