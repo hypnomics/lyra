@@ -44,6 +44,8 @@ class WorkStepTests(unittest.TestCase):
       ('plan','Verify the fixtures'), ('read','Compare expected labels'), ('edit','Fix the layout'),
       ('search','Verify the fixtures'), ('Grep','Verify the fixtures')])
     self.assertEqual(p['summary'], 'Verify the fixtures')
+    for ident in ('r', 'e', 's', 'x'):
+      self.update('tool_call_update', toolCallId=ident, status='completed')
     self.update('notice', title='Checking dependencies')
     self.assertEqual(self.packet()['summary'], 'Checking dependencies')
     self.update('agent_thought_chunk', messageId='a', content={'type':'text','text':'**Review the map**\nPRIVATE BODY'})
@@ -58,16 +60,16 @@ class WorkStepTests(unittest.TestCase):
     self.tool('x2','execute',rawInput={'command':'git status'}, title='git status')
     self.tool('r3','read')
     p = self.packet()
-    self.assertEqual(p['summary'], 'note.md')
-    self.assertEqual([b['text'] for b in p['bullets'][-3:]], ['note.md','Ran a command','Read a file'])
+    self.assertEqual(p['summary'], 'Ran git status')
+    self.assertEqual([b['text'] for b in p['bullets'][-3:]], ['note.md','Ran git status','Read a file'])
 
   def test_purpose_filter_and_late_argument_updates(self):
     self.s.text.header_tag = '0123456789abcdef' * 2
     self.tool('x','execute',rawInput={'argv':['grep','PrivateNeedle','--key=ValueSecret','ab cd']})
     self.tool('r','read', rawInput={'toolSummary':'Echo PrivateNeedle'}, title='Inspect fixture metadata')
-    self.assertEqual(self.packet()['bullets'][-1]['text'], 'Inspect fixture metadata')
-    rejected = ['a'*81, 'echo PrivateNeedle', 'Print ValueSecret', 'Read ab cd', 'grep PrivateNeedle',
-                '../private/x', '/unrecognized-root/name', r'C:\private\x', 'Review --token', ': shell',
+    self.assertEqual(self.packet()['bullets'][-1]['text'], 'Echo PrivateNeedle')
+    self.assertNotIn('ValueSecret', str(self.s.steps.packet()))
+    rejected = ['a'*81, '../private/x', '/unrecognized-root/name', r'C:\private\x', 'Review --token', ': shell',
                 self.s.text.header_tag, 'file:///etc/passwd', 'https://example.test/key', 'bad\nlabel']
     rejected.extend('try ' + c + ' data' for c in '|;&$<>`')
     for label in rejected:
@@ -75,8 +77,20 @@ class WorkStepTests(unittest.TestCase):
         self.tool('r','read', title=label, locations=[{'path':'src/file.py'}])
         self.clock += 3
         self.assertEqual(self.s.steps.packet()['bullets'][-1], {'tag':'read','text':'src/file.py','state':'active'})
+    self.tool('r','read', title='Print ValueSecret', locations=[{'path':'src/file.py'}])
+    self.clock += 3
+    redacted = self.s.steps.packet()
+    self.assertEqual(redacted['bullets'][-1]['text'], 'src/file.py')
+    self.assertEqual(redacted['summary'], 'src/file.py')
+    self.assertNotIn('…', str(redacted))
+    self.assertNotIn('ValueSecret', str(redacted))
+    for label in ('echo PrivateNeedle', 'Read ab cd', 'grep PrivateNeedle', 'Check pool quota status'):
+      with self.subTest(shared=label):
+        self.tool('r','read', title=label, locations=[{'path':'src/file.py'}])
+        self.clock += 3
+        self.assertEqual(self.s.steps.packet()['bullets'][-1]['text'], label)
     self.tool('r','read',title='Raw input phrase',rawInput='Raw input phrase')
-    self.assertEqual(self.packet()['bullets'][-1]['text'], 'Read a file')
+    self.assertEqual(self.packet()['bullets'][-1]['text'], 'Raw input phrase')
     self.tool('z','execute', rawInput={'argv':['a'*33,'x']})
     self.assertNotIn('tag', self.packet()['bullets'][-1])
 
@@ -90,11 +104,14 @@ class WorkStepTests(unittest.TestCase):
         self.assertEqual((p['summary'], p['bullets']), ('Working', [coarse]))
         self.tool('second', 'execute', rawInput={'argv': ['grep', 'FirstToken']})
         p = self.packet()
-        self.assertEqual((p['summary'], p['bullets'][0]), ('Working', coarse))
+        self.assertEqual(p['bullets'][0], coarse)
+        self.assertEqual(p['summary'], 'Ran grep')
+        self.assertNotIn('FirstToken', str(p))
         self.update('tool_call_update', toolCallId='first', rawInput={'argv': ['grep', 'SecondToken']})
         p = self.packet()
         self.assertEqual(p['bullets'][0], {'tag': 'grep', 'text': 'Inspect expected headings', 'state': 'active'})
-        self.assertEqual(p['summary'], 'Inspect expected headings')
+        self.assertEqual(p['summary'], 'Ran grep')
+        self.assertNotIn('SecondToken', str(p))
 
   def test_unfinished_steps_survive_display_eviction(self):
     for status in ('completed', 'failed'):
@@ -106,7 +123,7 @@ class WorkStepTests(unittest.TestCase):
           self.tool(str(i), 'search', status='completed')
         self.assertEqual(self.packet()['bullets'], [
           {'tag': 'read', 'text': 'Read the guide', 'state': 'active'},
-          {'tag': 'search', 'text': 'Searched ×12', 'state': 'done'}])
+          {'text': 'Searched ×12', 'state': 'done'}])
         self.update('tool_call_update', toolCallId='r', status=status)
         p = self.packet()
         self.assertIsNotNone(p, 'Completing the visible read must publish its new state')
@@ -123,7 +140,7 @@ class WorkStepTests(unittest.TestCase):
     self.assertEqual((p['summary'], p['bullets']), ('Working', [{'text': 'Ran a command', 'state': 'active'}]))
     self.update('tool_call_update', toolCallId='x', rawInput={'argv': ['grep', 'HiddenToken']}, status='completed')
     p = self.packet()
-    self.assertEqual((p['summary'], p['bullets']), ('Working', [{'tag':'grep','text':'Ran a command','state':'done'}]))
+    self.assertEqual((p['summary'], p['bullets']), ('Working', [{'tag':'grep','text':'Review HiddenToken','state':'done'}]))
 
   def test_shared_header_waits_for_each_unresolved_command(self):
     self.tool('a', 'execute')
@@ -131,26 +148,32 @@ class WorkStepTests(unittest.TestCase):
     self.update('agent_thought_chunk', messageId='t', content={'type':'text','text':'**Check headings**\n'})
     self.assertEqual(self.packet()['summary'], 'Working')
     self.update('tool_call_update', toolCallId='b', rawInput={'argv':['cat', 'second.md']})
-    self.assertEqual(self.packet()['summary'], 'Working')
+    self.assertEqual(self.s.steps.packet()['summary'], 'Working')
     self.update('tool_call_update', toolCallId='a', rawInput={'argv':['cat', 'first.md']})
-    self.assertEqual(self.packet()['summary'], 'Check headings')
+    settled = self.s.steps.packet()
+    self.assertEqual(settled['summary'], 'Working')
+    self.assertNotIn('Check headings', str(settled))
+    self.assertNotIn('first.md', str(settled))
+    self.assertNotIn('second.md', str(settled))
+    self.update('agent_thought_chunk', messageId='u', content={'type':'text','text':'**After both commands**\n'})
+    self.assertEqual(self.packet()['summary'], 'After both commands')
 
   def test_collapsed_active_calls_finish_individually_in_start_order(self):
     for i in range(32):
       self.tool(str(i), 'search')
-    self.assertEqual(self.packet()['bullets'], [{'tag':'search','text':'Searched ×32','state':'active'}])
+    self.assertEqual(self.packet()['bullets'], [{'text':'Searched ×32','state':'active'}])
     self.update('tool_call_update', toolCallId='1', status='failed')
     self.assertEqual(self.packet()['bullets'], [
-      {'tag':'search','text':'Searched','state':'active'},
-      {'tag':'search','text':'Searched (failed)','state':'done'},
-      {'tag':'search','text':'Searched ×30','state':'active'}])
+      {'text':'Searched','state':'active'},
+      {'text':'Searched (failed)','state':'done'},
+      {'text':'Searched ×30','state':'active'}])
     for i in reversed(range(32)):
       if i != 1:
         self.update('tool_call_update', toolCallId=str(i), status='completed')
     self.assertEqual(self.packet()['bullets'], [
-      {'tag':'search','text':'Searched','state':'done'},
-      {'tag':'search','text':'Searched (failed)','state':'done'},
-      {'tag':'search','text':'Searched ×30','state':'done'}])
+      {'text':'Searched','state':'done'},
+      {'text':'Searched (failed)','state':'done'},
+      {'text':'Searched ×30','state':'done'}])
 
   def test_guest_packets_and_legacy_server(self):
     for flagged in (True,False):
@@ -207,7 +230,7 @@ class WorkStepTests(unittest.TestCase):
                 self.update('tool_call_update', toolCallId=ident, status='completed')
                 text = 'Edited a file' if guest or outside else 'notes.md'
               row = {'state': 'done', 'text': text}
-              if not guest:
+              if not guest and text != 'Edited a file':
                 row['tag'] = 'edit'
               expected.append(row)
             self.assertEqual(self.packet()['bullets'], expected)
@@ -238,20 +261,29 @@ class WorkStepTests(unittest.TestCase):
                                  'bullets':[{'text':'Read a file ×32','state':'done'}]})
           else:
             self.assertEqual(p['bullets'], [{'tag':'read','text':path,'state':'done'} for path in paths[-12:]])
-            self.assertEqual(p['summary'], paths[-1])
+            self.assertEqual(p['summary'], 'Working')
 
-  def test_unseen_command_blocks_shared_text_through_turn_end_only(self):
+  def test_unchecked_call_hides_shared_text_only_while_it_is_active(self):
     self.update('plan', entries=[{'content':'Earlier plan', 'status':'in_progress'}])
-    self.tool('r', 'read')  # The active plan also supplies this step's fallback.
-    self.assertEqual(self.packet()['summary'], 'Earlier plan')
-    self.tool('x', 'execute', status='failed')
-    for i in range(32):
-      self.tool(str(i), 'search', status='completed')
-    self.update('notice', title='Later notice')
+    self.tool('r', 'read', rawInput={'toolSummary':'Read the notes'})
+    self.assertEqual(self.packet()['summary'], 'Read the notes')
+    self.tool('x', 'execute', rawInput={'command':'grep "unterminated'})
+    self.update('notice', title='Do not reuse this window')
+    self.update('agent_thought_chunk', messageId='t', content={'type':'text','text':'**Hidden during the call**\n'})
     p = self.packet()
-    self.assertEqual(p['summary'], 'Working')
-    self.assertNotIn('Earlier plan', str(p))
-    self.assertNotIn('Later notice', str(p))
+    self.assertEqual(p['summary'], 'Read the notes')
+    self.assertNotIn('Do not reuse', str(p))
+    self.assertNotIn('Hidden during', str(p))
+    self.assertNotIn('unterminated', str(p))
+    self.assertEqual(p['bullets'][-1], {'text':'Ran a command','state':'active'})
+    self.update('tool_call_update', toolCallId='r', status='completed')
+    self.update('tool_call_update', toolCallId='x', status='completed')
+    self.update('notice', title='After the call')
+    p = self.packet()
+    self.assertEqual(p['summary'], 'After the call')
+    self.assertNotIn('Do not reuse', str(p))
+    self.assertNotIn('Hidden during', str(p))
+    self.assertIn('Read the notes', str(p))
     self.s.consume({'kind':'turn.started'})
     self.update('notice', title='A fresh turn')
     self.assertEqual(self.packet()['summary'], 'A fresh turn')
@@ -261,10 +293,217 @@ class WorkStepTests(unittest.TestCase):
     for i, path in enumerate(paths):
       self.tool(str(i), 'read', status='completed', title='Review chapters', locations=[{'path':path}])
     self.assertEqual(self.packet()['bullets'], [{'tag':'read','text':'Review chapters ×32','state':'done'}])
-    self.tool('next', 'execute', status='completed', rawInput={'command':'grep chapters'})
+    self.tool('next', 'execute', status='completed',
+              rawInput={'command':'grep chapters --token=SuperSecretValue'})
     p = self.packet()
-    self.assertEqual(p['bullets'][:-1], [{'tag':'read','text':path,'state':'done'} for path in paths[-11:]])
-    self.assertNotIn('Review chapters', str(p))
+    self.assertEqual(p['bullets'][0], {'tag':'read','text':'Review chapters ×32','state':'done'})
+    self.assertNotIn('SuperSecretValue', str(p))
+    self.assertNotIn('Review chapters', p['summary'])
+
+  def test_acceptance_redacts_private_values_on_every_packet_and_replay(self):
+    secret = 'SuperSecretValue'
+    token = 'abcd' * 8
+    self.update('plan', entries=[{'content': f'Check pool quota status {secret}', 'status': 'in_progress'}])
+    self.tool('x', 'execute', rawInput={
+        'command': f'grep pool --token={secret} AWS_SECRET_ACCESS_KEY=EnvSecretValue {token}',
+        'toolSummary': f'Check pool quota status {secret} EnvSecretValue'})
+    first = self.packet()
+    self.tool('r', 'read', rawInput={'toolSummary': 'Quota status for the pool'},
+              locations=[{'path': 'notes.md'}])
+    second = self.packet()
+    self.update('tool_call_update', toolCallId='x', status='completed')
+    self.update('tool_call_update', toolCallId='r', status='completed')
+    final = self.packet()
+    replay = self.s.steps.packet()
+    for packet in (first, second, final, replay):
+      rendered = str(packet)
+      self.assertIn('pool', rendered)
+      self.assertIn('quota', rendered)
+      self.assertIn('status', rendered)
+      self.assertNotIn(secret, rendered)
+      self.assertNotIn('EnvSecretValue', rendered)
+      self.assertNotIn(token, rendered)
+      self.assertNotIn('grep pool', rendered)
+
+  def test_acceptance_malformed_call_leaves_the_checked_call_readable(self):
+    self.tool('good', 'execute', rawInput={'command': 'git status', 'toolSummary': 'Show the worktree'})
+    self.tool('bad', 'execute', rawInput={'command': 'curl --token=SuperSecretValue "unterminated'})
+    self.update('notice', title='SuperSecretValue in a notice')
+    mid = self.packet()
+    self.assertEqual(mid['summary'], 'Show the worktree')
+    self.assertIn('Show the worktree', [b['text'] for b in mid['bullets']])
+    self.assertEqual(mid['bullets'][-1], {'text': 'Ran a command', 'state': 'active'})
+    self.assertNotIn('SuperSecretValue', str(mid))
+    self.assertNotIn('unterminated', str(mid))
+    self.update('tool_call_update', toolCallId='good', status='completed')
+    self.update('tool_call_update', toolCallId='bad', status='completed')
+    self.update('notice', title='Visible after both calls')
+    done = self.packet()
+    replay = self.s.steps.packet()
+    for packet in (done, replay):
+      self.assertEqual(packet['summary'], 'Visible after both calls')
+      self.assertIn('Show the worktree', [b['text'] for b in packet['bullets']])
+      self.assertNotIn('SuperSecretValue', str(packet))
+      self.assertNotIn('unterminated', str(packet))
+      self.assertNotIn('in a notice', str(packet))
+
+  def test_unlisted_subcommand_keeps_the_program(self):
+    self.tool('x', 'execute', rawInput={'command': 'git checkout'})
+    checkout = self.packet()
+    self.assertEqual(checkout['summary'], 'Ran git')
+    self.assertEqual(checkout['bullets'][-1], {'tag': 'git', 'text': 'Ran git', 'state': 'active'})
+    self.assertNotIn('checkout', str(checkout))
+    self.tool('w', 'execute', rawInput={'command': 'wget https://example.test/file'})
+    generic = self.packet()
+    self.assertEqual(generic['bullets'][-1], {'tag': 'wget', 'text': 'Ran a command', 'state': 'active'})
+    self.assertNotIn('example.test', str(generic))
+    self.assertNotIn('https', str(generic))
+    self.start(guest=True)
+    self.tool('w', 'execute', rawInput={'command': 'wget https://example.test/file'})
+    guest = self.packet()
+    self.assertEqual(guest['bullets'][-1], {'text': 'Ran a command', 'state': 'active'})
+    self.assertNotIn('wget', str(guest))
+    self.assertNotIn('example.test', str(guest))
+
+  def test_acceptance_command_label_depends_on_audience(self):
+    for guest, text, tagged in ((False, 'Ran git status', True), (True, 'Ran a command', False)):
+      with self.subTest(guest=guest):
+        self.start(guest=guest)
+        self.tool('x', 'execute', rawInput={'command': 'git status'})
+        mid = self.packet()
+        self.update('tool_call_update', toolCallId='x', status='completed')
+        final = self.packet()
+        replay = self.s.steps.packet()
+        for packet in (mid, final, replay):
+          self.assertEqual(packet['bullets'][-1]['text'], text)
+          self.assertNotIn('git status', packet['bullets'][-1]['text'][4:] if guest else '')
+          if guest:
+            self.assertNotIn('tag', packet['bullets'][-1])
+          else:
+            self.assertEqual(packet['bullets'][-1]['tag'], 'git')
+        self.assertEqual(tagged, not guest)
+
+  def test_redaction_with_no_remainder_uses_the_generic_label(self):
+    self.tool('x', 'execute', rawInput={'command': 'git status --token=SuperSecretValue',
+                                       'toolSummary': 'SuperSecretValue'})
+    self.tool('r', 'read', title='https://example.test/secret', locations=[{'path': 'notes.md'}])
+    self.update('agent_thought_chunk', messageId='t', content={'type': 'text', 'text': '**SuperSecretValue**\n'})
+    p = self.packet()
+    self.assertEqual(p['bullets'][0]['text'], 'Ran git status')
+    self.assertEqual(p['bullets'][0]['tag'], 'git')
+    self.assertEqual(p['bullets'][1]['text'], 'notes.md')
+    self.assertEqual(p['summary'], 'notes.md')
+    self.assertNotIn('SuperSecretValue', str(p))
+    self.assertNotIn('example.test', str(p))
+    self.assertNotIn('…', str(p))
+    self.update('tool_call_update', toolCallId='x', status='completed')
+    self.update('tool_call_update', toolCallId='r', status='completed')
+    replay = self.s.steps.packet()
+    self.assertNotIn('SuperSecretValue', str(replay))
+    self.assertNotIn('…', str(replay))
+
+  def test_finished_step_does_not_remain_the_header(self):
+    self.tool('r', 'read', title='First attachment', locations=[{'path': 'first.md'}])
+    self.packet()
+    self.update('tool_call_update', toolCallId='r', status='completed')
+    for ident, title in (('a', 'Second step'), ('b', 'Third step'), ('c', 'Fourth step'),
+                         ('d', 'Fifth step'), ('e', 'Sixth step')):
+      self.tool(ident, 'search', title=title, status='completed')
+    p = self.packet()
+    self.assertNotEqual(p['summary'], 'First attachment')
+    self.assertEqual(p['summary'], 'Working')
+    self.tool('live', 'edit', title='Active layout')
+    self.assertEqual(self.packet()['summary'], 'Active layout')
+    self.update('tool_call_update', toolCallId='live', status='completed')
+    self.update('agent_thought_chunk', messageId='t', content={'type': 'text', 'text': '**After the tools**\n'})
+    self.assertEqual(self.packet()['summary'], 'After the tools')
+
+  def test_only_sensitive_values_are_remembered(self):
+    filt = self.s.steps.filter
+    line = 'pytest -q ' + ' '.join(f'word{i}' for i in range(3000))
+    self.assertTrue(filt.command({'command': line}))
+    self.assertFalse(filt.opaque)
+    self.assertEqual(filt.secrets, set())
+    self.tool('x', 'execute', rawInput={'command': 'pytest -q', 'toolSummary': 'Review pytest results'})
+    shown = self.packet()
+    self.assertEqual(shown['summary'], 'Review pytest results')
+    self.assertIn('Review pytest results', [b['text'] for b in shown['bullets']])
+    self.assertNotIn('pytest -q', str(shown))
+    self.tool('y', 'execute', rawInput={'command': 'grep pool --token=test'})
+    kept = self.packet()
+    self.assertIn('Review pytest results', str(kept))
+    self.assertNotIn('--token', str(kept))
+    self.start()
+    overflow = self.s.steps.filter
+    for i in range(2049):
+      overflow._take_secret(f'Value{i:05d}A')
+    overflow._seal()
+    self.assertTrue(overflow.opaque)
+    self.assertEqual(overflow.secrets, set())
+
+  def test_redaction_precedes_the_length_cap(self):
+    secret = 'SuperSecretValue'
+    self.tool('x', 'execute', rawInput={'command': f'echo --token={secret}'})
+    title = ('Check pool quota status ' + secret + ' ') * 3
+    self.assertGreater(len(title), 80)
+    self.tool('r', 'read', title=title, locations=[{'path': 'notes.md'}])
+    packet = self.packet()
+    replay = self.s.steps.packet()
+    for view in (packet, replay):
+      self.assertIn('pool', str(view))
+      self.assertNotIn(secret, str(view))
+      self.assertNotIn('notes.md', [b['text'] for b in view['bullets']])
+
+  def test_host_shaped_workspace_name_is_kept(self):
+    (self.workspace / 'notes.api.example').write_text('ok')
+    self.tool('r', 'read', title='Open notes.api.example today')
+    self.assertEqual(self.packet()['bullets'][-1]['text'], 'Open notes.api.example today')
+    self.tool('q', 'read', title='Open missing.api.example today', locations=[{'path': 'notes.md'}])
+    hidden = self.packet()
+    self.assertNotIn('missing.api.example', str(hidden))
+    self.assertIn('notes.api.example', str(hidden))
+
+  def test_program_labels_follow_the_show_flag_and_target_cap(self):
+    script = self.workspace / 'test_legatus.py'
+    script.write_text('print(1)\n')
+    self.tool('x', 'execute', rawInput={'command': 'python3 test_legatus.py'})
+    shown = self.packet()
+    self.assertEqual(shown['summary'], 'Ran python3 test_legatus.py')
+    self.assertEqual(shown['bullets'][-1], {'tag': 'python3', 'text': 'Ran python3 test_legatus.py', 'state': 'active'})
+    self.tool('m', 'execute', rawInput={'command': 'python3 -m test_legatus.py'})
+    module = self.packet()
+    self.assertEqual(module['bullets'][-1], {'tag': 'python3', 'text': 'Ran python3', 'state': 'active'})
+    self.assertNotIn('test_legatus.py', module['bullets'][-1]['text'])
+    long_name = 'p' * 38 + '.py'
+    (self.workspace / long_name).write_text('x')
+    self.tool('z', 'execute', rawInput={'command': f'python3 {long_name}'})
+    capped = self.packet()
+    self.assertTrue(capped['bullets'][-1]['text'].startswith('Ran python3'))
+    self.assertNotIn(long_name, str(capped))
+    self.start()
+    raw = {'sessionUpdate': 'tool_call', 'toolCallId': 'h', 'kind': 'execute',
+           'rawInput': {'command': 'git status --secret'}}
+    for event in normalize(raw, self.workspace, steps=self.s.steps, thought=self.thought,
+                           show_program_names=False):
+      self.s.consume(event)
+    hidden = self.packet()
+    replay = self.s.steps.packet()
+    for view in (hidden, replay):
+      self.assertEqual(view['summary'], 'Ran a command')
+      self.assertEqual(view['bullets'], [{'text': 'Ran a command', 'state': 'active'}])
+      self.assertNotIn('secret', str(view))
+      self.assertNotIn('git', str(view))
+
+  def test_partial_headline_is_dropped_and_a_bare_thought_is_thinking(self):
+    self.update('agent_thought_chunk', messageId='t', content={'type': 'text', 'text': '**Check the'})
+    self.tool('a', 'execute')
+    self.update('agent_thought_chunk', messageId='t', content={'type': 'text', 'text': ' command**\n'})
+    blocked = self.s.steps.packet()
+    self.assertEqual(blocked['summary'], 'Working')
+    self.assertNotIn('Check the', str(blocked))
+    self.start()
+    self.update('agent_thought_chunk', messageId='u', content={'type': 'text', 'text': 'plain body\n'})
+    self.assertEqual(self.packet()['summary'], 'Thinking')
 
   def test_422_retries_exactly_once_and_only_for_rejected_tags(self):
     session = Session.__new__(Session)

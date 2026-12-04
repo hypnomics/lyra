@@ -142,7 +142,9 @@ class FilterTests(IsolatedHome, unittest.TestCase):
     summary = Summary(workspace=self.workspace, tagged=True)
     for event in normalize(call, self.workspace, steps=summary.steps):
       summary.consume(event)
-    self.assertEqual(summary.progress()['bullets'], [{'tag': 'git', 'state': 'active', 'text': 'Ran a command'}])
+    packet = summary.progress()
+    self.assertEqual(packet['bullets'], [{'tag': 'git', 'state': 'active', 'text': 'Ran git status'}])
+    self.assertNotIn('secret', str(packet))
 
   def test_normalization_and_privacy(self):
     now = [0]

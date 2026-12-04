@@ -302,6 +302,10 @@ class ThoughtHeadline:
     self.ambiguous = False
     self.line = None
 
+  def discard_partial(self):
+    """Drop a headline that has not yet reached its closing newline."""
+    self.line = None
+
   def feed(self, update):
     # None preserves the summary; '' selects Working. Once framing is lost,
     # subsequent chunks cannot restore it. ACP notices remain independently public.
@@ -370,6 +374,9 @@ def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SH
               steps=None):
   """Return zero or more events; a tool may arrive already completed."""
   kind = update.get('sessionUpdate')
+  if steps is not None:
+    steps.latest_thought = kind == 'agent_thought_chunk'
+    steps.filter.show_program_names = show_program_names
   if kind == 'notice':
     # ACP defines this title as public plain text. Descriptions and metadata stay local.
     return [{'kind': 'activity.notice', 'text': safe_title(update.get('title'))}]
@@ -393,6 +400,9 @@ def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SH
       purposes = steps.filter
       # Unstructured input can supply rejection tokens, but does not identify an execute command.
       command_checked = purposes.command(raw) and isinstance(raw, dict)
+      if (thought is not None and kind == 'tool_call' and not command_checked
+          and resolved_kind not in ('read', 'edit', 'delete', 'move', 'search', 'fetch', 'think', 'plan')):
+        thought.discard_partial()
       intent = purposes.safe(raw.get('toolSummary')) if isinstance(raw, dict) else ''
       tool_kind = resolved_kind
       if kind == 'tool_call_update':
