@@ -180,6 +180,52 @@ class WorkStepTests(unittest.TestCase):
     self.assertEqual(p['summary'], 'Working')
     self.assertNotIn('outside workspace',str(p))
 
+  def test_distinct_reads_collapse_by_audience_before_the_display_limit(self):
+    paths = [f'chapters/chapter-{i:02}.md' for i in range(32)]
+    for guest in (True, False):
+      for interleaved in (False, True):
+        with self.subTest(guest=guest, interleaved=interleaved):
+          self.start(guest=guest)
+          for i, path in enumerate(paths):
+            self.tool(str(i), 'read', status='in_progress' if interleaved else 'completed',
+                      locations=[{'path':path}])
+          if interleaved:
+            for i in [*range(0, 32, 2), *range(1, 32, 2)]:
+              self.update('tool_call_update', toolCallId=str(i), status='completed')
+          p = self.packet()
+          if guest:
+            self.assertEqual(p, {'phase':'working', 'summary':'Working',
+                                 'bullets':[{'text':'Read a file ×32','state':'done'}]})
+          else:
+            self.assertEqual(p['bullets'], [{'tag':'read','text':path,'state':'done'} for path in paths[-12:]])
+            self.assertEqual(p['summary'], paths[-1])
+
+  def test_unseen_command_blocks_shared_text_through_turn_end_only(self):
+    self.update('plan', entries=[{'content':'Earlier plan', 'status':'in_progress'}])
+    self.tool('r', 'read')  # The active plan also supplies this step's fallback.
+    self.assertEqual(self.packet()['summary'], 'Earlier plan')
+    self.tool('x', 'execute', status='failed')
+    for i in range(32):
+      self.tool(str(i), 'search', status='completed')
+    self.update('notice', title='Later notice')
+    p = self.packet()
+    self.assertEqual(p['summary'], 'Working')
+    self.assertNotIn('Earlier plan', str(p))
+    self.assertNotIn('Later notice', str(p))
+    self.s.consume({'kind':'turn.started'})
+    self.update('notice', title='A fresh turn')
+    self.assertEqual(self.packet()['summary'], 'A fresh turn')
+
+  def test_owner_rechecks_collapsed_rows_after_new_command_evidence(self):
+    paths = [f'chapter-{i:02}.md' for i in range(32)]
+    for i, path in enumerate(paths):
+      self.tool(str(i), 'read', status='completed', title='Review chapters', locations=[{'path':path}])
+    self.assertEqual(self.packet()['bullets'], [{'tag':'read','text':'Review chapters ×32','state':'done'}])
+    self.tool('next', 'execute', status='completed', rawInput={'command':'grep chapters'})
+    p = self.packet()
+    self.assertEqual(p['bullets'][:-1], [{'tag':'read','text':path,'state':'done'} for path in paths[-11:]])
+    self.assertNotIn('Review chapters', str(p))
+
   def test_422_retries_exactly_once_and_only_for_rejected_tags(self):
     session = Session.__new__(Session)
     session.client = Mock()

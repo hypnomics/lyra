@@ -19,7 +19,7 @@ import test_server as fixture
 from legatuslib import attachments, config, host
 from legatuslib.acp import AcpSession
 from legatuslib.connector import LyraError, model_adapter, store
-from legatuslib.events import Summary, normalize
+from legatuslib.events import Summary, ThoughtHeadline, normalize
 from legatuslib.models import ModelChoices
 from legatuslib.session import INTRODUCTION_VERSION, NO_TEXT, REPLY_ATTEMPTS, Session, TRUNCATED
 
@@ -816,12 +816,13 @@ class Loopback(Isolated, fixture.ServerCase):
         self.claim(self.agent_client, wait=0)
         clock = 0
         summary = Summary(clock=lambda: clock, workspace=self.workspace, tagged=True)
+        thought = ThoughtHeadline()
         packets = []
         original_body = fixture.web.Ctx.body
 
         def capture(ctx, *args):
             body = original_body(ctx, *args)
-            if body.get("phase") == "working":
+            if body.get("phase") in ("working", "done"):
                 packets.append(body)
             return body
 
@@ -830,7 +831,7 @@ class Loopback(Isolated, fixture.ServerCase):
             update = dict(fields, sessionUpdate=update_type)
             if ident is not None:
                 update["toolCallId"] = ident
-            for event in normalize(update, self.workspace, steps=summary.steps):
+            for event in normalize(update, self.workspace, steps=summary.steps, thought=thought):
                 summary.consume(event)
             clock += 3
             packet = summary.progress()
@@ -838,6 +839,7 @@ class Loopback(Isolated, fixture.ServerCase):
                 worker.publish_progress(msg["id"], packet["summary"], packet["bullets"])
 
         async def run():
+            nonlocal clock
             worker = self.session()
             with patch.object(fixture.web.Ctx, "body", capture):
                 publish(worker, "tool_call", "late", kind="execute", rawInput={"toolSummary": "Verify OrangeToken"})
@@ -848,17 +850,34 @@ class Loopback(Isolated, fixture.ServerCase):
                 publish(worker, "tool_call", "never", kind="execute", rawInput={"toolSummary": "Inspect UnknownToken"})
                 publish(worker, "notice", title="Inspect UnknownToken")
                 publish(worker, "tool_call_update", "never", status="completed")
+                publish(worker, "notice", title="AfterNoticeToken")
+                publish(worker, "agent_thought_chunk", messageId="after", content={
+                    "type": "text", "text": "**AfterHeadlineToken**\n"})
+                publish(worker, "plan", entries=[{"content": "AfterPlanToken", "status": "in_progress"}])
+                publish(worker, "tool_call", "tail", kind="search")
+                summary.consume({"kind": "tool.finished", "id": "tail", "ok": True})
+                summary.consume({"kind": "message.final", "text": "Finished."})
+                summary.consume({"kind": "turn.finished", "stop_reason": "end_turn"})
+                clock += 3
+                final = summary.progress()
+                self.assertIsNotNone(final)
+                worker.publish_progress(msg["id"], final["summary"], final["bullets"])
+                worker.close_progress(msg["id"])
 
         asyncio.run(run())
         for packet in packets:
-            for token in ("OrangeToken", "UnknownToken"):
+            for token in ("OrangeToken", "UnknownToken", "AfterNoticeToken", "AfterHeadlineToken", "AfterPlanToken"):
                 self.assertNotIn(token, str(packet))
-        self.assertEqual(len(packets), 5)
+        self.assertEqual(len(packets), 8)
         self.assertEqual([p["summary"] for p in packets[:3]], ["Working", "Working", "Check the headings"])
         self.assertEqual(packets[0]["bullets"], [{"text": "Ran a command", "state": "active"}])
         self.assertEqual(packets[1]["bullets"], [{"tag": "grep", "text": "Ran a command", "state": "active"}])
         self.assertEqual(packets[2]["bullets"], [{"tag": "grep", "text": "Check the headings", "state": "done"}])
-        self.assertEqual(packets[-1]["bullets"][-1], {"text": "Ran a command", "state": "done"})
+        self.assertEqual(packets[4]["bullets"][-1], {"text": "Ran a command", "state": "done"})
+        self.assertEqual(packets[-2]["bullets"][-1], {"tag": "search", "text": "Searched", "state": "done"})
+        self.assertEqual(packets[-1]["phase"], "done")
+        self.assertIsNone(packets[-1].get("summary"))
+        self.assertIsNone(packets[-1].get("bullets"))
 
     def test_headlines_reach_board_without_thought_body_or_command_arguments(self):
         msg = self.send("inspect")

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections import OrderedDict, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from heapq import merge
 from itertools import count
 from pathlib import Path, PureWindowsPath
@@ -145,20 +145,15 @@ class WorkSteps:
     self.plan = []
     self.order = count()
     self.active = {}
+    self.unresolved_commands = set()
     self.recently_finished = OrderedDict()
     self.finished_runs = []
-
-  def shared_purpose(self, value):
-    label = self.filter.safe(value)
-    if label:
-      # Notices, headlines and plan entries have no tool ID. They can echo any
-      # command outstanding when they arrived, even after that step leaves the card.
-      return label, tuple(step for step in self.active.values() if not step.source_ready())
+    self.guest_prefix = deque(maxlen=12)
+    self.guest_prefix_end = 0
 
   def checked_purpose(self, source):
-    if source and all(step.source_ready() for step in source[1]):
-      return self.filter.safe(source[0])
-    return ''
+    # Shared text has no tool ID. Finishing a call does not reveal its command.
+    return '' if self.unresolved_commands else self.filter.safe(source)
 
   def find(self, ident):
     return self.active.get(ident) or self.recently_finished.get(ident)
@@ -174,21 +169,36 @@ class WorkSteps:
     # Completion order can differ from start order. Only consecutive, settled calls
     # may share a stored count. Active calls keep individual identities until they end.
     runs = self.finished_runs
-    pos = bisect_left([first.order for first, _ in runs], step.order)
-    runs.insert(pos, [step, 1])
+    if self.guest:
+      # Guest labels only depend on kind, state and the coarse outside-workspace marker.
+      target = step.target if step.target == '<outside workspace>' else ''
+      step = Step(step.kind, step.order, status=step.status, target=target)
+    pos = bisect_left(runs, (step.order,))
+    runs.insert(pos, (step.order, step, 1))
     for left in (pos, pos - 1):
       if 0 <= left < len(runs) - 1:
-        first, length = runs[left]
-        following, following_length = runs[left + 1]
-        if first.order + length == following.order and first == following:
-          runs[left][1] += following_length
+        start, first, length = runs[left]
+        following_start, following, following_length = runs[left + 1]
+        if start + length == following_start and first == following:
+          runs[left] = (start, first, length + following_length)
           del runs[left + 1]
-    del runs[:-12]  # Bound settled history independently of the active ID map.
+    # A contiguous guest prefix has its final labels. Fold it into visible rows
+    # before trimming. Later owner-side command evidence can still change labels
+    # and their fallback paths, so keep those source runs until turn end.
+    if self.guest:
+      folded = 0
+      for start, first, length in runs:
+        if start != self.guest_prefix_end:
+          break
+        self.append_step(self.guest_prefix, first, length)
+        self.guest_prefix_end += length
+        folded += 1
+      del runs[:folded]
 
   def consume(self, event):
     kind = event['kind']
     if kind in ('activity.headline', 'activity.notice') and not self.guest:
-      title = self.shared_purpose(event['text'])
+      title = self.filter.safe(event['text'])
       if kind == 'activity.headline':
         self.thought = title
       else:
@@ -201,7 +211,7 @@ class WorkSteps:
         if not isinstance(item, dict) or not isinstance(item.get('status'), str):
           continue
         state = states.get(item['status'])
-        label = None if self.guest else self.shared_purpose(item.get('content'))
+        label = None if self.guest else self.filter.safe(item.get('content'))
         if state and (self.guest or label):
           if len(self.plan) < 4:
             self.plan.append((state, label))
@@ -231,7 +241,7 @@ class WorkSteps:
         step.program = event.get('program', '')
         step.intent = event.get('intent', '')
         step.target = event.get('target', '')
-        step.plan = self.checked_purpose(self.plan_active)
+        step.plan = self.plan_active or ''
         step.command_checked |= event.get('command_checked', False)
       elif step:
         if kind == 'tool.finished':
@@ -244,6 +254,11 @@ class WorkSteps:
           step.command_checked |= event.get('command_checked', False)
           if event['intent']:
             step.intent = event['intent']
+      if step is not None:
+        if step.source_ready():
+          self.unresolved_commands.discard(step.order)
+        else:
+          self.unresolved_commands.add(step.order)
 
   def describe(self, step):
     if step.status == 'denied':
@@ -255,12 +270,22 @@ class WorkSteps:
     if step.kind == 'execute' and PROGRAM.fullmatch(step.program) and self.filter.text.clean(step.program) == step.program:
       tag = step.program
     target = step.target if step.kind in ('read', 'edit') and not step.target.endswith('…') else ''
-    abstract = self.filter.safe(step.intent) or self.filter.safe(target) or self.filter.safe(step.plan)
+    abstract = self.filter.safe(step.intent) or self.filter.safe(target) or self.checked_purpose(step.plan)
     return tag, abstract or fallback, abstract
+
+  def append_step(self, rows, step, count):
+    tag, label, abstract = self.describe(step)
+    state = 'active' if step.status == 'active' else 'done'
+    if step.status == 'failed':
+      label = label[:71].rstrip() + ' (failed)'
+    append_bullet(rows, Bullet(step.kind, tag, label, state, count),
+                  outside=step.target == '<outside workspace>' and not abstract)
+    return abstract
 
   def packet(self):
     plan = []
-    steps = deque(maxlen=12)
+    # append_bullet can extend the last prefix row; a packet must not change stored counts.
+    steps = deque((replace(row) for row in self.guest_prefix), maxlen=12)
     latest = ''
     for state, item in self.plan:
       label = 'Plan' if self.guest else self.checked_purpose(item)
@@ -268,14 +293,9 @@ class WorkSteps:
         append_bullet(plan, Bullet('plan', None if self.guest else 'plan', label, state))
     active = ((step, 1) for step in self.active.values())
     recent = sorted(self.recently_finished.values(), key=lambda step: step.order)
-    for step, count in merge(self.finished_runs, ((step, 1) for step in recent), active, key=lambda run: run[0].order):
-      tag, label, abstract = self.describe(step)
-      latest = abstract or latest
-      state = 'active' if step.status == 'active' else 'done'
-      if step.status == 'failed':
-        label = label[:71].rstrip() + ' (failed)'
-      append_bullet(steps, Bullet(step.kind, tag, label, state, count),
-                    outside=step.target == '<outside workspace>' and not abstract)
+    settled = ((step, n) for _, step, n in self.finished_runs)
+    for step, count in merge(settled, ((step, 1) for step in recent), active, key=lambda run: run[0].order):
+      latest = self.append_step(steps, step, count) or latest
     rows = plan + list(steps)[-(12 - len(plan)):]
     header = '' if self.guest else (self.checked_purpose(self.thought) or self.checked_purpose(self.notice)
                                     or self.checked_purpose(self.plan_active) or latest)
