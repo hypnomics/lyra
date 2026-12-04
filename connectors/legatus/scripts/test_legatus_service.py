@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -240,15 +241,42 @@ class Operations(unittest.TestCase):
 
 
 class LiveOperator(common.Isolated, common.fixture.ServerCase):
-    def test_operator_reads_the_running_host_and_board(self):
+    def install_test_release(self):
+        staged = self.root / "staged"
+        for component, entry, package in (("legatus", "legatus.py", "legatuslib"),
+                                          ("lyra-link", "lyra_link.py", "lyralib")):
+            src = common.SCRIPTS.parents[1] / component / "scripts"
+            dest = staged / "connectors" / component / "scripts"
+            (dest / package).mkdir(parents=True)
+            shutil.copy2(src / entry, dest / entry)
+            for module in (src / package).glob("*.py"):
+                shutil.copy2(module, dest / package / module.name)
+        probe = Path("connectors/lyra-link/pin-probe.txt")
+        (staged / probe).write_bytes(b"fixture\n")
+
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(staged), "-c", "user.name=Fixture",
+                                            "-c", "user.email=fixture@lyra.invalid", *args], text=True,
+                                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).strip()
+
+        git("init", "-q")
+        git("add", "connectors")
+        git("-c", "commit.gpgSign=false", "commit", "-qm", "Doctor pin fixture")
+        git("-c", "tag.gpgSign=false", "tag", "pin-test")
+        tree = git("rev-parse", "HEAD^{tree}")
+        self.cli("install", "--from", str(staged), "--tag", "pin-test", "--tree", tree)
+        return self.state / "release/pin-test" / probe
+
+    def test_installed_doctor_checks_the_running_host_board_and_release_pin(self):
+        probe = self.install_test_release()
+        launcher = [sys.executable, "-B", str(self.state / "legatus.py")]
         user = self.owner()
         Path(self.definition["providers"]["agy"]["profile_dir"]).mkdir()
         handle = "agy-test"
         status, invite = user.call("POST", "/api/v1/admin/invites", {"handle": handle})
         self.assertEqual(status, 200)
         self.cli("join", handle, "--invite", "-", stdin=invite["code"] + "\n")
-        proc = subprocess.Popen([sys.executable, "-B", str(common.SCRIPTS / "legatus.py"), "run",
-                                 "--service-paths", str(self.state), str(self.cfg)],
+        proc = subprocess.Popen([*launcher, "run", "--service-paths", str(self.state), str(self.cfg)],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         try:
@@ -276,6 +304,30 @@ class LiveOperator(common.Isolated, common.fixture.ServerCase):
             table = self.cli("status").stdout.strip().splitlines()
             data = dict(zip(table[0].split("\t"), table[1].split("\t")))
             self.assertRegex(data["UPTIME"], r"^\d+s$")
+            # Use the installed modules and launcher. Only the unrelated,
+            # machine-wide legacy process inventory is fixed for this fixture.
+            doctor_runner = """
+import runpy, sys
+from unittest.mock import patch
+sys.argv = sys.argv[1:]
+with patch("legatuslib.health.process_commands", return_value=[]):
+    runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+            def doctor():
+                return subprocess.run([sys.executable, "-B", "-c", doctor_runner, launcher[-1], "doctor"],
+                                      cwd=self.state / "release/pin-test/connectors/legatus/scripts",
+                                      capture_output=True, text=True, timeout=60,
+                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+            healthy = doctor()
+            self.assertEqual(healthy.returncode, 0, healthy.stdout + healthy.stderr)
+            self.assertIn("OK\thost\trelease trees\tpin-test (", healthy.stdout)
+            probe.chmod(0o600)
+            probe.write_bytes(b"changed fixture\n")
+            changed = doctor()
+            self.assertEqual(changed.returncode, 1, changed.stdout + changed.stderr)
+            failures = [line for line in changed.stdout.splitlines() if line.startswith("FAIL\t")]
+            self.assertEqual(failures, ["FAIL\thost\trelease trees\tinstalled lyra-link tree mismatch"])
         finally:
             if proc.poll() is None:
                 self.cli("stop", check=False)
