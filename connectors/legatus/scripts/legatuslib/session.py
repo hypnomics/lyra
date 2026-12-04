@@ -239,15 +239,16 @@ class Session:
         return model_adapter.clean_catalog({"hot_switch": bool(models), "models": models,
                                             "source": "acp"}) or model_adapter.unavailable()
 
-    def switch(self, cfg, model, effort, **kwargs):
+    def switch(self, cfg, model, effort, *, on_target, **kwargs):
         # ModelControl calls this on a worker thread while the claim loop awaits its ack.
-        return asyncio.run_coroutine_threadsafe(self.apply_model(model, effort), self.loop).result()
+        return asyncio.run_coroutine_threadsafe(self.apply_model(model, effort, on_target=on_target), self.loop).result()
 
-    async def apply_model(self, model, effort):
+    async def apply_model(self, model, effort, *, on_target=None):
         raw = self.choices.resolve(model, effort, self.adapter.models.get("currentModelId"))
         if raw is None:
             return dict(ok=False, error="unsupported")
-        selected = self.choices.selection(raw)
+        if on_target is not None:
+            on_target(raw)
         try:
             await self.adapter.set_model(raw)
         except (asyncio.TimeoutError, TimeoutError):
@@ -262,7 +263,8 @@ class Session:
                     await self.adapter.close()
                     failures += 1
                     continue
-                if self.choices.selection(self.adapter.models.get("currentModelId")) != selected:
+                current = self.adapter.models.get("currentModelId")
+                if current != raw or (effort is not None and self.choices.selection(current)[1] != effort):
                     return dict(ok=False, error="model_switch_timeout: replacement did not report the requested model")
                 break
             else:
@@ -272,6 +274,7 @@ class Session:
             return dict(ok=False, error=getattr(exc, "kind", "model_switch_failed"))
         if self.models is not None:
             self.models.pending = self.catalog()
+        selected = self.choices.selection(raw)
         return dict(ok=True, model=selected[0], effort=selected[1])
 
     async def open_adapter(self):
@@ -300,7 +303,7 @@ class Session:
                                 self.ca_bundle, self.capabilities)
         await self.open_adapter()
         self.models = model_adapter.ModelControl(self.handle, {}, discover=self.catalog, apply=self.switch,
-                                                 accept_model_labels=False)
+                                                 require_target_id=True)
         await self.beat(False)
         self.save(phase="idle", message_id=None, last_error=recovery_error)
 
@@ -320,12 +323,14 @@ class Session:
             self.models.pending = self.catalog()
         payload = self.models.decorate(self.presence(live is not None and not self.stop.is_set(), busy))
         status = payload["status"]
+        # Keep the raw ACP identity local to reconciliation. The board receives logical choices.
+        observed = {**status, "target_id": self.adapter.models.get("currentModelId") if status["attached"] else None}
         answer = await asyncio.to_thread(self.client.checkin, payload)
         self.catalog_connection = live
         control = answer.get("model_control")
         request = (control or {}).get("request") or {}
         await asyncio.to_thread(self.models.after_checkin, self.client, answer, busy,
-                                "model_catalog" in payload, status, settle_replaced=True)
+                                "model_catalog" in payload, observed, settle_replaced=True)
         # A replacement can also arrive while the board is acknowledging its
         # predecessor. Recheck an active directive until the board reports none.
         self.awaiting_reconciliation = bool(request) or any(
