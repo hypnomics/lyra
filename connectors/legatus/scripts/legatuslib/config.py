@@ -9,6 +9,9 @@ from .connector import check_url, store
 from .events import DEFAULT_SHOW_PROGRAM_NAMES
 
 
+DEFAULT_LYRA_PROVIDERS = {"agy": "google", "google": "google", "anthropic": "anthropic", "openai": "openai"}
+
+
 def local_path(value):
     path = Path(value).expanduser().resolve()
     cloud = {"google drive", "icloud drive", "iclouddrive", "mobile documents", "cloudstorage"}
@@ -68,7 +71,12 @@ def load():
         workspace = local_path(row["workspace"]).resolve(strict=True)
         if not workspace.is_dir() or not any(workspace.is_relative_to(root) for root in roots):
             raise ValueError("workspace outside configured roots")
-        provider = cfg["providers"][row["provider"]]
+        provider_key = row["provider"]
+        provider = cfg["providers"][provider_key]
+        lyra_provider = provider.get("lyra_provider", DEFAULT_LYRA_PROVIDERS.get(provider_key))
+        if "lyra_provider" in provider and (not isinstance(lyra_provider, str) or not lyra_provider.strip()
+                                            or len(lyra_provider) > 40 or not lyra_provider.isprintable()):
+            raise ValueError("lyra_provider must be a nonempty provider name of at most 40 characters")
         argv = provider["command"]
         if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x for x in argv):
             raise ValueError("provider command must be a nonempty argv list")
@@ -87,7 +95,8 @@ def load():
         show_program_names = row.get("show_program_names", cfg.get("show_program_names", DEFAULT_SHOW_PROGRAM_NAMES))
         if type(show_program_names) is not bool:
             raise ValueError("show_program_names must be a boolean")
-        sessions[handle] = dict(show_program_names=show_program_names, handle=handle, provider=row["provider"], argv=argv + args, env=env,
+        sessions[handle] = dict(handle=handle, provider=provider_key, lyra_provider=lyra_provider,
+                                argv=argv + args, env=env, show_program_names=show_program_names,
                                 workspace=workspace, **capabilities,
                                 permission_policy=policy, teammate_policy=teammate_policy, guest_policy=guest_policy,
                                 profile_dir=profile, server=server, ca_bundle=cfg.get("ca_bundle"))

@@ -39,7 +39,7 @@ def main(argv=None):
         elif args.command == "run":
             return 0 if asyncio.run(host.run(root, configs, args.once)) else 1
         elif args.command == "status":
-            print("HANDLE\tPRINCIPAL_ID\tPHASE\tMESSAGE\tMODEL\tLAST ERROR\tSTOP REASON")
+            print("HANDLE\tPRINCIPAL_ID\tPHASE\tMESSAGE\tMODEL\tLAST ERROR\tSTOP REASON\tEFFORT")
             for h in configs:
                 data = store.read_json(store.hdir(h) / "status.json") or {}
                 credentials = store.creds_path(h)
@@ -48,7 +48,7 @@ def main(argv=None):
                     config.check_private(credentials)
                     principal_id = (store.read_json(credentials) or {}).get("principal_id") or "-"
                 print("\t".join([h, str(principal_id), data.get("phase", "offline")] + [
-                    str(data.get(k) or "-") for k in ("message_id", "model", "last_error", "stop_reason")]))
+                    str(data.get(k) or "-") for k in ("message_id", "model", "last_error", "stop_reason", "effort")]))
         else:
             if not host.request(root, args.command, handle)["ok"]:
                 raise ValueError("no matching active turn or host operation")

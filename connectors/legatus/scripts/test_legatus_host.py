@@ -19,6 +19,7 @@ import test_server as fixture
 from legatuslib import attachments, config, host
 from legatuslib.acp import AcpSession
 from legatuslib.connector import LyraError, model_adapter, store
+from legatuslib.models import ModelChoices
 from legatuslib.session import INTRODUCTION_VERSION, NO_TEXT, REPLY_ATTEMPTS, Session, TRUNCATED
 
 
@@ -78,6 +79,28 @@ class UnitTests(Isolated, unittest.TestCase):
         self.save_config()
         with self.assertRaisesRegex(ValueError, "show_program_names"):
             config.load()
+
+    def test_model_choices_keep_plain_ids_and_group_the_bare_variant(self):
+        choices = ModelChoices([{"modelId": raw, "name": name} for raw, name in
+                               (("auto", "Neon"), ("max", "Neon (max)"), ("hi", "Neon (XHIGH)"),
+                                ("plain", "Orchestrator (Neon)"))])
+        neon, plain = choices.catalog("plain")
+        self.assertEqual((neon["id"], neon["efforts"], neon["default_effort"]), ("Neon", ["XHigh", "Max"], None))
+        self.assertEqual((plain["id"], plain["label"], plain["efforts"]), ("plain", "Orchestrator (Neon)", []))
+        self.assertEqual(choices.resolve("Neon", None, "plain"), "auto")
+        self.assertEqual(choices.resolve(None, "Max", "hi"), "max")
+        self.assertIsNone(choices.resolve("plain", "High", "hi"))
+
+    def test_provider_alias_keeps_local_session_identity(self):
+        provider = self.definition["providers"].pop("agy")
+        self.definition["providers"]["work-profile"] = provider
+        self.definition["sessions"][0]["provider"] = "work-profile"
+        self.save_config()
+        self.assertIsNone(config.load()[1]["agy-test"]["lyra_provider"])
+        provider["lyra_provider"] = "openai"
+        self.save_config()
+        cfg = config.load()[1]["agy-test"]
+        self.assertEqual((cfg["provider"], cfg["lyra_provider"]), ("work-profile", "openai"))
 
     def test_config_boundaries(self):
         _, cfg = config.load()
@@ -878,11 +901,72 @@ class Loopback(Isolated, fixture.ServerCase):
             self.assertEqual(self.answers(fresh), ["hello world"])
         asyncio.run(verify())
 
-    def model_script(self, current, available=("small", "large")):
+    def model_script(self, current, available=("small", "large"), labels=None):
         self.fake([{"update": {"sessionUpdate": "agent_message_chunk",
                                "content": {"type": "text", "text": current}}}],
                   session={"models": {"currentModelId": current, "availableModels": [
-                      {"modelId": m, "name": m} for m in available]}})
+                      {"modelId": m, "name": (labels or {}).get(m, m)} for m in available]}})
+
+    def test_effort_switch_round_trip_uses_opaque_acp_ids(self):
+        entries = [{"modelId": key, "name": label} for key, label in (
+            ("m7", "Neon (HIGH)"), ("orch", "Orchestrator (Neon)"), ("m2", "Neon (minimal)"),
+            ("m5", "Neon (Medium)"), ("m3", "Neon (Low)"))]
+        self.fake([], session={"models": {"currentModelId": "m5", "availableModels": entries}})
+
+        async def verify():
+            worker = self.session()
+            await worker.connect()
+            try:
+                view = self.app.presence_view(self.pid)
+                neon, orch = view["model_catalog"]["models"]
+                self.assertEqual((neon["id"], neon["efforts"], neon["default_effort"]),
+                                 ("Neon", ["Minimal", "Low", "Medium", "High"], "Medium"))
+                self.assertEqual((orch["label"], orch["efforts"]), ("Orchestrator (Neon)", []))
+                self.assertEqual((view["status"]["model"], view["status"]["effort"]), ("Neon", "Medium"))
+                for request, expected in (({"effort": "High"}, ("Neon", "High")),
+                                          ({"model": "orch"}, ("orch", None)),
+                                          ({"model": "Neon", "effort": "Low"}, ("Neon", "Low"))):
+                    status, result = self.owner_client.call("PUT", f"/api/v1/admin/principals/{self.pid}/model-config", request)
+                    self.assertEqual(status, 200, result)
+                    await worker.beat(False)
+                    await worker.beat(False)
+                    ack = self.app.model_config_view(self.pid)
+                    self.assertEqual((ack["status"], ack["applied_model"], ack["applied_effort"]), ("applied", *expected))
+                    view = self.app.presence_view(self.pid)
+                    self.assertEqual((view["status"]["model"], view["status"].get("effort")), expected)
+                    self.assertEqual(view["model_catalog"]["models"][0]["default_effort"], expected[1])
+                self.assertEqual(await worker.apply_model("Neon", "Max"), {"ok": False, "error": "unsupported"})
+            finally:
+                await worker.adapter.close()
+        asyncio.run(verify())
+        trace = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([r["params"]["modelId"] for r in trace if r.get("method") == "session/set_model"],
+                         ["m7", "orch", "m3"])
+
+    def test_context_ring_reports_only_valid_usage_on_the_attached_session(self):
+        self.fake([{"update": {"sessionUpdate": "usage_update", "used": 1, "size": 8}}])
+        self.send("measure")
+        async def verify():
+            worker = self.session()
+            await worker.connect()
+            try:
+                view = self.app.presence_view(self.pid)
+                self.assertEqual(view["provider"], "google")
+                self.assertNotIn("context_pct", worker.presence(True, False)["status"])
+                self.assertIsNone(view["status"].get("context_pct"))
+                self.assertTrue(await worker.step(once=True))
+                self.assertEqual(self.app.presence_view(self.pid)["status"]["context_pct"], 13)
+                for usage, expected in (({"used": 4, "size": 0}, 13), ({"used": 200, "size": 10}, 100),
+                                        ({"used": -1, "size": 10}, 0)):
+                    worker.on_event({"kind": "usage", "usage": usage})
+                    self.assertEqual(worker.presence(True, False)["status"]["context_pct"], expected)
+                self.assertNotIn("context_pct", worker.presence(False, False)["status"])
+                await worker.adapter.close()
+                await worker.open_adapter()
+                self.assertNotIn("context_pct", worker.presence(True, False)["status"])
+            finally:
+                await worker.adapter.close()
+        asyncio.run(verify())
 
     def test_restart_reconciles_replaced_switch_before_prompt(self):
         self.model_script("small", ("small", "medium", "large"))
@@ -1038,7 +1122,7 @@ class Loopback(Isolated, fixture.ServerCase):
             self.cli("stop")
             self.assertEqual(proc.wait(timeout=20), 0)
 
-    def switch_timeout(self, observed):
+    def switch_timeout(self, observed, effort_only=False):
         # Only this peer delays set_model. Its original child can still finish
         # the request after the host's timeout. A new child reads the new script.
         peer = self.root / "delayed.py"
@@ -1053,15 +1137,17 @@ class Loopback(Isolated, fixture.ServerCase):
             "FakeAgent.handle = handle\nmain()\n", encoding="utf-8")
         self.definition["providers"]["agy"]["command"][2] = str(peer)
         self.save_config()
-        self.model_script("small")
+        labels = {"small": "Neon (Low)", "large": "Neon (High)"} if effort_only else None
+        self.model_script("small", labels=labels)
         async def verify():
             worker = self.session()
             await worker.connect()
             old = worker.adapter.connection
             try:
-                self.model_script(observed)
+                self.model_script(observed, labels=labels)
                 path = f"/api/v1/admin/principals/{self.pid}/model-config"
-                st, payload = self.owner_client.call("PUT", path, {"model": "large"})
+                request = {"effort": "High"} if effort_only else {"model": "large"}
+                st, payload = self.owner_client.call("PUT", path, request)
                 self.assertEqual(st, 200, payload)
                 msg = self.send("queued during switch")
                 ack = worker.client.model_config_ack
@@ -1096,6 +1182,9 @@ class Loopback(Isolated, fixture.ServerCase):
 
     def test_mismatch_after_switch_timeout(self):
         self.switch_timeout("small")
+
+    def test_replacement_on_same_model_with_wrong_effort_fails(self):
+        self.switch_timeout("small", effort_only=True)
 
     def test_handshake_timeout_isolated_from_sibling(self):
         other = "test-timeout-sibling"
