@@ -507,6 +507,41 @@ class Loopback(Isolated, fixture.ServerCase):
                 self.cli("run", "--once")
                 self.assertEqual(self.answers(message), [expected])
 
+    def test_control_marker_preserves_permission_denial(self):
+        def text(value):
+            return {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": value}}}
+
+        denied = {"permission": {"toolCall": {"toolCallId": "t", "kind": "execute"},
+                                 "options": [{"kind": "reject_once", "optionId": "r"}]}}
+        marker = [text(" \n<no-"), text("rep"), text("ly>\t")]
+        plan = {"update": {"sessionUpdate": "plan", "entries": []}}
+        reason = ("Stopped: this host's read-only setting doesn't allow running commands. "
+                  "Ask the host owner for more access, or ask again without that step.")
+        for label, steps, expected in [
+                ("denied split marker", [denied, *marker], [reason]),
+                ("denied whole marker", [denied, text("<no-reply>")], [reason]),
+                ("denied marker before plan", [denied, *marker, plan], [reason]),
+                ("denied after narration", [text("Checking."), denied, *marker], ["Checking.\n" + reason]),
+                ("real explanation", [denied, text("I can explain.")], ["I can explain."]),
+                ("mixed explanation", [denied, *marker, text("I can explain.")], [" \n\tI can explain."]),
+                ("explanation before trailing step", [denied, text("Access was denied."), plan],
+                 ["Access was denied.\nEnded after a tool step, without a final answer."]),
+                ("later marker after explanation", [denied, text("Access was denied."), plan, *marker],
+                 ["Access was denied.\n" + reason]),
+                ("plain split marker", marker, [])]:
+            with self.subTest(label=label):
+                self.fake(steps)
+                msg = self.send(label)
+                self.cli("run", "--once")
+                self.assertEqual(self.answers(msg), expected)
+                mid = msg["id"]
+                view = self.app.message_view(mid)
+                record = store.ledger_get(self.h, mid)
+                self.assertEqual(record["state"], "acked")
+                self.assertEqual(record.get("outcome"), None if expected else "no_reply")
+                self.assertEqual([(r["by"], r["emoji"]) for r in view["reactions"]],
+                                 [] if expected else [(self.pid, "👍")])
+
     def test_pingpong_stops_after_one_acknowledgement(self):
         other = self.join_sibling()
         status, result = self.agent_client.call("POST", "/api/v1/messages", {"to": other, "body": "All done."})

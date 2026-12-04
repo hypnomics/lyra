@@ -14,7 +14,7 @@ import time
 from .connector import Client, LyraError, model_adapter, store
 from . import attachments, config, identity
 from .acp import AcpSession
-from .events import NO_TEXT, Summary
+from .events import NO_REPLY, NO_TEXT, Summary
 from .jsonrpc import RpcError, TransportError
 from .models import ModelChoices
 
@@ -26,7 +26,6 @@ REPLY_ATTEMPTS = 5
 TRUNCATED = "(truncated)"
 # Version 1 predates the CLI guidance and was stored as introduced=True.
 INTRODUCTION_VERSION = 3
-NO_REPLY = "<no-reply>"
 
 
 def turn_policy(cfg, sender_kind):
@@ -525,7 +524,7 @@ class Session:
                     reason, error = "error", getattr(exc, "kind", "agent_error")
                 body = self.summary.reply or ("The agent could not complete this turn." if error else NO_TEXT)
             self.persist_session()
-            if body.strip() == NO_REPLY:
+            if body.strip() == NO_REPLY and self.summary.last_denial is None:
                 rec = store.ledger_set(self.handle, mid, state="no_reply_pending", reply=None, outcome="no_reply")
                 deliver = self.finish_no_reply
             else:

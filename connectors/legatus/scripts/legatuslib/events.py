@@ -17,6 +17,7 @@ except ImportError:  # Windows has no Unix account database.
 
 TAG_REDACTION = '<redacted>'
 NO_TEXT = 'The turn produced no text.'
+NO_REPLY = '<no-reply>'
 STEP_END = 'Ended after a tool step, without a final answer.'
 DENIED_ACTIONS = {'execute': 'running commands', 'edit': 'editing files', 'delete': 'deleting files',
                   'move': 'moving files', 'fetch': 'fetching web pages'}
@@ -413,7 +414,8 @@ class Summary:
     self.chunks = []
     self._step_offsets = [0]
     self._text_length = 0
-    self._denial = None
+    self.last_denial = None
+    self._denial_step = -1
     self._final_progress = None
     self._has_final_answer = False
     self.reply = self._last = self._sent = None
@@ -437,18 +439,26 @@ class Summary:
     self._final_progress = self.text.clean(transcript)
     end = offsets[-1]
     answer = self.text.clean(transcript[end:]) if end else self._final_progress
-    self._has_final_answer = bool(answer.strip())
+    # Decide only after ACP chunks have been joined and step boundaries resolved.
+    denied_marker = self.last_denial is not None and NO_REPLY in answer and not answer.replace(NO_REPLY, '').strip()
+    self._has_final_answer = bool(answer.strip()) and not denied_marker
     if self._has_final_answer:
       return answer
     narration = ''
-    for start in reversed(offsets[:-1]):
+    narration_step = -1
+    for step in range(len(offsets) - 2, -1, -1):
+      start = offsets[step]
       segment = transcript[start:end]
-      if segment.strip():
+      substantive = segment.replace(NO_REPLY, '') if self.last_denial else segment
+      if substantive.strip():
         narration = self.text.clean(segment).rstrip()
+        narration_step = step
         break
       end = start
-    if self._denial:
-      tool, policy = self._denial
+    # A later substantive explanation follows the usual trailing-step rule.
+    # An explicit attempt to go silent must still surface this turn's denial.
+    if self.last_denial and (denied_marker or narration_step < self._denial_step):
+      tool, policy = self.last_denial
       if self.guest:
         allowed = 'cannot run tools' if policy == 'deny_all' else 'can only read'
         ending = f'Stopped: guest messages {allowed} here. Ask again without that step.'
@@ -494,10 +504,8 @@ class Summary:
     elif kind == 'message.delta':
       self.chunks.append(event['text'])
       self._text_length += len(event['text'])
-      if event['text'].strip():
-        self._denial = None
-        if self.headline == '':
-          self.headline = None  # Public answer text can now replace the generic activity.
+      if event['text'].strip() and self.headline == '':
+        self.headline = None  # Public answer text can now replace the generic activity.
       self._dirty = True
     elif kind == 'tool.started':
       tool = event['tool_kind']
@@ -521,7 +529,8 @@ class Summary:
       tool = event.get('tool')
       name = tool if isinstance(tool, str) and tool in TOOL_KINDS else 'other'
       policy = event['policy']
-      self._denial = (name, policy)
+      self.last_denial = (name, policy)
+      self._denial_step = len(self._step_offsets) - 1
       setting = POLICY_LABELS.get(policy, 'current policy')
       self._tool(event['id'], 'denied', f'Permission denied for `{name}` ({setting})')
     elif kind == 'tool.finished' and event['id'] in self.tools:
