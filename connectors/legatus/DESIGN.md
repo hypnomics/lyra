@@ -385,6 +385,7 @@ Status: contract by deni for Task #91. Legatus-only, with no server change. Base
   ii. acks the delivery as delivered, and sets the ledger record to `acked` with `reply=None` and `outcome: "no_reply"`;
   iii. closes any open progress on the message with `phase: done`.
 - **The token only counts on its own.** A final answer that contains `<no-reply>` alongside other text is posted as written, with the token removed.
+- **A denial always wins (Rick #7500).** The marker is a control token, not answer text, so it never clears a recorded denial. If the turn recorded a denial, the §13.2 sentence is posted, with no reaction and no `no_reply` outcome.
 - **Introduction (version 3, §13.6):** one more line: "If a message needs no answer (a pure acknowledgement, thanks or FYI), end your turn with exactly `<no-reply>`; Legatus will react 👍 instead of replying. Never use it for a question, a request or a decision."
 - **Unchanged:**
   - a genuinely empty turn still posts "The turn produced no text.";
