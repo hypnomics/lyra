@@ -140,6 +140,25 @@ def validate(cfg, *, allow_empty=False):
             raise ValueError("provider env must contain environment variable names and string values")
         profile_dir = row.get("profile_dir", provider.get("profile_dir"))
         profile = local_path(profile_dir) if profile_dir else None
+        quota_cmd = provider.get("quota_cmd")
+        if quota_cmd is not None and (not isinstance(quota_cmd, list) or not quota_cmd or
+                                      not all(isinstance(arg, str) and arg and "\x00" not in arg for arg in quota_cmd)):
+            raise ValueError("quota_cmd must be a nonempty argv list")
+        interval = provider.get("quota_interval_seconds", cfg.get("quota_interval_seconds", 180))
+        if type(interval) is not int or interval < 60:
+            raise ValueError("quota_interval_seconds must be an integer of at least 60")
+        profile_env = provider.get("profile_env")
+        profile_arg = provider.get("profile_arg", "--gemini-dir" if lyra_provider == "google" and not profile_env else None)
+        if profile_arg is not None and (not isinstance(profile_arg, str) or not profile_arg.startswith("-") or "\x00" in profile_arg):
+            raise ValueError("profile_arg must be a command-line flag")
+        if profile_env is not None and (not isinstance(profile_env, str) or not profile_env or
+                                        "=" in profile_env or "\x00" in profile_env):
+            raise ValueError("profile_env must be an environment variable name")
+        if quota_cmd and profile and not (profile_arg or profile_env):
+            raise ValueError("a profile-scoped quota_cmd requires profile_arg or profile_env")
+        account_report = row.get("account_report", False)
+        if type(account_report) is not bool:
+            raise ValueError("account_report must be a per-session boolean")
         capabilities = {k: row.get(k, cfg.get(k)) for k in ("images", "files") if k in row or k in cfg}
         if any(type(v) is not bool for v in capabilities.values()):
             raise ValueError("images and files must be booleans")
@@ -148,6 +167,8 @@ def validate(cfg, *, allow_empty=False):
             raise ValueError("show_program_names must be a boolean")
         sessions[handle] = dict(handle=handle, drain_seconds=drain, provider=provider_key, lyra_provider=lyra_provider,
                                 argv=argv + args, env=env, show_program_names=show_program_names,
+                                account_report=account_report, quota_cmd=quota_cmd, quota_interval_seconds=interval,
+                                profile_arg=profile_arg, profile_env=profile_env,
                                 workspace=workspace, enforces_read_permission=enforces_reads, **capabilities,
                                 permission_policy=policy, teammate_policy=teammate_policy, guest_policy=guest_policy,
                                 profile_dir=profile, server=server, ca_bundle=cfg.get("ca_bundle"))

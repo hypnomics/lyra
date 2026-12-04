@@ -52,7 +52,8 @@ def bootstrap(args, handle):
         raise ValueError("supply --server or --from when adding the first session on a new host")
     root = config.local_path("~/legatus")
     workspace = config.local_path(args.workspace) if args.workspace else root
-    return {"server": check_url(server), "providers": {"agy": {"command": ["agy", "acp"]}},
+    return {"server": check_url(server), "providers": {"agy": {"command": ["agy", "acp"],
+            "quota_cmd": ["agy", "-p", "/quota", "--output-format", "json"], "profile_arg": "--gemini-dir"}},
             "workspaces": [str(workspace)], "sessions": []}
 
 

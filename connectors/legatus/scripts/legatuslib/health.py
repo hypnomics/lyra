@@ -10,6 +10,8 @@ import time
 
 from . import config, host, layout, service
 from .connector import Client, LyraError, check_url, store
+from .pool import diagnostic
+from .quota import local_identity
 
 
 def inspect_session(root, handle):
@@ -28,7 +30,7 @@ def cell(value):
 
 def print_status(configs):
     root, _ = service.paths()
-    print("HANDLE\tPRINCIPAL_ID\tPHASE\tMESSAGE\tMODEL\tLAST ERROR\tSTOP REASON\tEFFORT\tCONTEXT\tUPTIME")
+    print("HANDLE\tPRINCIPAL_ID\tPHASE\tMESSAGE\tMODEL\tLAST ERROR\tSTOP REASON\tEFFORT\tCONTEXT\tUPTIME\tPOOL REPORTING")
     for handle in configs:
         live = inspect_session(root, handle)
         directory = store.hdir(handle)
@@ -43,7 +45,8 @@ def print_status(configs):
         uptime = live.get("uptime")
         values = [handle, row.get("principal_id"), phase, data.get("message_id"), data.get("model"),
                   data.get("last_error"), data.get("stop_reason"), data.get("effort"),
-                  f"{pct}%" if pct is not None else None, f"{uptime}s" if uptime is not None else None]
+                  f"{pct}%" if pct is not None else None, f"{uptime}s" if uptime is not None else None,
+                  diagnostic(data.get("pool_reporting"))]
         print("\t".join(map(cell, values)))
 
 
@@ -278,7 +281,7 @@ def doctor():
             check(handle, "CLI root and marker", lambda: marker_check(directory, handle, creds, check_url(raw["server"]), cli=cli))
             check(handle, "board presence", lambda: presence_check(raw, creds, handle))
             def modes():
-                for name in ("acp-session.json", "status.json", "ledger.json", "agent.stderr.log"):
+                for name in ("acp-session.json", "status.json", "ledger.json", "agent.stderr.log", "account-binding.json"):
                     path = directory / name
                     if os.path.lexists(path):
                         private_path(path)
@@ -287,6 +290,11 @@ def doctor():
             for label in ("CLI root and marker", "board presence", "session file modes"):
                 print(f"SKIP\t{handle}\t{label}\tprivate session credentials unavailable")
         live = inspect_session(root, handle)
+        if creds is not None:
+            saved = live or store.read_json(directory / "status.json") or {}
+            print(f"INFO\t{handle}\tpool reporting\t{diagnostic(saved.get('pool_reporting'))}")
+            if row.get("lyra_provider") == "google" and not local_identity(row):
+                print(f"INFO\t{handle}\taccount identity\tno readable account email in profile files (possible OS keyring)")
         check(handle, "provider sign-in", lambda: profile_check(row, raw, live))
         if commands is not None:
             roles = process_roles(handle, commands)

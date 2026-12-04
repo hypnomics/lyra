@@ -18,6 +18,8 @@ from .acp import AcpSession
 from .events import NO_REPLY, NO_TEXT, Summary, guest_denial
 from .jsonrpc import RpcError, TransportError
 from .models import ModelChoices
+from .pool import PoolReporting
+from .quota import QuotaCache
 
 
 # Fallback sizes for an explicit server rejection when the server supplies no limit.
@@ -83,8 +85,8 @@ def join(cfg, invite):
     principal_id = res["principal"]["id"]
     if type(principal_id) is not int or principal_id <= 0:
         raise ValueError("join returned an invalid principal ID")
-    data = json.dumps({"server": client.base, "token": res["token"], "principal_id": principal_id}).encode()
-    store.atomic_write_bytes(store.creds_path(h), data, private_acl=True)
+    identity.private_json(store.creds_path(h), {"server": client.base, "token": res["token"],
+                          "principal_id": principal_id, **identity.secret_field(res)})
     pending.unlink(missing_ok=True)
     return principal_id
 
@@ -110,7 +112,7 @@ class ACPClient(Client):
 
 class Session:
     """Each handle has one claim loop. ACP stays on the event loop during HTTP I/O."""
-    def __init__(self, cfg, stop, *, force_due=lambda at=None: False):
+    def __init__(self, cfg, stop, *, force_due=lambda at=None: False, quota_cache=None):
         self.cfg, self.stop = cfg, stop
         self.force_due = force_due
         self.active_mid = None
@@ -130,6 +132,8 @@ class Session:
             raise ValueError(f"no credentials for the configured server in {credentials}")
         self.ca_bundle = creds.get("ca_bundle") or cfg["ca_bundle"]
         self.client = ACPClient(cfg["server"], creds["token"], self.ca_bundle)
+        self.pool = PoolReporting(cfg, self.directory, creds, quota_cache or QuotaCache())
+        self.owns_quota_cache = quota_cache is None
         self.capabilities = identity.capabilities(cfg, creds.get("capabilities", {}))
         self.progress_bullet_tag = False
         self.state_path = self.directory / "acp-session.json"
@@ -349,6 +353,7 @@ class Session:
         self.persist_session()
 
     async def connect(self, recovery_error=None):
+        self.pool.check_membership = True
         me = await asyncio.to_thread(self.client.me)
         self.principal = me["principal"]
         if self.principal["handle"] != self.handle:
@@ -384,7 +389,9 @@ class Session:
                 "capabilities": self.capabilities, "status": status}
 
     async def checkin(self, payload):
-        answer = await asyncio.to_thread(self.client.checkin, payload)
+        answer = await asyncio.to_thread(self.pool.exchange, self.client, payload)
+        if self.pool.view != self.status.get("pool_reporting"):
+            self.save(pool_reporting=self.pool.view)
         self.progress_bullet_tag = answer.get("progress_bullet_tag") is True
         self.summary.tagged = self.progress_bullet_tag
         return answer
@@ -875,11 +882,13 @@ class Session:
                         self.catalog_connection = None
                         try:
                             async with self.presence_lock:
-                                await asyncio.to_thread(self.client.checkin, self.presence(False, False))
+                                await self.checkin(self.presence(False, False))
                         except LyraError:
                             pass
                 if await self.retry_delay(failures):
                     failures += 1
         finally:
+            if self.owns_quota_cache:
+                self.pool.cache.close()
             self.save(phase="stopped", message_id=None)
         return True

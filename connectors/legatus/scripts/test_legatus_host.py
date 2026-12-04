@@ -1316,6 +1316,50 @@ class Loopback(Isolated, fixture.ServerCase):
                 await worker.adapter.close()
         asyncio.run(exercise())
 
+    def test_quota_poll_does_not_block_a_turn_or_strip_account_on_drain_and_detach(self):
+        from legatuslib.quota import QuotaCache
+        self.seed_legacy_pool("google", "Fixture", reporter_principal_id=self.pid, member_pids=[self.pid])
+        msg = self.send("hello")
+        self.fake([{"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "done"}}}])
+        started, release = threading.Event(), threading.Event()
+        def poll(cfg):
+            started.set()
+            release.wait(35)
+            return [{"name": "weekly", "used_pct": 0}]
+        cache = QuotaCache(runner=poll)
+        async def exercise():
+            cfg = config.load()[1][self.h]
+            profile = cfg["profile_dir"]
+            profile.mkdir()
+            (profile / "google_accounts.json").write_text('{"active":"fixture@example.test"}')
+            cfg.update(account_report=True, quota_cmd=["fixture-quota"])
+            worker = Session(cfg, asyncio.Event(), quota_cache=cache)
+            checkin, step = worker.client.checkin, worker.step
+            beats = []
+            def capture(payload):
+                beats.append(payload)
+                return checkin(payload)
+            async def drain_after_turn(once):
+                handled = await step(once)
+                worker.stop.set()
+                await worker.announce_draining()
+                return handled
+            with patch.object(worker.client, "checkin", capture), patch.object(worker, "step", drain_after_turn):
+                self.assertTrue(await asyncio.wait_for(worker.run(once=True), 25))
+            self.assertTrue(started.is_set())
+            self.assertEqual(self.answers(msg), ["done"])
+            self.assertTrue(any(p["status"].get("gate") == "draining" for p in beats))
+            self.assertFalse(beats[-1]["status"]["attached"])
+            self.assertTrue(all(p["account"] == beats[0]["account"] and "usage" not in p for p in beats))
+        try:
+            asyncio.run(exercise())
+        finally:
+            release.set()
+            with cache.lock:
+                workers = [e.worker for e in cache.entries.values() if e.worker]
+            for thread in workers:
+                thread.join(4)
+
     def test_outstanding_claim_on_each_side_of_drain_deadline(self):
         async def exercise():
             for expired in (False, True):

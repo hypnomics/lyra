@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 
 from . import config, layout
-from .connector import Client, LyraError, store
+from .connector import Client, LyraError, account, store
 
 
 CLI = Path(__file__).resolve().parents[3] / "lyra-link" / "scripts" / "lyra_link.py"
@@ -16,6 +16,11 @@ def cli_root(handle):
 
 def private_json(path, value):
     store.atomic_write_bytes(path, json.dumps(value).encode(), private_acl=True)
+
+
+def secret_field(data):
+    secret = data.get("account_secret")
+    return {"account_secret": secret} if account.is_valid_secret(secret) else {}
 
 
 def capabilities(cfg, saved):
@@ -95,5 +100,5 @@ def adopt(cfg, source, ca_bundle=None, *, existing_ok=False):
     prepare_cli(cfg, token, principal, ca, capabilities(cfg, saved))
     # Publishing the host credential last makes an interrupted import retryable.
     private_json(dest, {"server": cfg["server"], "token": token, "principal_id": pid, "ca_bundle": ca,
-                        "capabilities": saved})
+                        "capabilities": saved, **secret_field(old)})
     return pid
