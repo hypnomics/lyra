@@ -22,72 +22,94 @@ def plain_directory(path):
 def legacy_handles(root, configured):
     candidates = set(configured)
     old_roots = root / "roots"
-    if os.path.lexists(old_roots):
-        plain_directory(old_roots)
-        candidates.update(p.name for p in old_roots.iterdir() if os.path.lexists(p / store.LEGATUS_MARKER))
+    staged_roots = root / ".legacy-roots"
+    for parent in (old_roots, staged_roots):
+        if os.path.lexists(parent):
+            plain_directory(parent)
+            candidates.update(p.name for p in parent.iterdir() if os.path.lexists(p / store.LEGATUS_MARKER))
     for path in root.iterdir():
         if not path.name.startswith(".") and path.is_dir() and is_old_session(path):
             candidates.add(path.name)
-    candidates.update(h for h in RESERVED if (root / (".legacy-" + h)).exists())
-    moves = []
+    candidates.update(h for h in RESERVED if os.path.lexists(root / (".legacy-" + h)))
+    moves = {}
     for h in sorted(candidates):
         store.memory_handle(h)
         old = root / h
-        if h in RESERVED and not is_old_session(old):
+        if h in RESERVED:
             staging = root / (".legacy-" + h)
-            old = staging if staging.exists() else None
-        if (old is not None and os.path.lexists(old)) or os.path.lexists(old_roots / h):
-            moves.append((h, old, old_roots / h))
+            if not is_old_session(old):
+                old = staging
+            elif os.path.lexists(staging):
+                raise ValueError(f"two legacy states for {h}")
+        cli = old_roots / h
+        staged_cli = staged_roots / h
+        if os.path.lexists(staged_cli / store.LEGATUS_MARKER):
+            if os.path.lexists(cli):
+                raise ValueError(f"two legacy CLI roots for {h}")
+            cli = staged_cli
+        old = old if os.path.lexists(old) else None
+        cli = cli if os.path.lexists(cli) else None
+        if old is not None or cli is not None:
+            moves[h] = (old, cli)
+    return moves
+
+
+def check(root, configured):
+    """Return each pending handle's (state source, CLI source). Raise on conflicting copies."""
+    sessions = root / "sessions"
+    moves = legacy_handles(root, configured)
+    # A legacy handle named 'sessions' moves aside with all its contents.
+    # Only an actual destination namespace can contain a conflicting copy.
+    has_destinations = os.path.lexists(sessions) and not is_old_session(sessions)
+    if has_destinations:
+        plain_directory(sessions)
+        config.check_private(sessions, directory=True)
+    for h, (old, cli) in moves.items():
+        dest = sessions / h
+        if has_destinations and os.path.lexists(dest):
+            plain_directory(dest)
+            if old is not None:
+                raise ValueError(f"both old and new state exist for {h}")
+        if old is not None:
+            plain_directory(old)
+            config.check_private(old, directory=True)
+        if cli is not None:
+            plain_directory(cli)
+            marker = cli / store.LEGATUS_MARKER
+            config.check_private(marker)
+            if (store.read_json(marker) or {}).get("handle") != h:
+                raise ValueError(f"CLI marker does not match {h}")
+            if ((has_destinations and os.path.lexists(dest / "cli"))
+                    or (old is not None and os.path.lexists(old / "cli"))):
+                raise ValueError(f"two CLI roots for {h}")
     return moves
 
 
 def prepare(root, configured, *, migrate):
+    moves = check(root, configured)
     sessions = root / "sessions"
-    moves = legacy_handles(root, configured)
     if moves:
         if not migrate:
             raise ValueError("legacy state found; run legatus install or run to migrate it")
         from .host import exclusive
         with exclusive(root / "host.lock"):
+            check(root, configured)
             # These are valid old handles as well as new layout directory names.
             # Move each whole state aside first. The staging name survives a crash.
             for name in RESERVED:
                 path = root / name
                 if is_old_session(path):
-                    plain_directory(path)
-                    config.check_private(path, directory=True)
                     staging = root / (".legacy-" + name)
-                    if os.path.lexists(staging):
-                        raise ValueError(f"two legacy states for {name}")
                     path.rename(staging)
             old_roots = root / ".legacy-roots"
             if old_roots.is_dir():
                 for cli in list(old_roots.iterdir()):
                     if os.path.lexists(cli / store.LEGATUS_MARKER):
                         target = config.private_directory(root / "roots") / store.memory_handle(cli.name)
-                        if os.path.lexists(target):
-                            raise ValueError(f"two legacy CLI roots for {cli.name}")
                         cli.rename(target)
             config.private_directory(sessions)
             moves = legacy_handles(root, configured)
-            for h, old, cli in moves:
-                dest = sessions / h
-                if dest.exists():
-                    plain_directory(dest)
-                if old is not None and os.path.lexists(old):
-                    plain_directory(old)
-                    config.check_private(old, directory=True)
-                    if os.path.lexists(dest):
-                        raise ValueError(f"both old and new state exist for {h}")
-                if os.path.lexists(cli):
-                    plain_directory(cli)
-                    marker = cli / store.LEGATUS_MARKER
-                    config.check_private(marker)
-                    if (store.read_json(marker) or {}).get("handle") != h:
-                        raise ValueError(f"CLI marker does not match {h}")
-                    if os.path.lexists(dest / "cli") or (old is not None and os.path.lexists(old / "cli")):
-                        raise ValueError(f"two CLI roots for {h}")
-            for h, old, cli in moves:
+            for h, (old, cli) in moves.items():
                 dest = sessions / h
                 if old is not None and old.exists():
                     # Rewrite only known absolute runner-file locations. Doing
@@ -107,7 +129,7 @@ def prepare(root, configured, *, migrate):
                         if changed:
                             store.write_json(ledger, records)
                     old.rename(dest)
-                if cli.exists():
+                if cli is not None:
                     config.private_directory(dest)
                     cli.rename(dest / "cli")  # includes marker and CLI credentials
     else:

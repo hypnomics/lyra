@@ -10,7 +10,7 @@ from unittest.mock import Mock, call, patch
 
 from test_legatus_host import Isolated, fixture
 import legatus
-from legatuslib import config, host, identity, manage, release
+from legatuslib import config, host, identity, layout, manage, release
 from legatuslib.connector import store
 
 
@@ -259,6 +259,20 @@ class Roster(Isolated, unittest.TestCase):
         identity.private_json(old / "ledger.json", {"kept": True})
         config.load(migrate=True)
         self.assertEqual(store.read_json(root / "sessions/sessions/ledger.json"), {"kept": True})
+
+    def test_staged_cli_collision_is_detected_before_migration(self):
+        handle = "agy-test"
+        root = config.private_directory(self.state)
+        staged = config.private_directory(root / ".legacy-roots" / handle)
+        existing = config.private_directory(root / "roots" / handle)
+        for cli in (staged, existing):
+            identity.private_json(cli / store.LEGATUS_MARKER, {"handle": handle})
+        for operation in (lambda: layout.check(root, [handle]), lambda: layout.prepare(root, [handle], migrate=True)):
+            with self.assertRaisesRegex(ValueError, "two legacy CLI roots for " + handle):
+                operation()
+            self.assertTrue((staged / store.LEGATUS_MARKER).is_file())
+            self.assertTrue((existing / store.LEGATUS_MARKER).is_file())
+            self.assertFalse((root / "sessions").exists())
 
 
 class AdoptOnAdd(Isolated, fixture.ServerCase):

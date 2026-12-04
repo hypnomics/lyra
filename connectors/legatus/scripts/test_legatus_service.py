@@ -196,6 +196,7 @@ class Operations(unittest.TestCase):
                                                        "instance_id": "legatus-alpha"}}
         live = {"attached": True, "verified_at": 12345, "profile": "", "provider": "agy"}
         with patch.object(health, "release_pin", return_value="tag (a, b)") as release, \
+                patch.object(health, "running_release", return_value="activation and tree match"), \
                 patch.object(health, "process_commands", return_value=[]) as commands, \
                 patch.object(health, "inspect_session", return_value=live), \
                 patch.object(health.Client, "request", return_value=board) as api:
@@ -240,6 +241,57 @@ class Operations(unittest.TestCase):
         self.assertEqual(dict(zip(columns, rows[1]))["UPTIME"], "20s")
 
 
+class LegacyLayout(common.Isolated, unittest.TestCase):
+    def test_doctor_reports_migration_or_collision_without_writing(self):
+        from legatuslib import config, identity, layout
+
+        handle = self.definition["sessions"][0]["handle"]
+        server = self.definition["server"]
+        old = config.private_directory(self.state / handle)
+        cli = config.private_directory(self.state / "roots" / handle)
+        config.private_directory(cli / handle)
+        credentials = {"server": server, "principal_id": 7, "token": "test-token"}
+        identity.private_json(old / "credentials.json", credentials)
+        identity.private_json(old / "ledger.json", {"copy": "old"})
+        identity.private_json(cli / health.store.LEGATUS_MARKER, {"handle": handle})
+        identity.private_json(cli / handle / "credentials.json",
+                              {"token": credentials["token"], "principal": {"handle": handle, "id": 7}})
+        identity.private_json(cli / handle / "config.json", {"server_url": server})
+
+        def snapshot():
+            return {p.relative_to(self.state): (p.read_bytes() if p.is_file() else None,
+                                                p.stat().st_mode, p.stat().st_mtime_ns)
+                    for p in self.state.rglob("*")}
+
+        def doctor(expected):
+            before = snapshot()
+            with redirect_stdout(io.StringIO()) as output:
+                result = legatus.main(["doctor"])
+            self.assertEqual(result, expected, output.getvalue())
+            self.assertEqual(snapshot(), before)
+            return output.getvalue()
+
+        with patch.object(layout, "prepare", side_effect=AssertionError("doctor attempted migration")), \
+                patch.object(health, "release_pin", return_value="verified"), \
+                patch.object(health, "running_release", return_value="activation and tree match"), \
+                patch.object(health, "presence_check", return_value="online"), \
+                patch.object(health, "inspect_session", return_value={}), \
+                patch.object(health, "profile_check", return_value="authenticated"), \
+                patch.object(health, "process_commands", return_value=[]):
+            note = doctor(0)
+            self.assertIn(f"INFO\t{handle}\tsession layout\tmigration pending", note)
+            self.assertIn(f"OK\t{handle}\tCLI root and marker", note)
+            dest = config.private_directory(self.state / "sessions" / handle)
+            identity.private_json(dest / "ledger.json", {"copy": "new"})
+            failure = doctor(1)
+            self.assertIn(f"FAIL\thost\tsession layout\tboth old and new state exist for {handle}", failure)
+
+        before = snapshot()
+        with self.assertRaisesRegex(ValueError, "both old and new state exist for " + handle):
+            config.load(migrate=True)
+        self.assertEqual(snapshot(), before)
+
+
 class LiveOperator(common.Isolated, common.fixture.ServerCase):
     def install_test_release(self):
         staged = self.root / "staged"
@@ -251,6 +303,9 @@ class LiveOperator(common.Isolated, common.fixture.ServerCase):
             shutil.copy2(src / entry, dest / entry)
             for module in (src / package).glob("*.py"):
                 shutil.copy2(module, dest / package / module.name)
+        protocol = common.SCRIPTS.parent / "RELEASE_PROTOCOL"
+        if protocol.is_file():
+            shutil.copyfile(protocol, staged / "connectors/legatus" / protocol.name)
         probe = Path("connectors/lyra-link/pin-probe.txt")
         (staged / probe).write_bytes(b"fixture\n")
 
@@ -322,6 +377,25 @@ with patch("legatuslib.health.process_commands", return_value=[]):
             healthy = doctor()
             self.assertEqual(healthy.returncode, 0, healthy.stdout + healthy.stderr)
             self.assertIn("OK\thost\trelease trees\tpin-test (", healthy.stdout)
+            self.assertIn("OK\thost\trunning release\tactivation and tree match", healthy.stdout)
+            pointer_path = self.state / "release/active.json"
+            original = pointer_path.read_bytes()
+            try:
+                selected = json.loads(original)
+                selected["activation"] += "-new"
+                pointer_path.write_text(json.dumps(selected), encoding="utf-8")
+                stale = doctor()
+                self.assertEqual(stale.returncode, 1, stale.stdout + stale.stderr)
+                failures = [line for line in stale.stdout.splitlines() if line.startswith("FAIL\t")]
+                self.assertEqual(failures, ["FAIL\thost\trunning release\t"
+                                            "running host activation differs from the selected activation"])
+                selected = json.loads(original)
+                selected["active"]["tree"] = "f" * 40
+                pointer_path.write_text(json.dumps(selected), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "running host tree differs"):
+                    health.running_release(self.state)
+            finally:
+                pointer_path.write_bytes(original)
             probe.chmod(0o600)
             probe.write_bytes(b"changed fixture\n")
             changed = doctor()

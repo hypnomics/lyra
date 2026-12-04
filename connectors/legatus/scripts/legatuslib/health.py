@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-from . import config, host, service
+from . import config, host, layout, service
 from .connector import Client, LyraError, check_url, store
 
 
@@ -70,6 +70,20 @@ def release_pin(root):
         raise ValueError("installed release verifier unavailable") from None
     pins = verify_active(root)
     return f"{pins['tag']} ({pins['legatus_tree'][:12]}, {pins['lyra_link_tree'][:12]})"
+
+
+def running_release(root):
+    from .release import read_pointers
+
+    selected = read_pointers(root)
+    live = host.request(root, "identify")
+    if not isinstance(live, dict) or live.get("ok") is not True:
+        raise ValueError("running host did not identify its release")
+    if not selected["activation"] or live.get("activation") != selected["activation"]:
+        raise ValueError("running host activation differs from the selected activation")
+    if not selected["active"]["tree"] or live.get("tree") != selected["active"]["tree"]:
+        raise ValueError("running host tree differs from the selected release tree")
+    return "activation and tree match"
 
 
 def process_commands():
@@ -162,8 +176,9 @@ def process_roles(handle, commands):
     return roles
 
 
-def marker_check(directory, handle, credentials, server):
-    cli = directory / "cli"
+def marker_check(directory, handle, credentials, server, *, cli=None):
+    if cli is None:
+        cli = directory / "cli"
     for path in (cli, cli / handle):
         private_path(path, directory=True)
     marker = private_json(cli / store.LEGATUS_MARKER)
@@ -237,24 +252,30 @@ def doctor():
     check("host", "service environment", lambda: service.environment(raw))
     def state_permissions():
         private_path(root, directory=True)
-        private_path(root / "sessions", directory=True)
         control = root / ("control.json" if os.name == "nt" else "control.sock")
         if os.path.lexists(control):
             config.check_private(control, control_socket=os.name != "nt")
         return True
 
     private_root = check("host", "state permissions", state_permissions)
+    if not private_root:
+        return 1
+    check("host", "running release", lambda: running_release(root))
+    moves = check("host", "session layout", lambda: layout.check(root, sessions))
+    if moves is None:
+        return 1
+    for handle in moves:
+        print(f"INFO\t{handle}\tsession layout\tmigration pending")
     commands = check("host", "process inspection", process_commands)
     for handle, row in sessions.items():
-        directory = root / "sessions" / handle
+        old, cli = moves.get(handle, (None, None))
+        directory = old or root / "sessions" / handle
         def credentials():
-            if not private_root:
-                raise ValueError("state root is unavailable or unsafe")
             private_path(directory, directory=True)
             return private_json(directory / "credentials.json")
         creds = check(handle, "private session credentials", credentials)
         if creds is not None:
-            check(handle, "CLI root and marker", lambda: marker_check(directory, handle, creds, check_url(raw["server"])))
+            check(handle, "CLI root and marker", lambda: marker_check(directory, handle, creds, check_url(raw["server"]), cli=cli))
             check(handle, "board presence", lambda: presence_check(raw, creds, handle))
             def modes():
                 for name in ("acp-session.json", "status.json", "ledger.json", "agent.stderr.log"):
@@ -265,7 +286,7 @@ def doctor():
         else:
             for label in ("CLI root and marker", "board presence", "session file modes"):
                 print(f"SKIP\t{handle}\t{label}\tprivate session credentials unavailable")
-        live = inspect_session(root, handle) if private_root else {}
+        live = inspect_session(root, handle)
         check(handle, "provider sign-in", lambda: profile_check(row, raw, live))
         if commands is not None:
             roles = process_roles(handle, commands)
