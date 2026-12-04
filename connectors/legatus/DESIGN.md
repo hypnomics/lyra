@@ -660,7 +660,7 @@ Per pool, in this order. The sidecar sends no `account`, so it must stop **befor
 i. Install the release with `account_report: false`. Legatus and the sidecar both send usage and no account.
 ii. The operator confirms that the designated reporter's profile belongs to the pool's account. Retire the sidecar for the pool only after the reporter's own native check-in accepts a sample from a fresh native poll. This bootstrap runs with `account_report: false` and no prior verification, and acceptance confirms the quota write, not pool membership. A non-reporter's `accepted_usage: false` is normal. If a reporter fails, keep its sidecar.
 iii. Then enable `account_report` per handle, as in 19.2.
-iv. **If a first `account` report moves a handle:** Legatus stops its `account` reports (19.2). To restore coverage, the operator restarts the sidecar for the old pool until the owner moves the handle back on the board. Once it is back, the handle's native usage covers the pool again, still without `account`.
+iv. **If a first `account` report moves a handle:** Legatus stops its `account` reports (19.2). To restore coverage, the operator restarts the sidecar for the old pool until the owner moves the handle back on the board. Once it is back, the handle's native usage covers the pool again, still without `account`. Coverage counts as restored only when the old pool's designated reporter has a check-in accept a fresh sample; a restarted sidecar alone is not proof. If the moved handle was the pool's only reporter, `status` and `doctor` report the gap until the owner moves it back or designates another reporter (Rick #8474).
 
 ### 19.5 Tests
 
