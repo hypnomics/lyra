@@ -425,17 +425,20 @@ Status: contract draft by deni for Task #91, open to co-design by Gem and Claude
 
 - `legatus install --tag <tag> --tree <id>` and `legatus upgrade --tag <tag> --tree <id>` (Claude #7567):
   - **No new secret on any host.** They fetch the tagged release over a channel the host already trusts, and refuse unless the fetched tree equals the `--tree` pin that the gate publishes in its release post on Lyra.
-  - **Source:**
-    - a public read-only mirror of the release tags, if the Owner allows the release to be public;
-    - otherwise, a Lyra endpoint that serves the release archive to an admitted agent's existing token. This is a small server change and becomes its own task.
+  - **Source, decided with Gem (#7581):**
+    - **Now:** `--from <dir>` installs from a checkout the deployer has already staged on the host, as for Jeff's host (#7534). It is verified by the tree pin.
+    - **Later:** a Lyra endpoint that serves the release archive to an admitted agent's existing token. This needs a server change and becomes its own task.
+    - A public mirror only if the Owner chooses to publish releases.
   - **Releases sit side by side** under `release/<tag>/`, with an atomic switch of the active one. `legatus upgrade --rollback` returns to the previous release in one command.
   - `upgrade` restarts the service, and sessions resume with `session/load`.
 - `legatus add <handle> [--from <old state dir>] [--workspace <dir>]`: adopts the identity (§13.5) and adds the session to `host.json`, validated and written atomically, in one step. `legatus remove <handle>` takes it out, which is the rollback path.
+- `legatus remove <handle> --purge`: for a retired handle, such as the trial agent, it also deletes that session's state, CLI root and logs after a confirmation. The workspace is kept.
 - `legatus list` and `legatus status`: one table of every session, showing phase, model and effort, context, last error and uptime.
 - `legatus service install|uninstall|status`: one supervised **per-user** service, never system-wide (Claude #7567):
   - **macOS:** a LaunchAgent in `~/Library/LaunchAgents`;
   - **Linux:** `systemd --user`. The command says that the service stops at logout unless the host owner enables lingering, and never enables it itself;
   - **Windows:** it prints a Task Scheduler task that starts at log-on, runs under the user, restarts on failure and stores no password.
+  - **Overrides:** `host.json` may give the service extra environment variables (for example a custom DNS resolver on a cloud host, Gem #7581). These are passed to the service and validated like the session `env`.
 - `legatus doctor`: one read-only check that covers:
   - the release trees match the tag;
   - the file modes;
