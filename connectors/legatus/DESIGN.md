@@ -339,7 +339,8 @@ Status: contract by deni for Task #91, after the first migrated agent (Owner #72
   - `search`: "Searched".
   - Others: "Used `<kind>`".
 - **What it is working on:** the summary line shows the latest **thought headline**, which is the first bold line of an ACP `agent_thought_chunk` (for example `**Inspecting the test suite**`). It passes through the same outbound filter as prose (§13.2, §13.11), is capped at 80 characters, and is replaced by the next headline. The thought body is never sent.
-- The parts the Owner leaves out on card #7243 are not built.
+- An ACP `notice` title, which ACP defines as public plain text, may also set the summary line. It passes through the same filter and the same 80-character cap (Freud `4bd7b5e`).
+- The Owner chose all three parts on card #7243 (#7262), so program names are shown by default.
 
 ### 14.2 Separate model and effort (Owner #7232)
 
