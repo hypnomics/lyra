@@ -505,6 +505,98 @@ class WorkStepTests(unittest.TestCase):
     self.update('agent_thought_chunk', messageId='u', content={'type': 'text', 'text': 'plain body\n'})
     self.assertEqual(self.packet()['summary'], 'Thinking')
 
+  def _open(self, flag):
+    # None is a check-in that omits progress_bullet_tag. False is an explicit off.
+    self.thought = ThoughtHeadline()
+    if flag is None:
+      self.s = Summary(clock=lambda: self.clock, workspace=self.workspace)
+    else:
+      self.s = Summary(clock=lambda: self.clock, workspace=self.workspace, tagged=flag)
+
+  def test_legacy_progress_redacts_on_emission_for_every_tag_mode(self):
+    credential = 'MarkerCredentialValue'
+    mailbox = 'synthuser@synthhost'
+    address = '2001:db8:85a3::8a2e:370:7334'
+    (self.workspace / 'notes.api.example').write_text('ok')
+    (self.workspace / 'dir.api.example').mkdir()
+    link = self.workspace / 'link.api.example'
+    link.symlink_to(self.workspace / 'notes.api.example')
+    phrase = (f'Review Bearer {credential} {mailbox} {address} pytest results '
+              f'notes.api.example dir.api.example link.api.example')
+    for flag in (True, False, None):
+      with self.subTest(flag=flag):
+        self._open(flag)
+        self.update('plan', entries=[{'status': 'in_progress', 'content': phrase}])
+        self.update('agent_thought_chunk', messageId='h',
+                    content={'type': 'text', 'text': f'**{phrase}**\n'})
+        self.tool('x', 'execute', rawInput={'command': f'curl Authorization: Bearer {credential}',
+                                            'toolSummary': 'Review pytest results'})
+        shown = self.packet()
+        replay = self.s.steps.packet()
+        for view in (shown, replay):
+          rendered = str(view)
+          self.assertNotIn(credential, rendered)
+          self.assertNotIn(mailbox, rendered)
+          self.assertNotIn(address, rendered)
+          self.assertNotIn('dir.api.example', rendered)
+          self.assertNotIn('link.api.example', rendered)
+          self.assertIn('notes.api.example', rendered)
+          self.assertIn('pytest', rendered)
+          self.assertIn('results', rendered)
+          self.assertIn('Bearer', rendered)
+        if flag is True:
+          self.assertTrue(any('tag' in bullet for bullet in shown['bullets']))
+        else:
+          self.assertTrue(all('tag' not in bullet for bullet in shown['bullets']))
+          self.assertIn('pytest', shown['summary'])
+
+  def test_thought_spanning_an_unchecked_window_does_not_resume(self):
+    credential = 'MarkerCredentialValue'
+    for flag in (True, False, None):
+      with self.subTest(flag=flag):
+        self._open(flag)
+        self.tool('good', 'execute', rawInput={'command': 'git status',
+                                               'toolSummary': 'Show the worktree'})
+        self.update('agent_thought_chunk', messageId='early',
+                    content={'type': 'text', 'text': '**Review the '})
+        self.tool('bad', 'execute')
+        self.update('agent_thought_chunk', messageId='early',
+                    content={'type': 'text', 'text': f'{credential} '})
+        self.update('agent_thought_chunk', messageId='span',
+                    content={'type': 'text', 'text': f'**Hide {credential}'})
+        self.update('tool_call_update', toolCallId='bad', status='completed')
+        self.update('agent_thought_chunk', messageId='early',
+                    content={'type': 'text', 'text': 'map**\n'})
+        self.update('agent_thought_chunk', messageId='span',
+                    content={'type': 'text', 'text': ' phrase**\n'})
+        resumed = self.packet()
+        replay = self.s.steps.packet()
+        for view in (resumed, replay):
+          rendered = str(view)
+          self.assertNotIn(credential, rendered)
+          self.assertNotIn('Review the', rendered)
+          self.assertNotIn('Hide', rendered)
+          self.assertNotIn('phrase', rendered)
+        self.assertIn('Show the worktree', [bullet['text'] for bullet in replay['bullets']])
+        if flag is True:
+          self.assertIn('Show the worktree', [bullet['text'] for bullet in resumed['bullets']])
+        else:
+          self.assertIn('Ran `git`', [bullet['text'] for bullet in resumed['bullets']])
+          self.assertTrue(all('tag' not in bullet for bullet in resumed['bullets']))
+        self.update('tool_call_update', toolCallId='good', status='completed')
+        self.update('agent_thought_chunk', messageId='later',
+                    content={'type': 'text', 'text': '**After the window**\n'})
+        done = self.packet()
+        replay = self.s.steps.packet()
+        for view in (done, replay):
+          self.assertEqual(view['summary'], 'After the window')
+          self.assertNotIn(credential, str(view))
+        self.assertIn('Show the worktree', [bullet['text'] for bullet in replay['bullets']])
+        if flag is True:
+          self.assertIn('Show the worktree', [bullet['text'] for bullet in done['bullets']])
+        else:
+          self.assertIn('Ran `git`', [bullet['text'] for bullet in done['bullets']])
+
   def test_422_retries_exactly_once_and_only_for_rejected_tags(self):
     session = Session.__new__(Session)
     session.client = Mock()

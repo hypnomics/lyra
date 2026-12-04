@@ -298,13 +298,31 @@ class ThoughtHeadline:
   """Only the opening, newline-terminated bold line of an ACP thought may be its label."""
   def __init__(self):
     self.seen = set()
+    self.sealed = set()
     self.current = None
     self.ambiguous = False
     self.line = None
 
   def discard_partial(self):
     """Drop a headline that has not yet reached its closing newline."""
-    self.line = None
+    if self.line is not None:
+      self.sealed.add(self.current)
+      self.line = None
+
+  def suppress(self, update):
+    """A thought inside an unchecked window is not buffered and cannot resume."""
+    ident = update.get('messageId')
+    valid = ident is None or (isinstance(ident, str) and 0 < len(ident) <= 256)
+    if not valid:
+      self.ambiguous = True
+      self.line = None
+      return
+    if self.line is not None:
+      self.sealed.add(self.current)
+      self.line = None
+    self.seen.add(ident)
+    self.sealed.add(ident)
+    self.current = ident
 
   def feed(self, update):
     # None preserves the summary; '' selects Working. Once framing is lost,
@@ -312,6 +330,8 @@ class ThoughtHeadline:
     if self.ambiguous:
       return None
     ident = update.get('messageId')
+    if (ident is None or isinstance(ident, str)) and ident in self.sealed:
+      return None
     valid = ident is None or (isinstance(ident, str) and 0 < len(ident) <= 256)
     mixed = self.seen and ((ident is None) != (self.current is None))
     if not valid or mixed or (ident not in self.seen and len(self.seen) >= 256):
@@ -381,6 +401,10 @@ def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SH
     # ACP defines this title as public plain text. Descriptions and metadata stay local.
     return [{'kind': 'activity.notice', 'text': safe_title(update.get('title'))}]
   if kind == 'agent_thought_chunk':
+    if thought is not None and steps is not None and steps.unresolved_commands:
+      thought.suppress(update)
+      # Empty text drops shared copy from this window without keeping the chunk.
+      return [{'kind': 'activity.headline', 'text': ''}]
     headline = thought.feed(update) if thought is not None else ''
     return [] if headline is None else [{'kind': 'activity.headline', 'text': headline}]
   if kind == 'agent_message_chunk':
@@ -572,9 +596,9 @@ class Summary:
         status = entry.get('status')
         if not isinstance(status, str) or status not in states:
           continue
-        line = self.text.clean(entry['content']).strip()
+        line = self.steps.filter.sanitize(entry['content'])
         if line:
-          self.plan.append({'state': states[status], 'text': _bounded(line, 200)})
+          self.plan.append({'state': states[status], 'text': line})
           if len(self.plan) == 4:
             break
     elif kind == 'activity.notice' or (kind == 'activity.headline' and not self.has_notice):
@@ -582,7 +606,8 @@ class Summary:
         self.has_notice, self.headline = False, ''
       else:
         self.has_notice = kind == 'activity.notice'
-        self.headline = self.text.clean(event['text']).strip()[:80]
+        # Sanitize before the clip. Emission clips again after a later secret.
+        self.headline = self.steps.filter.sanitize(event['text'])
       self._dirty = True
     elif kind == 'message.delta':
       self.chunks.append(event['text'])
@@ -660,7 +685,17 @@ class Summary:
     if self.steps.unresolved_commands:
       snippet, plan = 'Working', []
     else:
-      snippet, plan = self.headline, list(self.plan)
+      # Check the sanitizer again so a secret learned after caching is removed
+      # before the legacy clip. Tags are omitted by this wire format, not redaction.
+      if isinstance(self.headline, str):
+        snippet = self.steps.filter.sanitize(self.headline)[:80]
+      else:
+        snippet = self.headline
+      plan = []
+      for item in self.plan:
+        text = self.steps.filter.sanitize(item['text'])
+        if text:
+          plan.append({'state': item['state'], 'text': _bounded(text, 200)})
     if snippet == '':
       snippet = 'Working'
     if snippet is None:

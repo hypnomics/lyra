@@ -26,9 +26,12 @@ COMMAND_PAIRS = {'git': frozenset(('status',)), 'npm': frozenset(('test',))}
 SECRET_NAME = re.compile(r'(?i)token|secret|password|passwd|key|auth|credential')
 WORD_RE = re.compile(r'[^\W_]+')
 URL_RE = re.compile(r'(?i)\b(?:https?|ftp|file)://\S+')
-EMAIL_RE = re.compile(r'\b[^\s@/]+@[^\s@/]+\.[A-Za-z]{2,}\b')
+# user@host covers a bare host as well as a dotted mailbox. The scheme words are not credentials.
+USER_HOST_RE = re.compile(r'(?<![A-Za-z0-9._+-])[A-Za-z0-9._+-]+@[A-Za-z0-9.-]*[A-Za-z0-9](?![A-Za-z0-9.-])')
 IPV4_RE = re.compile(r'\b(?:\d{1,3}\.){3}\d{1,3}\b')
+IPV6_RE = re.compile(r'(?<![A-Za-z0-9:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![A-Za-z0-9:])')
 HOST_RE = re.compile(r'\b(?:[A-Za-z0-9-]+\.){2,}[A-Za-z]{2,}\b')
+AUTH_SCHEMES = frozenset(('bearer', 'basic'))
 PATH_RE = re.compile(r'(?:~[/\\]|\.\.[/\\]|[A-Za-z]:[/\\]|[/\\])[^\s|;&$<>`]+|(?<!\S)[^\s|;&$<>`]*[/\\][^\s|;&$<>`]*')
 FLAG_RE = re.compile(r'(?:^|\s)-\S')
 BASE64_TOKEN = re.compile(r'[A-Za-z0-9+/]{20,}={0,2}')
@@ -84,8 +87,16 @@ class PurposeFilter:
         if env and SECRET_NAME.search(env.group(1)):
           self._take_secret(env.group(2))
         elif word.lower().rstrip(':') in ('authorization', 'bearer') and index + 1 < len(words):
-          self._take_secret(words[index + 1])
-          index += 1
+          # Authorization: Bearer <credential> stores the credential, not Bearer or Basic.
+          taken = index + 1
+          if words[taken].lower().rstrip(':') in AUTH_SCHEMES and taken + 1 < len(words):
+            taken += 1
+          elif words[taken].lower().rstrip(':') in AUTH_SCHEMES:
+            index = taken
+            index += 1
+            continue
+          self._take_secret(words[taken])
+          index = taken
       if _random_token(word):
         self._take_secret(word)
       index += 1
@@ -176,6 +187,17 @@ class PurposeFilter:
     self._seal()
     return not self.opaque
 
+  def _workspace_file(self, word):
+    """True only for a real file that resolves inside the workspace."""
+    try:
+      candidate = self.text.root / word
+      if candidate.is_symlink() or not candidate.is_file():
+        return False
+      relative = candidate.resolve().relative_to(self.text.root)
+    except (ValueError, OSError, RuntimeError):
+      return False
+    return bool(relative.parts) and '..' not in relative.parts
+
   def redact(self, line):
     for secret in sorted(self.secrets, key=len, reverse=True):
       # Whole values only. A shorter secret must not eat a longer ordinary word.
@@ -196,16 +218,12 @@ class PurposeFilter:
 
   def _scrub(self, line):
     line = URL_RE.sub('…', line)
-    line = EMAIL_RE.sub('…', line)
+    line = USER_HOST_RE.sub('…', line)
     line = IPV4_RE.sub('…', line)
+    line = IPV6_RE.sub('…', line)
     def keep_workspace_name(match):
       word = match.group(0)
-      try:
-        if (self.text.root / word).exists():
-          return word
-      except OSError:
-        pass
-      return '…'
+      return word if self._workspace_file(word) else '…'
     line = HOST_RE.sub(keep_workspace_name, line)
     def replace(match):
       word = match.group(0)
@@ -233,7 +251,8 @@ class PurposeFilter:
       return ''
     return text
 
-  def safe(self, value):
+  def sanitize(self, value):
+    """Redact before a caller clips or caches. Field rejection stays in safe()."""
     if self.opaque or not isinstance(value, str) or not value or len(value) > 4096:
       return ''
     if any(unicodedata.category(c) in ('Cc', 'Cf', 'Cs', 'Zl', 'Zp') for c in value):
@@ -241,8 +260,13 @@ class PurposeFilter:
     line = self.text.clean(value).strip()
     if not line:
       return ''
+    return self._scrub(self.redact(line)).strip()
+
+  def safe(self, value):
+    line = self.sanitize(value)
+    if not line:
+      return ''
     # Redact before the cap, then clip. A long secret must not hide the words around it.
-    line = self._scrub(self.redact(line)).strip()
     if len(line) > 80:
       line = line[:80].rstrip()
     if not line or line.startswith(':') or any(c in line for c in '|;&$<>`'):
@@ -391,7 +415,8 @@ class WorkSteps:
         else:
           self.notice = None
         return
-      title = self.filter.safe(event['text'])
+      # Keep the full sanitized line. A later secret still matches on emission.
+      title = self.filter.sanitize(event['text'])
       if kind == 'activity.headline':
         self.thought = title
       else:
@@ -408,7 +433,7 @@ class WorkSteps:
         if not isinstance(item, dict) or not isinstance(item.get('status'), str):
           continue
         state = states.get(item['status'])
-        label = None if self.guest else self.filter.safe(item.get('content'))
+        label = None if self.guest else self.filter.sanitize(item.get('content'))
         if state and (self.guest or label):
           if len(self.plan) < 4:
             self.plan.append((state, label))
