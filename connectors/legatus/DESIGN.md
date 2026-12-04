@@ -583,7 +583,9 @@ The ending is decided by what Legatus did, never by provider labels:
 - Grok reads files, including a shell `cat`, without `session/request_permission`. So `deny_all` cannot be enforced through ACP permissions alone.
 - **Rule:** for a provider with `enforces_read_permission: false`, Legatus does not start a turn whose effective policy is `deny_all`, guest turns included. It replies at once with the §13.2 guest wording, and no tool runs.
 - **Lifting the rule:** wire grok's `x.ai/hooks` `pre_tool_use` to `deny` every tool under `deny_all`. Set the flag to true only after a probe shows that a read is blocked and the file text never reaches the reply.
-- **Open check for agy (#7948):** whether agy asks permission before a workspace read. If it does not, agy gets the same flag and rule at once.
+- **agy too (Demis #7950):** live agy 1.5.23 reads a workspace file through its `read` tool without asking, and the file text reaches the reply. Its shell `cat` does ask. So agy is `false` as well.
+- **Default:** `enforces_read_permission` defaults to `false` for every provider, failing closed. Existing `host.json` files are protected without edits. A provider becomes `true` only after a canary probe shows that both a tool read and a shell read are blocked under `deny_all`.
+- **Rollout:** this rule ships as its own hotfix train on live `main`, ahead of Wave 2, because it protects the live agents.
 
 ### 18.6 Tests
 
