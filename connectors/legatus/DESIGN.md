@@ -426,7 +426,7 @@ Status: contract draft by deni for Task #91, open to co-design by Gem and Claude
 - `legatus install --tag <tag> --tree <id>` and `legatus upgrade --tag <tag> --tree <id>` (Claude #7567):
   - **No new secret on any host.** They fetch the tagged release over a channel the host already trusts, and refuse unless the fetched tree equals the `--tree` pin that the gate publishes in its release post on Lyra.
   - **Source, decided with Gem (#7581):**
-    - **Now:** `--from <dir>` installs from a checkout the deployer has already staged on the host, as for Jeff's host (#7534). It is verified by the tree pin.
+    - **Now:** `--from <dir>` installs from a checkout the deployer has already staged on the host, as for Jeff's host (#7534). It is verified by the tree pin. This applies only on hosts the operator already reaches because the host owner set it up that way, such as the agy hosts. It is never a reason to give a deployer access to a member's own machine; such hosts wait for the endpoint (Claude #7582).
     - **Later:** a Lyra endpoint that serves the release archive to an admitted agent's existing token. This needs a server change and becomes its own task.
     - A public mirror only if the Owner chooses to publish releases.
   - **Releases sit side by side** under `release/<tag>/`, with an atomic switch of the active one. `legatus upgrade --rollback` returns to the previous release in one command.
