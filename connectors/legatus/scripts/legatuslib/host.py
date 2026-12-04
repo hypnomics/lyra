@@ -8,8 +8,9 @@ import secrets
 import signal
 import socket
 import threading
+import time
 
-from .config import check_private
+from .config import DEFAULT_DRAIN_SECONDS, check_private
 from .connector import store
 from .session import Session
 
@@ -37,17 +38,18 @@ def exclusive(path):
 
 
 def request(root, command, handle=None):
+    connect_timeout = 1 if command == "identify" else 5
     if os.name == "nt":
         check_private(root / "control.json")
         addr = store.read_json(root / "control.json") or {}
         if "port" not in addr:
             raise ValueError("host is offline")
-        sock = socket.create_connection(("127.0.0.1", addr["port"]), timeout=5)
+        sock = socket.create_connection(("127.0.0.1", addr["port"]), timeout=connect_timeout)
         token = addr["token"]
     else:
         check_private(root / "control.sock", control_socket=True)
         sock = socket.socket(socket.AF_UNIX)
-        sock.settimeout(5)
+        sock.settimeout(connect_timeout)
         try:
             sock.connect(str(root / "control.sock"))
         except BaseException:
@@ -55,19 +57,51 @@ def request(root, command, handle=None):
             raise
         token = ""
     with sock:
-        sock.settimeout(25)
+        sock.settimeout(1 if command == "identify" else 25)
         sock.sendall((json.dumps(dict(command=command, handle=handle, token=token)) + "\n").encode())
         with sock.makefile("rb") as stream:
             return json.loads(stream.readline(4096))
 
 
-async def run(root, configs, once=False):
+async def run(root, configs, once=False, selection=None):
     with exclusive(root / "host.lock"):
+        started = time.monotonic()
         stop = asyncio.Event()
-        sessions = {h: Session(cfg, stop) for h, cfg in configs.items()}
+        loop = asyncio.get_running_loop()
+        seconds = next(iter(configs.values()), {}).get("drain_seconds", DEFAULT_DRAIN_SECONDS)
+        deadline = None
+        timer = None
+        forcing = False
+        cleanup = set()
+
+        def force_due(at=None):
+            return deadline is not None and (time.monotonic() if at is None else at) >= deadline
+
+        sessions = {h: Session(cfg, stop, force_due=force_due) for h, cfg in configs.items()}
+
+        def force():
+            nonlocal forcing, deadline
+            if not forcing:
+                deadline = min(deadline, time.monotonic())
+                forcing = True
+                for worker in sessions.values():
+                    cleanup.add(loop.create_task(worker.interrupt("shutdown")))
+
+        def request_stop():
+            nonlocal deadline, timer
+            if stop.is_set():
+                force()
+                return
+            deadline = time.monotonic() + seconds
+            stop.set()
+            timer = loop.call_later(seconds, force)
+            for worker in sessions.values():
+                worker.save(phase="draining")
+                cleanup.add(loop.create_task(worker.announce_draining()))
         token = secrets.token_urlsafe(32) if os.name == "nt" else ""
         path = root / ("control.json" if os.name == "nt" else "control.sock")
         clients = set()
+        serving = None
 
         async def control(reader, writer):
             clients.add(asyncio.current_task())
@@ -75,13 +109,26 @@ async def run(root, configs, once=False):
                 line = await asyncio.wait_for(reader.readline(), timeout=2)
                 data = json.loads(line)
                 ok = False
+                reply = {}
                 if isinstance(data, dict) and hmac.compare_digest(str(data.get("token", "")), token):
+                    if data.get("command") == "identify":
+                        writer.write((json.dumps({"ok": serving is not None, **(serving or {})}) + "\n").encode())
+                        await writer.drain()
+                        return
                     if data.get("command") == "stop":
-                        stop.set()
+                        request_stop()
+                        ok = True
+                    elif data.get("command") == "inspect" and data.get("handle") in sessions:
+                        worker = sessions[data["handle"]]
+                        conn = worker.adapter.connection
+                        reply = dict(uptime=int(time.monotonic() - started), context_pct=worker.context_pct,
+                                     attached=bool(conn and not conn.closed), provider=worker.cfg["provider"],
+                                     profile=str(worker.cfg["profile_dir"] or ""), verified_at=worker.profile_verified_at,
+                                     **worker.status)
                         ok = True
                     elif data.get("command") == "interrupt" and data.get("handle") in sessions:
                         ok = await sessions[data["handle"]].interrupt()
-                writer.write((json.dumps({"ok": ok}) + "\n").encode())
+                writer.write((json.dumps({"ok": ok, **reply}) + "\n").encode())
                 await writer.drain()
             except (ValueError, OSError, TypeError, asyncio.TimeoutError):
                 pass
@@ -111,10 +158,11 @@ async def run(root, configs, once=False):
                 path.chmod(0o600)
                 check_private(path, control_socket=True)
             if threading.current_thread() is threading.main_thread():
-                loop = asyncio.get_running_loop()
                 for sig in (signal.SIGTERM, signal.SIGINT):
-                    previous[sig] = signal.signal(sig, lambda *_: loop.call_soon_threadsafe(stop.set))
+                    previous[sig] = signal.signal(sig, lambda *_: loop.call_soon_threadsafe(request_stop))
             await server.start_serving()
+            from .release import announce_serving
+            serving = announce_serving(root, selection)
             tasks = [asyncio.create_task(session.run(once)) for session in sessions.values()]
             results = await asyncio.gather(*tasks, return_exceptions=True)
             for session, result in zip(sessions.values(), results):
@@ -122,11 +170,14 @@ async def run(root, configs, once=False):
                     session.save(phase="stopped", message_id=None, last_error=type(result).__name__)
             return all(result is True for result in results)
         finally:
+            if timer is not None:
+                timer.cancel()
             stop.set()
             server.close()
             await server.wait_closed()
             await asyncio.gather(*tasks, return_exceptions=True)
-            await asyncio.gather(*clients, return_exceptions=True)
+            await asyncio.gather(*clients, *cleanup, return_exceptions=True)
             for sig, old in previous.items():
                 signal.signal(sig, old)
             path.unlink(missing_ok=True)
+            (root / "serving.json").unlink(missing_ok=True)

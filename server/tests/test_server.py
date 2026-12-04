@@ -127,6 +127,11 @@ class ServerCase(unittest.TestCase):
 
   # --- helpers -------------------------------------------------------------
 
+  def api(self, client, method, path, body=None, expected=200):
+    status, result = client.call(method, '/api/v1/' + path, body)
+    self.assertEqual(status, expected, (method, path, result))
+    return result
+
   def owner(self, remember=False):
     c = Client(self.base)
     st, body = c.call('POST', '/api/v1/auth/login',
@@ -1455,12 +1460,37 @@ class AttachmentTests(ServerCase):
       self.assertEqual((target.parent / 'attachments' / kept_path).read_bytes(), self.png)
 
 
-class StageOneTests(ServerCase):
-  def api(self, client, method, path, body=None, expected=200):
-    status, result = client.call(method, '/api/v1/' + path, body)
-    self.assertEqual(status, expected, (method, path, result))
-    return result
+class ConditionalProgressTests(ServerCase):
+  def test_conditional_progress_respects_recipient_and_terminal_state(self):
+    owner = self.owner()
+    alpha, beta, observer = (self.agent(owner, h) for h in ('guard-alpha', 'guard-beta', 'guard-other'))
+    project = self.api(owner, 'POST', 'projects',
+                       {'name': 'Guarded progress', 'member_ids': [alpha.pid, beta.pid, observer.pid]})['project']
+    conv = project['conversation_id']
+    msg = self.api(owner, 'POST', f'conversations/{conv}/messages',
+                   {'body': 'Check this @guard-alpha and @guard-beta'})['message']
+    mid = msg['id']
+    path = f'messages/{mid}/progress'
+    guarded = {'phase': 'working', 'unless_done': True}
+    for agent in (alpha, beta):
+      lease = self.claim(agent)['lease_id']
+      self.api(agent, 'POST', f'deliveries/{lease}/delivered')
+    self.api(alpha, 'POST', f'messages/{mid}/reply', {'body': 'Finished my part'})
+    before = self.app.events.latest_id()
+    self.assertIsNone(self.api(alpha, 'PUT', path, guarded)['progress'])
+    self.api(observer, 'PUT', path, guarded, 403)
+    self.assertEqual(self.app.events.latest_id(), before)
+    self.assertEqual(self.api(beta, 'PUT', path, guarded)['progress']['phase'], 'working')
+    self.assertEqual(self.api(alpha, 'PUT', path, {'phase': 'working'})['progress']['phase'], 'working')
 
+    # A direct reply can also arrive before an acknowledgement creates the first progress row.
+    mid = self.api(owner, 'POST', 'messages', {'to': alpha.pid, 'body': 'Quick question'})['message']['id']
+    self.api(alpha, 'POST', f'messages/{mid}/reply', {'body': 'Answered'})
+    self.assertIsNone(self.api(alpha, 'PUT', f'messages/{mid}/progress', guarded)['progress'])
+    self.assertIsNone(self.app.message_view(mid)['progress'])
+
+
+class StageOneTests(ServerCase):
   def test_read_cursors_pins_and_member_identity(self):
     o = self.owner()
     a, b = (self.agent(o, h) for h in ('reader', 'observer'))

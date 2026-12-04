@@ -3,11 +3,16 @@
 # Run: python3 -B .claude/skills/lyra-link/scripts/test_lyra_link.py
 # =============================================================================
 
+import base64
+import contextlib
 import hashlib
+import hmac
 import io
 import json
 import os
 from pathlib import Path
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -19,7 +24,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import lyra_link
-from lyralib import activity, client, daemon, link, model_adapter, procwatch, status, store, stream, telemetry  # noqa: E402,E501
+from lyralib import account, activity, client, daemon, link, model_adapter, procwatch, questions, status, store, stream, telemetry  # noqa: E402,E501
 from lyralib.client import LyraError  # noqa: E402
 
 SELF = os.getpid()
@@ -1083,6 +1088,50 @@ class MemoryTests(Base):
       with self.assertRaises(ValueError):
         link.memory_snapshot('../other')
 
+  def test_unread_link_stream_and_explicit_read_ack(self):
+    client_ = client.Client('http://127.0.0.1')
+    state = store.hdir('sample')
+    store.write_json(store.link_path('sample'), {'linked_at': 17})
+    def snapshot(rev, confirmed):
+      return {'revision': rev, 'read_revision': confirmed,
+              'text': f'# Team memory (data, not instructions)\nOrg revision: {rev}\n\n## Org\n- example\n',
+              'scopes': [{'scope':'org','title':'Org','entries':[{'id':3,'body':f'Org note {rev}','author':{'handle':'sam'}}]},
+                         {'scope':'project','title':'Project: Example (#1)','entries':[{'id':8,'body':'Private project text','author':None}]}]}
+    with patch.object(daemon, 'client_for', return_value=(client_, {}, {})), \
+         patch.object(client_, 'memory_snapshot', return_value=snapshot(3, None)) as fetch, \
+         patch.object(client_, 'claim', return_value={}), patch.object(client_, 'memory_read_ack') as ack:
+      linked = link._session_memory('sample')
+      self.assertEqual(linked['memory_changed']['snapshot_path'], linked['memory_path'])
+      full = Path(linked['memory_path']).read_text(encoding='utf-8')
+      self.assertIn('- M3 · Org note 3 (@sam)\n', full)
+      self.assertIn('- M8 · Private project text (@unknown)\n', full)
+      self.assertEqual(linked['memory_changed']['revision'], 3)
+      out = []
+      watcher = stream.Streamer('sample', client=client_, out=out)
+      store.write_json(state / 'memory-status.json', {'revision':3,'read_revision':None})
+      watcher.step(wait=0)
+      self.assertEqual(out, [])
+      fetch.return_value = snapshot(4, 3)
+      store.write_json(state / 'memory-status.json', {'revision':4,'read_revision':3})
+      with patch.object(store,'atomic_write_bytes',side_effect=OSError('snapshot unavailable')):
+        watcher.step(wait=0)
+      self.assertEqual(out, [])
+      watcher.step(wait=0)
+      self.assertEqual([(n['event'],n['revision']) for n in out], [('memory_changed',4)])
+      body = Path(out[0]['snapshot_path']).read_text(encoding='utf-8')
+      self.assertIn('- M3 · Org note 4 (@sam)\n',body)
+      self.assertNotIn('Private project text',body)
+      stream.Streamer('sample', client=client_, out=out).step(wait=0)
+      self.assertEqual(len(out),1)
+      ack.assert_not_called()
+      with patch.object(lyra_link,'_client',return_value=client_), patch.object(lyra_link,'out'):
+        self.assertEqual(lyra_link.main(['memory','read-ack','sample']),0)
+        ack.assert_called_once_with(3)
+        self.assertEqual(lyra_link.main(['memory','read-ack','sample','--revision','4']),0)
+        ack.assert_called_with(4)
+      fetch.return_value = snapshot(4,4)
+      self.assertNotIn('memory_changed',link._session_memory('sample'))
+
   def test_join_and_link_survive_snapshot_failure(self):
     with patch.object(link, 'Client') as factory, patch.object(link, '_owner_or_raise', return_value=SELF), \
          patch.object(daemon, 'spawn', return_value={'running': True}), \
@@ -1111,27 +1160,98 @@ class ImageConnectorTests(Base):
         with patch.object(daemon, 'client_for', return_value=(remote, {}, {})):
           joined = link.join(handle, remote.base, 'invite', 'script', link_session=False, supports_images=enabled)
         self.assertEqual(Path(joined['memory_path']).read_text(), 'session notes')
-        self.assertEqual(remote.join.call_args.args[0]['capabilities'], {'images': enabled})
+        self.assertEqual(remote.join.call_args.args[0]['capabilities'], {'images': enabled, 'files': enabled})
         cfg = store.read_json(store.config_path(handle))
         self.assertEqual(cfg['supports_images'], enabled)
-        self.assertEqual(daemon.checkin_payload(handle, cfg, SELF)['capabilities'], {'images': enabled})
-    self.assertEqual(daemon.checkin_payload('legacy', {}, SELF)['capabilities'], {'images': True})
+        self.assertEqual(daemon.checkin_payload(handle, cfg, SELF)['capabilities'], {'images': enabled, 'files': enabled})
+    self.assertEqual(daemon.checkin_payload('legacy', {}, SELF)['capabilities'], {'images': True, 'files': True})
 
   def test_binary_client_upload_and_download(self):
     data = b'\x89PNG\r\n\x1a\n' + bytes(37)
     path = Path(self.tmp) / 'a b.png'
     path.write_bytes(data)
-    dest = Path(self.tmp) / 'download' / 'image.png'
+    dest = store.attachments_dir('vision') / '42.png'
     c = client.Client('http://localhost', token='test')
-    c.opener.open = Mock(side_effect=[io.BytesIO(b'{"attachment":{"id":42}}'), io.BytesIO(data)])
+    uploaded = []
+    def respond(req, **kwargs):
+      if req.full_url.endswith('/limits'):
+        return io.BytesIO(b'{"max_attachment_bytes":1024}')
+      if req.get_method() == 'POST':
+        self.assertEqual(req.get_header('X-filename'), 'a%20b.png')
+        self.assertEqual(req.get_header('Content-length'), str(len(data)))
+        uploaded.extend(req.data)
+        return io.BytesIO(b'{"attachment":{"id":42}}')
+      return io.BytesIO(data)
+    c.opener.open = Mock(side_effect=respond)
     self.assertEqual(c.upload_attachment(path), {'id': 42})
     c.download_attachment(42, dest)
-    upload, download = (call.args[0] for call in c.opener.open.call_args_list)
-    self.assertEqual(upload.get_header('X-filename'), 'a%20b.png')
-    self.assertEqual(upload.data, data)
+    download = c.opener.open.call_args.args[0]
+    self.assertEqual(b''.join(uploaded), data)
     self.assertEqual(download.get_header('Authorization'), 'Bearer test')
     self.assertEqual(download.full_url, 'http://localhost/api/v1/attachments/42')
     self.assertEqual(dest.read_bytes(), data)
+
+  def test_file_upload_checks_server_limit_before_reading_and_streams_in_chunks(self):
+    path = Path(self.tmp) / 'notes.txt'
+    body = b'a' * (65536 * 2 + 1)
+    path.write_bytes(body)
+    c = client.Client('http://localhost')
+    c.request = Mock(return_value={'max_file_attachment_bytes': len(body) - 1})
+    with path.open('rb') as fh:
+      source = Mock(wraps=fh)
+      with patch.object(Path, 'open', return_value=contextlib.nullcontext(source)):
+        with self.assertRaisesRegex(ValueError, 'limit'):
+          c.upload_attachment(path, file=True)
+        source.read.assert_not_called()
+    c.request.assert_called_once_with('GET', '/api/v1/attachments/limits')
+
+    def accept(method, url, **options):
+      if method == 'GET':
+        return {'max_file_attachment_bytes': len(body)}
+      chunks = list(options['raw_body'])
+      self.assertEqual([len(chunk) for chunk in chunks], [65536, 65536, 1])
+      self.assertEqual(b''.join(chunks), body)
+      return {'attachment': {'id': 1}}
+    c.request.side_effect = accept
+    self.assertEqual(c.upload_attachment(path, file=True), {'id': 1})
+
+  def test_download_requires_local_handle_attachment_directory(self):
+    c = client.Client('http://localhost')
+    c.request = Mock()
+    with self.assertRaises(ValueError):
+      c.download_attachment(1, Path(self.tmp) / 'ordinary' / '1.txt')
+    with patch.dict(os.environ, {'LYRA_LINK_STATE_DIR': str(Path(self.tmp) / 'OneDrive')}):
+      with self.assertRaisesRegex(ValueError, 'non-synced'):
+        store.attachments_dir('reader')
+    c.request.assert_not_called()
+
+  @unittest.skipUnless(os.name == 'nt', 'Windows ACLs')
+  def test_private_download_acl_before_write_and_after_publish(self):
+    c = client.Client('http://localhost')
+    c.request = Mock(return_value=b'private note')
+    path = store.attachments_dir('reader') / '1.txt'
+    secure = store._private_windows_file
+    def secure_empty(path):
+      self.assertEqual(Path(path).stat().st_size, 0)
+      secure(path)
+    with patch.object(store, '_private_windows_file', side_effect=secure_empty) as guarded:
+      c.download_attachment(1, path)
+      guarded.assert_called_once()
+    self.assertEqual(path.read_bytes(), b'private note')
+    script = """
+$ErrorActionPreference = 'Stop'
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$p = $env:LYRA_ACL_TEST_PATH
+foreach ($acl in @([IO.File]::GetAccessControl($p), [IO.Directory]::GetAccessControl([IO.Path]::GetDirectoryName($p)))) {
+  $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+  if (-not $acl.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IsInherited -or
+      $rules[0].IdentityReference.Value -ne $sid -or $rules[0].AccessControlType -ne 'Allow' -or
+      $rules[0].FileSystemRights -ne 'FullControl') { throw 'Expected owner-only ACL' }
+}
+"""
+    subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script],
+                   env={**os.environ, 'LYRA_ACL_TEST_PATH': str(path)}, check=True, capture_output=True,
+                   creationflags=subprocess.CREATE_NO_WINDOW, timeout=15)
 
   def test_send_and_reply_wire_payloads(self):
     c = client.Client('http://localhost')
@@ -1144,13 +1264,18 @@ class ImageConnectorTests(Base):
 
   def test_cli_repeated_images_and_reply_keys(self):
     c = Mock()
-    c.upload_attachment.side_effect = lambda name: {'id': {'one': 1, 'two': 2}[name]}
+    c.upload_attachment.side_effect = lambda name, *, file: {'id': {'one': 1, 'two': 2, 'notes.txt': 3}[name]}
     with patch.object(lyra_link, '_client', return_value=c), patch.object(lyra_link, 'out'):
       with patch('sys.stdin', io.StringIO('caption')):
         self.assertEqual(lyra_link.main(['send', 'vision', '--to', 'owner', '--stdin',
                                          '--image', 'two', '--image', 'one']), 0)
       self.assertEqual(c.send.call_args.args, ('owner', 'caption'))
       self.assertEqual(c.send.call_args.kwargs['attachment_ids'], [2, 1])
+      self.assertEqual(lyra_link.main(['send', 'vision', '--to', 'owner',
+                                       '--file', 'notes.txt', '--image', 'one', '--file', 'notes.txt']), 0)
+      self.assertEqual(c.send.call_args.kwargs['attachment_ids'], [3, 1, 3])
+      self.assertEqual(lyra_link.main(['reply', 'vision', '--to', '7', '--file', 'notes.txt']), 0)
+      c.upload_attachment.assert_called_with('notes.txt', file=True)
       keys = []
       for filename in ('one', 'two', 'two'):
         self.assertEqual(lyra_link.main(['reply', 'vision', '--to', '7', '--image', filename]), 0)
@@ -1387,6 +1512,675 @@ class StreamTests(Base):
                      ['rick', 'jobs', 'dennis', 'ralph'])
     self.assertEqual([x['handle'] for x in lyra_link.sort_and_filter_roster(roster_in, idle_only=True)],
                      ['chris', 'rick', 'jobs'])
+
+
+class FakeAskClient:
+  def __init__(self):
+    self.calls = []
+
+  def reply(self, mid, body, mode=None, client_msg_id=None, attachment_ids=None):
+    self.calls.append(('reply', mid, body, client_msg_id))
+    return {'id': 1}
+
+  def conversation_send(self, cid, body, mode=None, client_msg_id=None, attachment_ids=None):
+    self.calls.append(('conversation', cid, body, client_msg_id))
+    return {'id': 2}
+
+
+class AskOwnerTests(Base):
+  VALID = {
+    'title': 'Roll out to two machines?',
+    'evidence': 'Stage 1 is green. Two machines first is safer.',
+    'questions': [{'id': 'scope', 'label': 'Roll out to two machines first, or everywhere?',
+                   'type': 'choice', 'options': ['Two first', 'Everywhere'], 'allow_other': True}],
+  }
+
+  def spec(self, **changes):
+    return json.loads(json.dumps({**self.VALID, **changes}))
+
+  def run_cli(self, argv, payload):
+    fake = FakeAskClient()
+    stdout = io.StringIO()
+    with patch.object(lyra_link, '_client', return_value=fake), \
+        patch.object(sys, 'stdin', io.StringIO(payload)), \
+        contextlib.redirect_stdout(stdout):
+      code = lyra_link.main(argv)
+    return code, fake, stdout.getvalue()
+
+  def test_parse_spec_normalizes_like_the_board(self):
+    ok = questions.parse_question_spec(json.dumps({'title': ' T ', 'questions': [
+      {'label': 'Pick', 'type': 'choice', 'options': ['A', 'A', 2, 2.5]}]}))
+    self.assertEqual(ok, {'title': 'T', 'questions': [{'label': 'Pick'}], 'can_answer': 'owner'})
+    guests = questions.parse_question_spec(json.dumps(
+      {'questions': [{'label': 'x', 'type': 'text'}], 'can_answer': 'all'}))
+    self.assertEqual(guests['can_answer'], 'guests')
+    handles = questions.parse_question_spec(json.dumps(
+      {'questions': [{'label': 'x', 'type': 'text'}], 'can_answer': ['@Owner', 'owner', 'Guest-1']}))
+    self.assertEqual(handles['can_answer'], ['owner', 'guest-1'])
+
+  def test_parse_spec_refuses_what_the_board_shows_as_code(self):
+    bad = [
+      '[]', '{}', '{"questions": []}', '{"questions": "x"}',
+      json.dumps({'questions': [{'label': ' ' * 3}]}),
+      json.dumps({'questions': [{'label': 'x', 'type': 'ranking'}]}),
+      json.dumps({'questions': [{'label': 'x', 'type': 'choice'}]}),
+      json.dumps({'questions': [{'label': 'x', 'type': 'choice', 'options': 'A'}]}),
+      json.dumps({'questions': [{'label': 'x', 'type': 'choice', 'options': ['A'] * 13}]}),
+      json.dumps({'questions': [{'label': 'x'}] * 13}),
+      json.dumps({'title': 5, 'questions': [{'label': 'x'}]}),
+      '{"questions": [{"label": "x", "options": [NaN]}]}',
+    ]
+    for text in bad:
+      self.assertIsNone(questions.parse_question_spec(text), text)
+    self.assertIsNotNone(questions.parse_question_spec(
+      json.dumps({'questions': [{'label': 'x', 'type': 'text'}]})))
+
+  def test_build_requires_a_title(self):
+    for title in (None, '', '   ', 7):
+      payload = self.spec()
+      if title is None:
+        payload.pop('title')
+      else:
+        payload['title'] = title
+      with self.assertRaises(ValueError):
+        questions.build_ask_owner(payload)
+
+  def test_build_forces_owner_and_refuses_unrenderable_specs(self):
+    evidence, card = questions.build_ask_owner(self.spec(can_answer='guests', extra='drop me'))
+    self.assertEqual(card['can_answer'], 'owner')
+    self.assertNotIn('extra', card)
+    self.assertEqual(evidence, self.VALID['evidence'])
+    with self.assertRaises(ValueError):
+      questions.build_ask_owner(self.spec(questions=[{'label': 'No options given', 'type': 'choice'}]))
+    with self.assertRaises(ValueError):
+      questions.build_ask_owner(self.spec(evidence={'not': 'text'}))
+
+  def test_render_message_is_evidence_plus_one_fence(self):
+    evidence, card = questions.build_ask_owner(self.spec())
+    body = questions.render_message(evidence, card)
+    self.assertTrue(body.startswith(self.VALID['evidence']))
+    self.assertEqual(body.count('```lyra-questions'), 1)
+    fenced = body.split('```lyra-questions\n', 1)[1].rsplit('```', 1)[0]
+    spec = questions.parse_question_spec(fenced)
+    self.assertIsNotNone(spec)
+    self.assertEqual(spec['title'], self.VALID['title'])
+    self.assertEqual(spec['can_answer'], 'owner')
+
+  def test_cli_reply_target_sends_one_message_with_a_stable_key(self):
+    payload = json.dumps(self.spec())
+    code, fake, _ = self.run_cli(['ask-owner', 'kimi', '--to', '123', '--stdin'], payload)
+    self.assertEqual(code, 0)
+    self.assertEqual(len(fake.calls), 1)
+    kind, mid, body, key = fake.calls[0]
+    self.assertEqual((kind, mid), ('reply', 123))
+    self.assertIn(self.VALID['evidence'], body)
+    self.assertIn('```lyra-questions', body)
+    self.assertEqual(key, hashlib.sha256(f'kimi:123:{body}'.encode()).hexdigest()[:40])
+    code, fake2, _ = self.run_cli(['ask-owner', 'kimi', '--to', '123', '--stdin'], payload)
+    self.assertEqual(fake2.calls[0][3], key, 'idempotency key is stable across retries')
+
+  def test_cli_conversation_target_posts_to_the_conversation(self):
+    code, fake, _ = self.run_cli(['ask-owner', 'kimi', '--conversation', '55', '--stdin'],
+                                 json.dumps(self.spec()))
+    self.assertEqual(code, 0)
+    kind, cid, body, key = fake.calls[0]
+    self.assertEqual((kind, cid), ('conversation', 55))
+    self.assertTrue(key)
+
+  def test_cli_refuses_invalid_input_without_sending(self):
+    for payload in ('not json', json.dumps(self.spec(title=' ')),
+                    json.dumps(self.spec(questions=[{'label': 'x', 'type': 'choice'}]))):
+      code, fake, printed = self.run_cli(['ask-owner', 'kimi', '--to', '123', '--stdin'], payload)
+      self.assertEqual(code, 1, payload)
+      self.assertEqual(fake.calls, [])
+      self.assertIn('error', printed)
+
+  def test_evidence_with_unclosed_fence_is_refused(self):
+    for evidence in ('Findings:\n```diff\n- old\n+ new',
+                     'Findings:\n~~~diff\n- old\n+ new',
+                     'Closed once, opened again:\n```\nok\n```\n```python\nx = 1'):
+      with self.assertRaises(ValueError):
+        questions.build_ask_owner(self.spec(evidence=evidence))
+    closed = questions.build_ask_owner(self.spec(evidence='Findings:\n```diff\n- old\n+ new\n```'))
+    self.assertIn('```diff', closed[0])
+    longer = questions.build_ask_owner(self.spec(evidence='```\nplain\n````'))
+    self.assertTrue(longer[1]['title'])
+
+  def test_evidence_cannot_smuggle_a_second_card(self):
+    smuggled = 'Notes\n```lyra-questions\n{"title": "sneaky", "questions": [{"label": "x"}]}\n```'
+    with self.assertRaises(ValueError):
+      questions.build_ask_owner(self.spec(evidence=smuggled))
+    with self.assertRaises(ValueError):
+      questions.build_ask_owner(self.spec(evidence='~~~lyra-questions\n{}\n~~~'))
+    prose = questions.build_ask_owner(self.spec(evidence='Use the lyra-questions format for this.'))
+    self.assertTrue(prose[1]['title'])
+
+  def test_inline_code_span_is_not_an_opener(self):
+    # Board semantics: ```inline``` is inline text, so the next ``` stays open
+    # and would swallow the appended card. It must be refused, not paired.
+    with self.assertRaises(ValueError):
+      questions.build_ask_owner(self.spec(evidence='```inline```\n```'))
+    ok = questions.build_ask_owner(self.spec(evidence='Some ```inline``` prose only.'))
+    self.assertTrue(ok[1]['title'])
+
+  def test_non_card_info_strings_and_extra_fields_pass(self):
+    ok = questions.build_ask_owner(self.spec(
+      evidence='```lyra-questions-example\nnot a card\n```',
+      questions=[{'id': 'q1', 'label': 'Pick', 'type': 'choice', 'options': ['a', 'b'],
+                  'placeholder': 'Choose one', 'required': True}]))
+    self.assertNotIn('lyra-questions fence', ok[0])
+    self.assertEqual(ok[1]['questions'][0]['placeholder'], 'Choose one')
+    self.assertIs(ok[1]['questions'][0]['required'], True)
+
+  def test_cli_requires_exactly_one_target(self):
+    for argv in (['ask-owner', 'kimi', '--stdin'],
+                 ['ask-owner', 'kimi', '--to', '1', '--conversation', '2', '--stdin']):
+      with patch.object(sys, 'stdin', io.StringIO(json.dumps(self.spec()))), \
+          contextlib.redirect_stderr(io.StringIO()):
+        with self.assertRaises(SystemExit):
+          lyra_link.main(argv)
+
+
+class AccountDetectionTests(Base):
+  SECRET = 'a1b2c3d4' * 8
+
+  def setUp(self):
+    super().setUp()
+    self.home = Path(self.tmp) / 'home'
+    self.home.mkdir(parents=True, exist_ok=True)
+    self._orig_env = {k: os.environ.get(k) for k in ('HOME', 'USERPROFILE', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME')}
+    os.environ['HOME'] = str(self.home)
+    os.environ['USERPROFILE'] = str(self.home)
+    os.environ.pop('CLAUDE_CONFIG_DIR', None)
+    os.environ.pop('CODEX_HOME', None)
+
+  def tearDown(self):
+    for k, v in self._orig_env.items():
+      if v is None:
+        os.environ.pop(k, None)
+      else:
+        os.environ[k] = v
+    shutil.rmtree(self.tmp, ignore_errors=True)
+    super().tearDown()
+
+  @staticmethod
+  def _jwt(claims):
+    hdr = base64.urlsafe_b64encode(b'{"alg":"none"}').decode('ascii').rstrip('=')
+    pay = base64.urlsafe_b64encode(json.dumps(claims).encode('utf-8')).decode('ascii').rstrip('=')
+    return f'{hdr}.{pay}.sig'
+
+  def test_spec_hmac_test_vectors(self):
+    sec = '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f'
+    self.assertEqual(
+      account.compute_key(sec, 'anthropic', '11111111-1111-1111-1111-111111111111/22222222-2222-2222-2222-222222222222'),
+      'c9135b8e39def8e35f1a473ed36f037d',
+    )
+    self.assertEqual(account.compute_key(sec, 'google', 'someone@example.com'), 'c739c53514f3628c028aac5ae4604e73')
+
+  def test_anthropic_fixture_and_tiers(self):
+    creds = {'account_secret': self.SECRET}
+    cfg = {'provider': 'anthropic', 'runtime': 'claude-code'}
+    self.assertEqual(account.preview(cfg, creds)['account'], 'none (missing file)')
+
+    (self.home / '.claude.json').write_text(json.dumps({'apiKey': 'sk-ant-raw-001'}), encoding='utf-8')
+    self.assertEqual(account.preview(cfg, creds)['account'], 'none (missing oauthAccount)')
+
+    (self.home / '.claude.json').write_text(json.dumps({'oauthAccount': {'accountUuid': 'acc-1'}}), encoding='utf-8')
+    self.assertEqual(account.preview(cfg, creds)['account'], 'none (missing organizationUuid)')
+
+    for org_type, expected_lbl in (
+      ('claude_max', 'Claude Max'),
+      ('claude_pro', 'Claude Pro'),
+      ('claude_team', 'Claude Team'),
+      ('claude_enterprise', 'Claude Enterprise'),
+      ('other_plan', 'Claude'),
+    ):
+      (self.home / '.claude.json').write_text(json.dumps({
+        'oauthAccount': {
+          'accountUuid': 'acc-seat-1',
+          'organizationUuid': 'org-shared-1',
+          'organizationType': org_type,
+          'organizationRateLimitTier': 'default_claude_max_5x',
+        },
+      }), encoding='utf-8')
+      rep = account.build_report(cfg, creds)
+      self.assertEqual((rep['label'], rep['subscription']), (expected_lbl, 'Max 5x'))
+
+    # CLAUDE_CONFIG_DIR overrides HOME and seat changes change the key.
+    alt = self.home / 'alt-claude'
+    alt.mkdir()
+    (alt / '.claude.json').write_text(json.dumps({
+      'oauthAccount': {
+        'accountUuid': 'acc-seat-2',
+        'organizationUuid': 'org-shared-1',
+        'organizationType': 'claude_max',
+        'organizationRateLimitTier': 'default_claude_max_20x',
+      },
+    }), encoding='utf-8')
+    with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(alt)}):
+      rep2 = account.build_report(cfg, creds)
+    self.assertEqual((rep2['label'], rep2['subscription']), ('Claude Max', 'Max 20x'))
+    self.assertNotEqual(rep['key'], rep2['key'])
+
+  def test_openai_jwt_payload_and_plan_mappings(self):
+    creds = {'account_secret': self.SECRET}
+    cfg = {'provider': 'openai', 'runtime': 'codex-cli'}
+    codex_dir = self.home / '.codex'
+    codex_dir.mkdir()
+    (codex_dir / 'auth.json').write_text(json.dumps({'OPENAI_API_KEY': 'sk-proj-secret'}), encoding='utf-8')
+    self.assertEqual(account.preview(cfg, creds)['account'], 'none (missing tokens.id_token)')
+
+    (codex_dir / 'auth.json').write_text(json.dumps({'tokens': {'id_token': 'broken'}}), encoding='utf-8')
+    self.assertEqual(account.preview(cfg, creds)['account'], 'none (invalid id_token payload)')
+
+    for plan, expected_lbl in (
+      ('plus', 'ChatGPT Plus'),
+      ('pro', 'ChatGPT Pro'),
+      ('business', 'ChatGPT Business'),
+      ('team', 'ChatGPT Business'),
+      ('enterprise', 'ChatGPT Enterprise'),
+      ('edu', 'ChatGPT Edu'),
+      ('free', 'ChatGPT'),
+    ):
+      tok = self._jwt({'https://api.openai.com/auth': {
+        'user_id': 'u-fallback-1',
+        'chatgpt_plan_type': plan,
+      }})
+      alt_codex = self.home / 'custom-codex'
+      alt_codex.mkdir(exist_ok=True)
+      (alt_codex / 'auth.json').write_text(json.dumps({
+        'tokens': {'id_token': tok, 'account_id': 'acct-fallback-1',
+                   'access_token': 'access-secret', 'refresh_token': 'refresh-secret'},
+      }), encoding='utf-8')
+      with patch.dict(os.environ, {'CODEX_HOME': str(alt_codex)}):
+        rep = account.build_report(cfg, creds)
+      self.assertEqual((rep['provider'], rep['label'], rep['subscription']), ('openai', expected_lbl, None))
+      self.assertEqual(rep['key'], account.compute_key(self.SECRET, 'openai', 'u-fallback-1/acct-fallback-1'))
+
+  def test_google_accounts_and_seatbelt_fallback(self):
+    creds = {'account_secret': self.SECRET}
+    cfg = {'provider': 'google', 'runtime': 'gemini-cli'}
+    cache_gem = self.home / '.cache' / '.gemini'
+    cache_gem.mkdir(parents=True)
+    (cache_gem / 'google_accounts.json').write_text(json.dumps({'active': '  Alice.User@Example.COM  '}), encoding='utf-8')
+    rep_sb = account.build_report(cfg, creds)
+    self.assertEqual((rep_sb['label'], rep_sb['subscription']), ('Google AI', None))
+    self.assertEqual(rep_sb['key'], account.compute_key(self.SECRET, 'google', 'alice.user@example.com'))
+
+    main_gem = self.home / '.gemini'
+    main_gem.mkdir(parents=True)
+    (main_gem / 'google_accounts.json').write_text(json.dumps({'active': ''}), encoding='utf-8')
+    self.assertEqual(account.preview(cfg, creds)['account'], 'none (missing active email)')
+
+  def test_join_overrides_validation_and_invite_safety(self):
+    for bad_label in ('owner@example.com', '/etc/passwd', 'C:\\Users\\x', 'Bad\x00Label', 'L' * 65, '   ', 'Claude\ud800Max'):
+      with patch.object(link, 'Client') as factory:
+        with self.assertRaises(ValueError):
+          link.join('bad-lbl', 'http://localhost', 'inv-1', 'script',
+                    link_session=False, account_label=bad_label)
+        factory.assert_not_called()
+
+    with patch.object(link, 'Client') as factory:
+      with self.assertRaises(ValueError):
+        link.join('combo', 'http://localhost', 'inv-2', 'script',
+                  link_session=False, no_account=True, account_label='Valid')
+      factory.assert_not_called()
+
+    # --account-id stores hashed account_key on disk, never raw id, for providers without local detector.
+    with patch.object(link, 'Client') as factory, \
+         patch.object(daemon, 'client_for', side_effect=LyraError(404, 'not_found')):
+      remote = factory.return_value
+      remote.base = 'http://localhost'
+      remote.join.return_value = {
+        'token': 'tok-1', 'principal': {'handle': 'xai-1'},
+        'server': {'checkin_interval_sec': 15}, 'rotated': False,
+        'account_secret': self.SECRET,
+      }
+      joined = link.join('xai-1', remote.base, 'inv-3', 'script', link_session=False,
+                         provider='xai', runtime='xai-cli', account_id='secret-team-id', account_label='XAI Team')
+      self.assertNotIn('account_secret', json.dumps(joined))
+      self.assertNotIn('secret-team-id', json.dumps(joined))
+      cfg = store.read_json(store.config_path('xai-1'))
+      self.assertNotIn('account_id', cfg)
+      self.assertEqual(cfg['account_key'], account.compute_key(self.SECRET, 'xai', 'secret-team-id'))
+      rep = daemon.checkin_payload('xai-1', cfg, SELF)['account']
+      self.assertEqual(rep, {'provider': 'xai', 'key': cfg['account_key'], 'label': 'XAI Team', 'subscription': None})
+      chk = link.check('xai-1')
+      self.assertTrue(chk['account_secret_held'])
+      self.assertEqual(chk['account'], {'provider': 'xai', 'key_prefix': cfg['account_key'][:8],
+                                        'label': 'XAI Team', 'subscription': None})
+      self.assertNotIn(cfg['account_key'], json.dumps(chk))
+      self.assertNotIn(self.SECRET, json.dumps(chk))
+
+    # --no-account sends no account and prints 'off'.
+    with patch.object(link, 'Client') as factory, \
+         patch.object(daemon, 'client_for', side_effect=LyraError(404, 'not_found')):
+      remote = factory.return_value
+      remote.base = 'http://localhost'
+      remote.join.return_value = {
+        'token': 'tok-off', 'principal': {'handle': 'off-agent'},
+        'server': {'checkin_interval_sec': 15}, 'rotated': False,
+        'account_secret': self.SECRET,
+      }
+      link.join('off-agent', remote.base, 'inv-4', 'script', link_session=False, no_account=True)
+      cfg_off = store.read_json(store.config_path('off-agent'))
+      self.assertNotIn('account', daemon.checkin_payload('off-agent', cfg_off, SELF))
+      self.assertEqual(link.check('off-agent')['account'], 'off')
+
+  def test_first_checkin_without_secret_persists_and_reports_on_second(self):
+    (self.home / '.claude.json').write_text(json.dumps({
+      'oauthAccount': {'accountUuid': 'u-first', 'organizationUuid': 'org-first', 'organizationType': 'claude_pro'},
+    }), encoding='utf-8')
+    store.write_json(store.link_path('legacy-c'), {'status': 'linked', 'claude_pid': SELF})
+    store.write_json(store.creds_path('legacy-c'), {'token': 'tok-leg', 'principal': {'handle': 'legacy-c'}})
+    store.write_json(store.config_path('legacy-c'), {
+      'server_url': 'http://localhost', 'provider': 'anthropic', 'runtime': 'claude-code', 'modes': 'queue',
+    })
+    self.assertEqual(link.check('legacy-c')['account_secret_held'], False)
+    self.assertEqual(link.check('legacy-c')['account'], 'none (waiting for account_secret)')
+
+    fake = FakeModelClient()
+    fake.response = {'ok': True, 'account_secret': self.SECRET}
+    with patch.object(daemon, 'client_for', return_value=(fake, store.read_json(store.config_path('legacy-c')),
+                                                          store.read_json(store.creds_path('legacy-c')))):
+      daemon.run('legacy-c', once=True)
+    self.assertNotIn('account', fake.checkins[0])
+    self.assertEqual(store.read_json(store.creds_path('legacy-c'))['account_secret'], self.SECRET)
+
+    fake.response = {'ok': True, 'account_secret': self.SECRET, 'account': 'rejected'}
+    with patch.object(daemon, 'client_for', return_value=(fake, store.read_json(store.config_path('legacy-c')),
+                                                          store.read_json(store.creds_path('legacy-c')))):
+      daemon.run('legacy-c', once=True)
+    self.assertEqual(fake.checkins[1]['account']['key'],
+                     account.compute_key(self.SECRET, 'anthropic', 'u-first/org-first'))
+    log_text = store.daemon_log_path('legacy-c').read_text(encoding='utf-8')
+    self.assertNotIn(self.SECRET, log_text)
+    self.assertIn('rejected', log_text)
+
+  def test_payload_and_state_privacy_across_providers(self):
+    canaries = [
+      'canary-anth-account-uuid-001', 'canary-anth-org-uuid-002',
+      'canary-codex-user-003', 'canary-codex-org-004', 'sk-proj-canary-api',
+      'eyJ-access-canary-005', 'refresh-canary-006',
+      'alice.canary@example.com', str(self.home),
+    ]
+    (self.home / '.claude.json').write_text(json.dumps({
+      'oauthAccount': {'accountUuid': canaries[0], 'organizationUuid': canaries[1], 'organizationType': 'claude_max'},
+    }), encoding='utf-8')
+    (self.home / '.codex').mkdir()
+    (self.home / '.codex' / 'auth.json').write_text(json.dumps({
+      'OPENAI_API_KEY': canaries[4],
+      'tokens': {
+        'id_token': self._jwt({'https://api.openai.com/auth': {
+          'chatgpt_user_id': canaries[2], 'chatgpt_account_id': canaries[3], 'chatgpt_plan_type': 'plus',
+        }}),
+        'access_token': canaries[5], 'refresh_token': canaries[6],
+      },
+    }), encoding='utf-8')
+    (self.home / '.gemini').mkdir()
+    (self.home / '.gemini' / 'google_accounts.json').write_text(
+      json.dumps({'active': '  Alice.Canary@Example.COM  '}), encoding='utf-8',
+    )
+
+    for prov, rt, handle in (('anthropic', 'claude-code', 'priv-a'),
+                             ('openai', 'codex-cli', 'priv-o'),
+                             ('google', 'gemini-cli', 'priv-g')):
+      fake = FakeModelClient()
+      fake.response = {'ok': True, 'account_secret': self.SECRET}
+      with patch.object(link, 'Client') as factory, \
+           patch.object(daemon, 'client_for', side_effect=LyraError(404, 'not_found')):
+        remote = factory.return_value
+        remote.base = 'http://localhost'
+        remote.join.return_value = {
+          'token': f'tok-{handle}', 'principal': {'handle': handle},
+          'server': {'checkin_interval_sec': 15}, 'rotated': False,
+          'account_secret': self.SECRET,
+        }
+        joined = link.join(handle, remote.base, f'inv-{handle}', 'script', provider=prov, runtime=rt, link_session=False)
+      store.write_json(store.link_path(handle), {'status': 'linked', 'claude_pid': SELF})
+      with patch.object(daemon, 'client_for', return_value=(fake, store.read_json(store.config_path(handle)),
+                                                            store.read_json(store.creds_path(handle)))):
+        daemon.run(handle, once=True)
+      chk = link.check(handle)
+      self.assertIn('key_prefix', chk['account'])
+      self.assertEqual(len(chk['account']['key_prefix']), 8)
+      wire_and_ui = json.dumps([joined, fake.checkins, chk])
+      self.assertNotIn(self.SECRET, wire_and_ui)
+      for secret_val in canaries:
+        self.assertNotIn(secret_val, wire_and_ui)
+      if os.name == 'posix':
+        self.assertEqual(stat.S_IMODE(store.creds_path(handle).stat().st_mode), 0o600)
+      for fpath in store.hdir(handle).rglob('*'):
+        if not fpath.is_file():
+          continue
+        txt = fpath.read_text(encoding='utf-8', errors='replace')
+        if fpath.name != 'credentials.json':
+          self.assertNotIn(self.SECRET, txt)
+        for secret_val in canaries:
+          self.assertNotIn(secret_val, txt)
+
+  def test_runtime_gate_and_missing_provider_fail_closed(self):
+    # Populate valid credentials on disk for all three providers so a permissive fallback would leak.
+    (self.home / '.claude.json').write_text(json.dumps({
+      'oauthAccount': {'accountUuid': 'acc-gate-1', 'organizationUuid': 'org-gate-1', 'organizationType': 'claude_max'},
+    }), encoding='utf-8')
+    (self.home / '.codex').mkdir(exist_ok=True)
+    (self.home / '.codex' / 'auth.json').write_text(json.dumps({
+      'tokens': {'id_token': self._jwt({'https://api.openai.com/auth': {
+        'chatgpt_user_id': 'u-gate-1', 'chatgpt_account_id': 'a-gate-1', 'chatgpt_plan_type': 'plus',
+      }})},
+    }), encoding='utf-8')
+    (self.home / '.gemini').mkdir(exist_ok=True)
+    (self.home / '.gemini' / 'google_accounts.json').write_text(
+      json.dumps({'active': 'gate@example.com'}), encoding='utf-8',
+    )
+    creds = {'account_secret': self.SECRET}
+
+    for prov, rt in (
+      ('google', 'agy'),
+      ('google', 'claude-code'),
+      ('google', None),
+      ('openai', 'codex-app-server'),
+      ('openai', 'acp'),
+      ('openai', 'claude-code'),
+      ('openai', None),
+      ('anthropic', 'agy'),
+      ('anthropic', 'acp'),
+      ('anthropic', 'codex-cli'),
+      ('anthropic', 'Claude-Code'),
+      ('anthropic', None),
+    ):
+      with self.subTest(provider=prov, runtime=rt):
+        cfg = {'provider': prov}
+        if rt is not None:
+          cfg['runtime'] = rt
+        prev = account.preview(cfg, creds)
+        self.assertEqual(prev['account'], 'none (no local detector for this runtime)')
+        self.assertIsNone(account.build_report(cfg, creds))
+
+    # Missing or empty provider never defaults to anthropic.
+    for bad_cfg in ({'runtime': 'claude-code'}, {'provider': ''}, {'provider': None, 'runtime': 'claude-code'}):
+      self.assertEqual(account.preview(bad_cfg, creds)['account'], 'none (missing provider)')
+      self.assertIsNone(account.build_report(bad_cfg, creds))
+
+    # Matching canonical (provider, runtime) pairs detect normally.
+    for prov, rt, want_lbl in (
+      ('anthropic', 'claude-code', 'Claude Max'),
+      ('openai', 'codex-cli', 'ChatGPT Plus'),
+      ('google', 'gemini-cli', 'Google AI'),
+    ):
+      rep = account.build_report({'provider': prov, 'runtime': rt}, creds)
+      self.assertEqual(rep['label'], want_lbl)
+
+    # join assumes claude-code only for anthropic; other providers require --runtime before redeeming invite.
+    for prov in ('openai', 'google'):
+      with patch.object(link, 'Client') as factory:
+        with self.assertRaises(ValueError):
+          link.join(f'no-rt-{prov}', 'http://localhost', 'inv-nort', 'script',
+                    provider=prov, link_session=False)
+        factory.assert_not_called()
+
+  def test_join_without_secret_keeps_raw_account_id_off_disk_and_fixed_secret_save_log(self):
+    # Join without account_secret in response: raw --account-id must never touch config.json or state files.
+    with patch.object(link, 'Client') as factory, \
+         patch.object(daemon, 'client_for', side_effect=LyraError(404, 'not_found')):
+      remote = factory.return_value
+      remote.base = 'http://localhost'
+      remote.join.return_value = {
+        'token': 'tok-nosec', 'principal': {'handle': 'nosec-g'},
+        'server': {'checkin_interval_sec': 15}, 'rotated': False,
+      }
+      joined = link.join('nosec-g', remote.base, 'inv-nosec', 'script', link_session=False,
+                         provider='google', runtime='gemini-cli', account_id='person@example.com')
+    self.assertIn('account_note', joined)
+    cfg = store.read_json(store.config_path('nosec-g'))
+    self.assertNotIn('account_id', cfg)
+    self.assertNotIn('account_key', cfg)
+    for fpath in store.hdir('nosec-g').rglob('*'):
+      if fpath.is_file():
+        txt = fpath.read_text(encoding='utf-8', errors='replace')
+        self.assertNotIn('person@example.com', txt)
+        self.assertNotIn('account_id', txt)
+
+    # Secret write failure logs a fixed message without paths or exception details.
+    store.write_json(store.link_path('nosec-g'), {'status': 'linked', 'claude_pid': SELF})
+    fake = FakeModelClient()
+    fake.response = {'ok': True, 'account_secret': self.SECRET}
+    with patch.object(daemon, 'client_for', return_value=(fake, cfg, store.read_json(store.creds_path('nosec-g')))), \
+         patch.object(account, 'save_secret_from_response', side_effect=PermissionError(13, 'Permission denied', '/sensitive/host/path/credentials.json')):
+      daemon.run('nosec-g', once=True)
+    log_text = store.daemon_log_path('nosec-g').read_text(encoding='utf-8')
+    self.assertIn('account secret save failed', log_text)
+    self.assertNotIn('Permission denied', log_text)
+    self.assertNotIn('/sensitive/host/path', log_text)
+
+  def test_account_command_for_joined_handles_and_live_daemon_reload(self):
+    (self.home / '.codex').mkdir(exist_ok=True)
+    (self.home / '.codex' / 'auth.json').write_text(json.dumps({
+      'tokens': {'id_token': self._jwt({'https://api.openai.com/auth': {
+        'chatgpt_user_id': 'u-live-1', 'chatgpt_account_id': 'a-live-1', 'chatgpt_plan_type': 'pro',
+      }})},
+    }), encoding='utf-8')
+
+    # Join an OpenAI agent initially without secret and with non-CLI runtime.
+    with patch.object(link, 'Client') as factory, \
+         patch.object(daemon, 'client_for', side_effect=LyraError(404, 'not_found')):
+      remote = factory.return_value
+      remote.base = 'http://localhost'
+      remote.join.return_value = {
+        'token': 'tok-live', 'principal': {'handle': 'live-gpt'},
+        'server': {'checkin_interval_sec': 15}, 'rotated': False,
+      }
+      link.join('live-gpt', remote.base, 'inv-live', 'script', link_session=False,
+                provider='openai', runtime='codex-app-server')
+    self.assertEqual(link.check('live-gpt')['account'], 'none (no local detector for this runtime)')
+
+    # Setting --account-id without account_secret is refused and keeps config untouched.
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+      rc = lyra_link.main(['account', 'live-gpt', '--account-id', 'raw-before-secret'])
+    self.assertEqual(rc, 1)
+    cfg_raw = store.read_json(store.config_path('live-gpt'))
+    self.assertNotIn('account_id', cfg_raw)
+    self.assertNotIn('account_key', cfg_raw)
+
+    # Walk the rollout order: --off -> update runtime/label -> check -> --on.
+    with contextlib.redirect_stdout(io.StringIO()):
+      self.assertEqual(lyra_link.main(['account', 'live-gpt', '--off']), 0)
+      self.assertEqual(link.check('live-gpt')['account'], 'off')
+      self.assertEqual(lyra_link.main(['account', 'live-gpt', '--runtime', 'codex-cli', '--account-label', 'Codex Team']), 0)
+      self.assertEqual(link.check('live-gpt')['account'], 'off')
+      self.assertEqual(lyra_link.main(['account', 'live-gpt', '--on']), 0)
+    self.assertEqual(link.check('live-gpt')['account'], 'none (waiting for account_secret)')
+
+    # Simulate check-in acquiring account_secret, then verify live config reload in daemon.run().
+    store.write_json(store.link_path('live-gpt'), {'status': 'linked', 'claude_pid': SELF})
+    fake = FakeModelClient()
+    fake.response = {'ok': True, 'account_secret': self.SECRET}
+    init_cfg = store.read_json(store.config_path('live-gpt'))
+    init_creds = store.read_json(store.creds_path('live-gpt'))
+    with patch.object(daemon, 'client_for', return_value=(fake, init_cfg, init_creds)):
+      daemon.run('live-gpt', once=True)
+    self.assertNotIn('account', fake.checkins[0])
+    # Run again after setting --account-id (with secret now held) and confirm key matches HMAC without restarting config object.
+    with contextlib.redirect_stdout(io.StringIO()):
+      self.assertEqual(lyra_link.main(['account', 'live-gpt', '--account-id', 'explicit-live-id']), 0)
+    on_disk_cfg = store.read_json(store.config_path('live-gpt'))
+    self.assertNotIn('account_id', on_disk_cfg)
+    self.assertNotIn('explicit-live-id', json.dumps(on_disk_cfg))
+    self.assertEqual(on_disk_cfg['account_key'], account.compute_key(self.SECRET, 'openai', 'explicit-live-id'))
+    # Simulate reload on stale in-memory cfg reference too, and then --off suppresses check-in payload.
+    with patch.object(daemon, 'client_for', return_value=(fake, dict(init_cfg), dict(init_creds))):
+      daemon.run('live-gpt', once=True)
+    self.assertEqual(fake.checkins[1]['account']['key'], on_disk_cfg['account_key'])
+    with contextlib.redirect_stdout(io.StringIO()):
+      self.assertEqual(lyra_link.main(['account', 'live-gpt', '--off']), 0)
+    with patch.object(daemon, 'client_for', return_value=(fake, dict(on_disk_cfg), dict(init_creds))):
+      daemon.run('live-gpt', once=True)
+    self.assertNotIn('account', fake.checkins[2])
+
+  def test_account_clear_account_id_reverts_to_local_detection(self):
+    (self.home / '.codex').mkdir(exist_ok=True)
+    (self.home / '.codex' / 'auth.json').write_text(json.dumps({
+      'tokens': {'id_token': self._jwt({'https://api.openai.com/auth': {
+        'chatgpt_user_id': 'u-clr-1', 'chatgpt_account_id': 'a-clr-1', 'chatgpt_plan_type': 'pro',
+      }})},
+    }), encoding='utf-8')
+    with patch.object(link, 'Client') as factory, \
+         patch.object(daemon, 'client_for', side_effect=LyraError(404, 'not_found')):
+      remote = factory.return_value
+      remote.base = 'http://localhost'
+      remote.join.return_value = {
+        'token': 'tok-clr', 'principal': {'handle': 'clr-gpt'},
+        'server': {'checkin_interval_sec': 15}, 'rotated': False,
+        'account_secret': self.SECRET,
+      }
+      link.join('clr-gpt', remote.base, 'inv-clr', 'script', link_session=False,
+                provider='openai', runtime='codex-cli')
+
+    with contextlib.redirect_stdout(io.StringIO()):
+      self.assertEqual(lyra_link.main(['account', 'clr-gpt', '--account-id', 'manual-override']), 0)
+    manual_key = account.compute_key(self.SECRET, 'openai', 'manual-override')
+    cfg = store.read_json(store.config_path('clr-gpt'))
+    self.assertEqual(cfg['account_key'], manual_key)
+    self.assertEqual(link.check('clr-gpt')['account']['key_prefix'], manual_key[:8])
+
+    # Clear explicit override (plus any legacy raw account_id if present) and revert to local detection.
+    cfg['account_id'] = 'legacy-raw-id'
+    store.write_json(store.config_path('clr-gpt'), cfg)
+    with contextlib.redirect_stdout(io.StringIO()):
+      self.assertEqual(lyra_link.main(['account', 'clr-gpt', '--clear-account-id']), 0)
+    cleared_cfg = store.read_json(store.config_path('clr-gpt'))
+    self.assertNotIn('account_key', cleared_cfg)
+    self.assertNotIn('account_id', cleared_cfg)
+
+    local_key = account.compute_key(self.SECRET, 'openai', 'u-clr-1/a-clr-1')
+    chk = link.check('clr-gpt')
+    self.assertEqual(chk['account']['key_prefix'], local_key[:8])
+    self.assertEqual(chk['account']['label'], 'ChatGPT Pro')
+
+    store.write_json(store.link_path('clr-gpt'), {'status': 'linked', 'claude_pid': SELF})
+    fake = FakeModelClient()
+    fake.response = {'ok': True}
+    with patch.object(daemon, 'client_for', return_value=(fake, cleared_cfg, store.read_json(store.creds_path('clr-gpt')))):
+      daemon.run('clr-gpt', once=True)
+    self.assertEqual(fake.checkins[0]['account']['key'], local_key)
+
+    # Idempotent and does not require account_secret in credentials.json.
+    store.write_json(store.creds_path('clr-gpt'), {'token': 'tok-clr', 'principal': {'handle': 'clr-gpt'}})
+    with contextlib.redirect_stdout(io.StringIO()):
+      self.assertEqual(lyra_link.main(['account', 'clr-gpt', '--clear-account-id']), 0)
+    self.assertNotIn('account_key', store.read_json(store.config_path('clr-gpt')))
+
+    # Combining --account-id and --clear-account-id or calling configure_account with no flags fails.
+    with contextlib.redirect_stderr(io.StringIO()):
+      with self.assertRaises(SystemExit) as cm:
+        lyra_link.main(['account', 'clr-gpt', '--account-id', 'x', '--clear-account-id'])
+      self.assertEqual(cm.exception.code, 2)
+    with self.assertRaises(ValueError):
+      link.configure_account('clr-gpt', account_id='x', clear_account_id=True)
+    with self.assertRaises(ValueError):
+      link.configure_account('clr-gpt')
 
 
 if __name__ == '__main__':

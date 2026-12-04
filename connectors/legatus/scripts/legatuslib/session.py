@@ -1,6 +1,7 @@
 """One worker owns all Lyra traffic and durable delivery state for one handle."""
 import asyncio
 import hashlib
+from http.client import HTTPException
 import json
 import logging
 import re
@@ -23,7 +24,12 @@ from .models import ModelChoices
 MAX_MESSAGE_CHARS = 16000
 MAX_BODY_BYTES = 65536
 REPLY_ATTEMPTS = 5
+PROGRESS_TIMEOUT = 2
+WORKING_PUT_TIMEOUT = 120
+ACK_TIMEOUT = 3
 TRUNCATED = "(truncated)"
+RESTARTED = "The host restarted before the turn could finish. Please send it again."
+INTERRUPTED = "Stopped on request."
 # Version 1 predates the CLI guidance and was stored as introduced=True.
 INTRODUCTION_VERSION = 3
 
@@ -84,6 +90,18 @@ def join(cfg, invite):
 
 
 class ACPClient(Client):
+    def ack(self, lease_id, outcome, reason=None):
+        try:
+            return super().ack(lease_id, outcome, reason, timeout=ACK_TIMEOUT)
+        except (HTTPException, OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            # A damaged status line, headers or body can follow a committed ack.
+            raise LyraError(0, "unreachable", "Unreadable delivery acknowledgement") from exc
+
+    def progress(self, message_id, phase, summary=None, bullets=None):
+        working = phase == "working"
+        return super().progress(message_id, phase, summary, bullets, unless_done=working,
+                                timeout=WORKING_PUT_TIMEOUT if working else PROGRESS_TIMEOUT)
+
     def model_config_ack(self, request_id, status, error=None, **fields):
         if status == "failed" and isinstance(error, str) and error.startswith("withdrawn:"):
             error = "unsupported"
@@ -92,8 +110,15 @@ class ACPClient(Client):
 
 class Session:
     """Each handle has one claim loop. ACP stays on the event loop during HTTP I/O."""
-    def __init__(self, cfg, stop):
+    def __init__(self, cfg, stop, *, force_due=lambda at=None: False):
         self.cfg, self.stop = cfg, stop
+        self.force_due = force_due
+        self.active_mid = None
+        self.cancel_reason = None
+        self.cancel_wakeup = asyncio.Event()
+        self.progress_lock = threading.Lock()
+        # Only in-flight writes are present. True queues a terminal close behind the write.
+        self.close_after_working = {}
         self.handle = cfg["handle"]
         self.directory = store.hdir(self.handle)
         credentials = store.creds_path(self.handle)
@@ -135,13 +160,17 @@ class Session:
         self.catalog_connection = None
         self.choices = ModelChoices([])
         self.context_pct = None
+        self.profile_verified_at = None
         self.awaiting_reconciliation = False
         self.next_beat = 0
+        self.presence_lock = asyncio.Lock()
         self.models = None
         self.saved_id = None
         self.loop = asyncio.get_running_loop()
 
     def save(self, **fields):
+        if self.stop.is_set() and fields.get("phase") not in (None, "stopped", "offline"):
+            fields["phase"] = "draining"
         self.status.update(fields)
         store.write_json(self.status_path, self.status)
 
@@ -159,6 +188,7 @@ class Session:
         if kind == "session.opened":
             self.choices = ModelChoices(self.adapter.models.get("availableModels") or [])
             self.context_pct = None
+            self.profile_verified_at = None
             saved = store.read_json(self.state_path) or {}
             reuse = (event["resumed"] and saved.get("identity") == self.identity
                      and saved.get("id") == self.adapter.session_id and self.header_tag is not None
@@ -180,6 +210,12 @@ class Session:
         if event["kind"] == "turn.started":
             self.turn_active = True
         elif event["kind"] in ("turn.finished", "error"):
+            if self.turn_active and self.active_mid is not None:
+                # The ACP reader and the timer can become runnable on the same loop tick.
+                # Decide at completion, even if the worker is awaiting progress or check-in.
+                if self.force_due() and self.cancel_reason is None:
+                    self.cancel_reason = "shutdown"
+                self.record_outcome(self.active_mid, self.summary.reply or NO_TEXT)
             self.turn_active = False
         self.persist_session()
 
@@ -249,22 +285,42 @@ class Session:
         # ModelControl calls this on a worker thread while the claim loop awaits its ack.
         return asyncio.run_coroutine_threadsafe(self.apply_model(model, effort, on_target=on_target), self.loop).result()
 
+    async def while_awake(self, operation, wake):
+        """Reap provider work before releasing its owner on a stop or interrupt."""
+        if wake.is_set():
+            operation.close()
+            raise TransportError("model_reconciliation_stopped")
+        work = asyncio.create_task(operation)
+        stopping = asyncio.create_task(wake.wait())
+        try:
+            await asyncio.wait((work, stopping), return_when=asyncio.FIRST_COMPLETED)
+            if wake.is_set():
+                raise TransportError("model_reconciliation_stopped")
+            return await work
+        finally:
+            for task in (work, stopping):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(work, stopping, return_exceptions=True)
+
     async def apply_model(self, model, effort, *, on_target=None):
         raw = self.choices.resolve(model, effort, self.adapter.models.get("currentModelId"))
         if raw is None:
             return dict(ok=False, error="unsupported")
         if on_target is not None:
             on_target(raw)
+        # Only unfinished, admitted work needs reconciliation during a drain.
+        wake = self.cancel_wakeup if self.claim_cancel is not None else self.stop
         try:
-            await self.adapter.set_model(raw)
+            await self.while_awake(self.adapter.set_model(raw), wake)
         except (asyncio.TimeoutError, TimeoutError):
             # The old child can still complete this RPC. Close and reap it before
             # trusting another model report. The claim loop is awaiting this result.
             await self.adapter.close()
             failures = 0
-            while await self.retry_delay(failures):
+            while await self.retry_delay(failures, wake):
                 try:
-                    await self.open_adapter()
+                    await self.while_awake(self.open_adapter(), wake)
                 except (RpcError, TransportError, asyncio.TimeoutError, TimeoutError, OSError):
                     await self.adapter.close()
                     failures += 1
@@ -277,6 +333,8 @@ class Session:
                 # Leave ModelControl's applying record for the next healthy startup.
                 raise TransportError("model_reconciliation_stopped")
         except (RpcError, TransportError, OSError) as exc:
+            if wake.is_set():
+                raise
             return dict(ok=False, error=getattr(exc, "kind", "model_switch_failed"))
         if self.models is not None:
             self.models.pending = self.catalog()
@@ -316,24 +374,39 @@ class Session:
     def presence(self, attached, busy):
         model, effort = self.choices.selection(self.adapter.models.get("currentModelId")) if attached else (None, None)
         status = {"busy": busy, "attached": attached, "model": model, "effort": effort}
+        draining = attached and self.stop.is_set()
+        if draining:
+            status["gate"] = "draining"
         if attached and self.context_pct is not None:
             status["context_pct"] = self.context_pct
-        return {"instance_id": f"legatus-{self.handle}", "modes": ["queue", "jump"] if attached else ["queue"],
+        return {"instance_id": f"legatus-{self.handle}", "modes": ["queue", "jump"] if attached and not draining else ["queue"],
                 "provider": self.cfg["lyra_provider"], "runtime": "acp", "connector": "legatus",
                 "capabilities": self.capabilities, "status": status}
+
+    async def checkin(self, payload):
+        answer = await asyncio.to_thread(self.client.checkin, payload)
+        self.progress_bullet_tag = answer.get("progress_bullet_tag") is True
+        self.summary.tagged = self.progress_bullet_tag
+        return answer
+
+    async def announce_draining(self):
+        # Order this behind any old heartbeat and before the final detach.
+        async with self.presence_lock:
+            conn = self.adapter.connection
+            if conn and not conn.closed:
+                await self.checkin(self.presence(True, self.active_mid is not None))
 
     async def beat(self, busy):
         conn = self.adapter.connection
         live = conn if conn is not None and not conn.closed else None
         if live is not self.catalog_connection:
             self.models.pending = self.catalog()
-        payload = self.models.decorate(self.presence(live is not None and not self.stop.is_set(), busy))
-        status = payload["status"]
-        # Keep the raw ACP identity local to reconciliation. The board receives logical choices.
-        observed = {**status, "target_id": self.adapter.models.get("currentModelId") if status["attached"] else None}
-        answer = await asyncio.to_thread(self.client.checkin, payload)
-        self.progress_bullet_tag = answer.get("progress_bullet_tag") is True
-        self.summary.tagged = self.progress_bullet_tag
+        async with self.presence_lock:
+            payload = self.models.decorate(self.presence(live is not None, busy))
+            status = payload["status"]
+            # Keep the raw ACP identity local to reconciliation. The board receives logical choices.
+            observed = {**status, "target_id": self.adapter.models.get("currentModelId") if status["attached"] else None}
+            answer = await self.checkin(payload)
         self.catalog_connection = live
         control = answer.get("model_control")
         request = (control or {}).get("request") or {}
@@ -349,14 +422,43 @@ class Session:
             self.save(model=model, effort=effort)
         self.next_beat = time.monotonic() + max(1, min(10, answer.get("checkin_interval_sec", 10)))
 
-    async def interrupt(self):
+    async def interrupt(self, reason="interrupt"):
+        if reason == "shutdown":
+            self.cancel_wakeup.set()
+        if self.claim_cancel is None and not self.turn_active:
+            return False
+        if self.cancel_reason is not None:
+            return True
+        if self.force_due():
+            reason = "shutdown"
+        if self.active_mid is not None:
+            record = store.ledger_get(self.handle, self.active_mid)
+            if record and record["state"] not in ("handing", "handed"):
+                return False
+            # If this process dies while cancelling, recovery must use the same reason.
+            fields = {"cancel_reason": reason}
+            if record and record["state"] == "handed":
+                fields.update(state="reply_pending", reply=RESTARTED if reason == "shutdown" else INTERRUPTED)
+            store.ledger_set(self.handle, self.active_mid, **fields)
+        self.cancel_reason = reason
+        self.cancel_wakeup.set()
         if self.claim_cancel is not None:
             self.claim_cancel.set()
-            return True
-        if not self.turn_active:
-            return False
-        await self.adapter.cancel()
+        else:
+            await self.adapter.cancel()
         return True
+
+    def record_outcome(self, mid, body):
+        prior = store.ledger_get(self.handle, mid)
+        if prior and prior["state"] not in ("handing", "handed"):
+            return prior
+        if self.cancel_reason:
+            body = RESTARTED if self.cancel_reason == "shutdown" else INTERRUPTED
+            return store.ledger_set(self.handle, mid, state="reply_pending", reply=body,
+                                    cancel_reason=self.cancel_reason)
+        elif body.strip() == NO_REPLY and self.summary.last_denial is None:
+            return store.ledger_set(self.handle, mid, state="no_reply_pending", reply=None, outcome="no_reply")
+        return store.ledger_set(self.handle, mid, state="reply_pending", reply=body.replace(NO_REPLY, ""))
 
     def ack_accepted_reply(self, mid, record):
         # Older pending records can lack a lease. A duplicate claim is acknowledged in step().
@@ -371,7 +473,7 @@ class Session:
     def finish_reply(self, mid, record):
         store.ledger_set(self.handle, mid, state="acked", reply=None)
         if record.get("progress_done_pending"):
-            self.close_progress(mid)
+            self.close_progress(mid, replied=True)
 
     def deliver(self, mid, record):
         key = f"legatus-{self.handle}-{mid}"
@@ -430,7 +532,15 @@ class Session:
             store.ledger_set(self.handle, mid, state="acked", progress_done_pending=True)
         self.close_progress(mid)
 
-    def close_progress(self, mid):
+    def close_progress(self, mid, *, replied=False):
+        key = int(mid)
+        with self.progress_lock:
+            in_flight = key in self.close_after_working
+            if in_flight:
+                self.close_after_working[key] = True
+        if in_flight and replied:
+            return  # The accepted reply already closed the board card.
+        # A silent turn needs an explicit close even if its writer is still blocked.
         try:
             self.client.progress(mid, "done")
         except LyraError as exc:
@@ -441,7 +551,17 @@ class Session:
             logging.getLogger(__name__).warning("Cannot close progress for message %s (HTTP %s)", mid, exc.status)
             store.ledger_set(self.handle, mid, progress_done_pending=False, progress_error=exc.code)
             return
-        store.ledger_set(self.handle, mid, progress_done_pending=False)
+        if not in_flight:
+            store.ledger_set(self.handle, mid, progress_done_pending=False)
+
+    def confirm_handoff(self, lease):
+        try:
+            self.client.ack(lease, "delivered")
+        except LyraError as exc:
+            if exc.status != 409 or exc.code not in ("stale_lease", "message_final", "lease_closed"):
+                raise
+            return exc.code
+        return "delivered"
 
     def recover(self):
         path = store.ledger_path(self.handle)
@@ -457,19 +577,12 @@ class Session:
                 self.ack_accepted_reply(mid, rec)
                 continue
             if state == "handing":
-                try:
-                    self.client.ack(rec["lease_id"], "delivered")
-                except LyraError as exc:
-                    if exc.status != 409:
-                        raise
-                    if exc.code == "stale_lease":
-                        store.ledger_set(self.handle, mid, state="superseded")
-                        continue
-                    if exc.code not in ("message_final", "lease_closed"):
-                        raise
+                if self.confirm_handoff(rec["lease_id"]) == "stale_lease":
+                    store.ledger_set(self.handle, mid, state="superseded")
+                    continue
             if state in ("handing", "handed"):
                 rec = store.ledger_set(self.handle, mid, state="reply_pending",
-                                       reply="The host restarted before the turn could finish.")
+                                       reply=INTERRUPTED if rec.get("cancel_reason") == "interrupt" else RESTARTED)
             if rec.get("state") == "reply_pending":
                 last_error = self.deliver(mid, rec) or last_error
         return last_error
@@ -484,6 +597,33 @@ class Session:
         plain = [{k: v for k, v in b.items() if k != "tag"} for b in bullets]
         return self.client.progress(mid, "working", note, plain)
 
+    def working_in_flight(self, mid):
+        with self.progress_lock:
+            return int(mid) in self.close_after_working
+
+    def report_working(self, mid, note, bullets):
+        # Only the provider loop admits writes. Each message owns its own slot.
+        mid = int(mid)
+        with self.progress_lock:
+            self.close_after_working[mid] = False
+
+        def publish():
+            try:
+                self.publish_progress(mid, note, bullets)
+            except (LyraError, HTTPException, OSError) as exc:
+                logging.getLogger(__name__).warning("Working progress failed for message %s (%s)",
+                                                    mid, getattr(exc, "code", type(exc).__name__))
+            finally:
+                with self.progress_lock:
+                    close = self.close_after_working.pop(mid)
+                if close:
+                    try:
+                        self.client.progress(mid, "done")
+                    except (LyraError, HTTPException, OSError):
+                        pass  # Recovery owns the durable close.
+
+        threading.Thread(target=publish, daemon=True).start()
+
     async def _provider_turn(self, msg, policy):
         mid = msg["id"]
         cancelled = self.claim_cancel = self.claim_cancel or threading.Event()
@@ -495,11 +635,12 @@ class Session:
 
         async def prompt():
             paths = []
-            if msg.get("attachments") and not cancelled.is_set() and not self.stop.is_set():
+            if msg.get("attachments") and not cancelled.is_set() and not self.force_due():
                 paths = await asyncio.to_thread(attachments.receive, self.client, self.cfg["workspace"],
                                                 self.handle, msg, cancelled=cancelled)
-            if cancelled.is_set() or self.stop.is_set():
-                cancelled.set()
+            if self.force_due():
+                await self.interrupt("shutdown")
+            if cancelled.is_set():
                 return
             # ACP owns cancellation from turn.started, emitted before prompt() first yields.
             self.claim_cancel = None
@@ -511,11 +652,12 @@ class Session:
             while True:
                 await asyncio.wait((task,), timeout=0.2)
                 now = time.monotonic()
-                if self.stop.is_set() and not task.done():
-                    await self.interrupt()
+                if self.force_due() and not task.done():
+                    await self.interrupt("shutdown")
                 if cancelled.is_set():
                     break
-                if now >= next_progress:
+                if now >= next_progress and not self.working_in_flight(mid):
+                    # progress() consumes the newest packet. Leave it dirty while the writer is busy.
                     progress = self.summary.progress()
                     stalled = self.adapter.stalled
                     if progress or not next_progress or (stalled and not stall_reported):
@@ -523,10 +665,7 @@ class Session:
                         if self.summary.tagged or self.summary.guest:
                             note = (progress or self.summary.steps.packet())["summary"]
                         bullets = progress["bullets"] if progress else None
-                        try:
-                            await asyncio.to_thread(self.publish_progress, mid, note, bullets)
-                        except LyraError:
-                            pass  # A progress outage must not replay the turn.
+                        self.report_working(mid, note, bullets)
                         next_progress = time.monotonic() + 3
                         stall_reported = stalled
                     elif not stalled:
@@ -540,21 +679,23 @@ class Session:
                         self.next_beat = now + 3
             self.claim_cancel = None
             error = None
-            if cancelled.is_set():
-                reason, body = "cancelled", "Stopped on request."
+            if self.cancel_reason:
+                reason = "cancelled"
+                body = RESTARTED if self.cancel_reason == "shutdown" else INTERRUPTED
             else:
                 try:
                     reason = task.result()["stopReason"]
+                    if reason != "cancelled":
+                        self.profile_verified_at = time.time()
                 except (TransportError, RpcError, OSError, asyncio.TimeoutError) as exc:
+                    self.profile_verified_at = None
                     reason, error = "error", getattr(exc, "kind", "agent_error")
                 body = self.summary.reply or ("The agent could not complete this turn." if error else NO_TEXT)
             self.persist_session()
-            if body.strip() == NO_REPLY and self.summary.last_denial is None:
-                rec = store.ledger_set(self.handle, mid, state="no_reply_pending", reply=None, outcome="no_reply")
-                deliver = self.finish_no_reply
-            else:
-                rec = store.ledger_set(self.handle, mid, state="reply_pending", reply=body.replace(NO_REPLY, ""))
-                deliver = self.deliver
+            rec = self.record_outcome(mid, body)
+            if rec["state"] == "reply_pending" and self.working_in_flight(mid):
+                rec = store.ledger_set(self.handle, mid, progress_done_pending=True)
+            deliver = self.finish_no_reply if rec["state"] == "no_reply_pending" else self.deliver
             self.save(phase="reply_pending", stop_reason=reason, last_error=error)
             delivery_error = await asyncio.to_thread(deliver, mid, rec)
             self.save(phase="idle", message_id=None, last_error=delivery_error or error)
@@ -567,7 +708,9 @@ class Session:
             await asyncio.gather(task, return_exceptions=True)
 
     async def ready_for_turn(self, refresh=False):
-        while not self.stop.is_set() and not (self.claim_cancel and self.claim_cancel.is_set()):
+        # After acknowledgement the claim belongs to this host until an outcome is recorded.
+        wake = self.cancel_wakeup if self.claim_cancel is not None else self.stop
+        while not wake.is_set():
             conn = self.adapter.connection
             if conn is None or conn.closed:
                 raise TransportError("agent_exited")
@@ -575,30 +718,67 @@ class Session:
                 await self.beat(False)
             if not self.awaiting_reconciliation:
                 return True
-            await self.retry_delay(0)
+            await self.retry_delay(0, wake)
         return False
 
     async def step(self, once):
-        if not await self.ready_for_turn():
+        if not await self.ready_for_turn() or self.stop.is_set():
             return False
-        got = await asyncio.to_thread(self.client.claim, wait=0 if once else 2)
-        if not got.get("message"):
+        def poll():
+            # The executor may have queued this work before stop closed admission.
+            result = {} if self.stop.is_set() else self.client.claim(wait=0 if once else 2)
+            return result, time.monotonic()
+
+        got, returned_at = await asyncio.to_thread(poll)
+        if not got.get("message") or self.force_due(returned_at):
             return False
         mid, lease = got["message"]["id"], got["lease_id"]
         prior = store.ledger_get(self.handle, mid)
         if prior and prior["state"] != "superseded":
             await asyncio.to_thread(self.client.ack, lease, "delivered")
             return False
+        self.active_mid = mid
+        self.cancel_reason = None
+        self.cancel_wakeup.clear()
         self.claim_cancel = threading.Event()
         try:
-            return await self.handle_claim(got["message"], lease)
+            return await self.handle_claim(got["message"], lease, once=once)
         finally:
+            self.active_mid = None
             self.claim_cancel = None
 
-    async def handle_claim(self, msg, lease):
+    async def handle_claim(self, msg, lease, *, once=False):
         mid = msg["id"]
-        store.ledger_set(self.handle, mid, state="handing", lease_id=lease)
-        await asyncio.to_thread(self.client.ack, lease, "delivered")
+        store.ledger_set(self.handle, mid, state="handing", lease_id=lease, cancel_reason=None)
+        failures = 0
+        while True:
+            last_attempt = failures > 0 and self.force_due()
+            try:
+                outcome = await asyncio.to_thread(self.confirm_handoff, lease)
+                break
+            except LyraError as exc:
+                transient = exc.status in (0, 408, 429) or 500 <= exc.status < 600
+                once_exhausted = once and not self.stop.is_set() and (exc.status != 0 or failures > 0)
+                if not transient or last_attempt or once_exhausted:
+                    raise
+            # The board may have committed even when every response was lost.
+            # Repeat the same idempotent ack rather than relinquishing the turn.
+            if not self.force_due():
+                if self.stop.is_set():
+                    await asyncio.sleep(0.25)
+                else:
+                    await self.retry_delay(failures)
+            failures += 1
+        if outcome == "stale_lease":
+            store.ledger_set(self.handle, mid, state="superseded")
+            return False
+        if outcome != "delivered":
+            # The board closed this lease with a different outcome. As in
+            # crash recovery, send one notice without dispatching a prompt.
+            rec = self.record_outcome(mid, RESTARTED)
+            error = await asyncio.to_thread(self.deliver, mid, rec)
+            self.save(phase="idle", message_id=None, last_error=error)
+            return True
         store.ledger_set(self.handle, mid, state="handed")
         await self.turn(msg)
         return True
@@ -606,7 +786,7 @@ class Session:
     async def turn(self, msg):
         mid = msg["id"]
         policy = turn_policy(self.cfg, msg["sender"]["kind"])
-        if policy == "deny_all" and self.cfg.get("enforces_read_permission") is not True:
+        if not self.cancel_reason and not self.force_due() and policy == "deny_all" and self.cfg.get("enforces_read_permission") is not True:
             # Deny before reconciliation, attachments or any provider prompt.
             rec = store.ledger_set(self.handle, mid, state="reply_pending", reply=guest_denial(policy),
                                    progress_done_pending=True)
@@ -615,31 +795,47 @@ class Session:
             self.save(phase="idle", message_id=None, last_error=error)
             return
         self.claim_cancel = self.claim_cancel or threading.Event()
-        # Reconcile after the ack. A clean stop here still owes the sender a reply.
+        # A planned stop still runs this acknowledged turn, including reconciliation.
         failures = 0
-        while not self.stop.is_set() and not self.claim_cancel.is_set():
+        reopen = False
+        while not self.force_due() and not self.claim_cancel.is_set():
             try:
+                if reopen:
+                    await self.while_awake(self.open_adapter(), self.cancel_wakeup)
+                    reopen = False
                 await self.ready_for_turn(refresh=True)
                 break
+            except (TransportError, RpcError, OSError, asyncio.TimeoutError):
+                await self.adapter.close()
+                reopen = True
             except LyraError as exc:
+                if self.cancel_reason or self.force_due():
+                    break
                 if exc.status not in (0, 408, 429) and not 500 <= exc.status < 600:
                     raise
-                if not await self.retry_delay(failures):
-                    break
-                failures += 1
-        if self.stop.is_set() or self.claim_cancel.is_set():
+            if not await self.retry_delay(failures, self.cancel_wakeup):
+                break
+            failures += 1
+        if self.force_due():
+            await self.interrupt("shutdown")
+        if self.cancel_reason:
             self.claim_cancel = None
-            rec = store.ledger_set(self.handle, mid, state="reply_pending", reply="Stopped on request.")
+            rec = self.record_outcome(mid, "")
             self.save(phase="reply_pending", message_id=mid, stop_reason="cancelled")
             error = await asyncio.to_thread(self.deliver, mid, rec)
             self.save(phase="idle", message_id=None, last_error=error)
             return
         await self._provider_turn(msg, policy)
-        await self.beat(False)
+        if not self.stop.is_set():
+            try:
+                await self.beat(False)
+            except TransportError:
+                if not self.stop.is_set():
+                    raise
 
-    async def retry_delay(self, failures):
+    async def retry_delay(self, failures, wake=None):
         try:
-            await asyncio.wait_for(self.stop.wait(), timeout=(1, 2, 4, 30)[min(failures, 3)])
+            await asyncio.wait_for((wake or self.stop).wait(), timeout=(1, 2, 4, 30)[min(failures, 3)])
         except (asyncio.TimeoutError, TimeoutError):
             return True
         return False
@@ -670,7 +866,7 @@ class Session:
                 except (RpcError, TransportError, LyraError, asyncio.TimeoutError, TimeoutError,
                         OSError, ValueError, KeyError) as exc:
                     self.save(phase="offline", last_error=getattr(exc, "kind", type(exc).__name__), message_id=None)
-                    if once or isinstance(exc, LyraError) and exc.status in (401, 403):
+                    if once or self.stop.is_set() or isinstance(exc, LyraError) and exc.status in (401, 403):
                         return False
                 finally:
                     await self.adapter.close()
@@ -678,7 +874,8 @@ class Session:
                         # Only announce a detach for an instance the board accepted.
                         self.catalog_connection = None
                         try:
-                            await asyncio.to_thread(self.client.checkin, self.presence(False, False))
+                            async with self.presence_lock:
+                                await asyncio.to_thread(self.client.checkin, self.presence(False, False))
                         except LyraError:
                             pass
                 if await self.retry_delay(failures):

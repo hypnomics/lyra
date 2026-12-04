@@ -581,11 +581,10 @@ class Summary:
       self._reset()
       self._closed = True
       self.reply = 'The agent could not complete this turn.'
-    elif kind == 'turn.finished' and event['stop_reason'] in ('refusal', 'cancelled'):
+    elif kind == 'turn.finished' and event['stop_reason'] == 'refusal':
       self._reset()
       self._closed = True
-      self.reply = ('Stopped on request.' if event['stop_reason'] == 'cancelled'
-                    else 'The agent declined this request.')
+      self.reply = 'The agent declined this request.'
     elif kind == 'turn.finished':
       if event['stop_reason'] == 'max_turn_requests' and self._has_final_answer:
         self.reply = self.reply.rstrip() + '\n' + STEP_END

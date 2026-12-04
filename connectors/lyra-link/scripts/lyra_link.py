@@ -11,7 +11,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from lyralib import activity, daemon, echo, link, store, stream  # noqa: E402
+from lyralib import activity, daemon, echo, link, questions, store, stream  # noqa: E402
 from lyralib.client import LyraError  # noqa: E402
 
 
@@ -38,11 +38,19 @@ def _resolve(handle):
   return h
 
 
+class AttachmentArgument(argparse.Action):
+  def __call__(self, parser, namespace, value, option_string=None):
+    parts = list(getattr(namespace, self.dest, None) or [])
+    parts.append((option_string, value))
+    setattr(namespace, self.dest, parts)
+
+
 def message_parts(args, client):
   body = sys.stdin.read() if args.stdin else ''
-  if not body.strip() and not args.image:
-    raise ValueError('provide a message with --stdin or an image with --image PATH')
-  return body, [client.upload_attachment(path)['id'] for path in args.image]
+  if not body.strip() and not args.attachments:
+    raise ValueError('provide a message with --stdin or attach with --image PATH or --file PATH')
+  return body, [client.upload_attachment(path, file=flag == '--file')['id']
+                for flag, path in (args.attachments or [])]
 
 
 def charter_command(args):
@@ -75,7 +83,10 @@ def memory_command(args):
     if (args.scope == 'project') != (args.project is not None):
       raise ValueError('--project N is required only for project scope')
   client = _client(handle)
-  if args.action == 'show':
+  if args.action == 'read-ack':
+    revision = args.revision if args.revision is not None else link.snapshot_revision(handle)
+    out(client.memory_read_ack(revision))
+  elif args.action == 'show':
     out(client.memory_show(args.scope, args.project))
   elif args.action == 'add':
     out(client.memory_add(args.scope, sys.stdin.read(), args.project))
@@ -128,6 +139,12 @@ def main(argv=None):
   j.add_argument('--server', required=True)
   j.add_argument('--invite', required=True, help="one-time code, or '-' to read it from stdin")
   j.add_argument('--display-name')
+  j.add_argument('--provider', default='anthropic', help='model provider (default: anthropic)')
+  j.add_argument('--runtime', help='agent runtime (default: claude-code for anthropic; required for other providers)')
+  j.add_argument('--account-label', help='override the detected account pool label (1-64 safe UTF-8 chars)')
+  j.add_argument('--account-id', help='override local account detection with an explicit id')
+  j.add_argument('--no-account', action='store_true', help='disable account pool detection')
+  j.add_argument('--no-files', action='store_true', help='decline file attachments')
   j.add_argument('--no-images', action='store_true', help='advertise text-only input')
   j.add_argument('--status-file', help='statusline-shaped JSON for model, effort, usage')
   j.add_argument('--ca-bundle')
@@ -148,11 +165,18 @@ def main(argv=None):
   rs.add_argument('--provider', help='filter by pool/runtime provider (e.g. openai, anthropic, google)')
   rs.add_argument('--include-owner', action='store_true', help='include the owner entry alongside agents')
 
+  withdraw = sub.add_parser('withdraw-card', help='withdraw one open question card you asked')
+  withdraw.add_argument('handle', nargs='?')
+  withdraw.add_argument('--message', type=int, required=True)
+  withdraw.add_argument('--card', type=int, default=0, help='zero-based card index (default 0)')
+
   memory = sub.add_parser('memory', help='read, propose or curate shared notes')
   notes = memory.add_subparsers(dest='action', required=True)
-  for name in ('show', 'add', 'patch', 'remove', 'approve', 'reject', 'snapshot'):
+  for name in ('show', 'add', 'patch', 'remove', 'approve', 'reject', 'snapshot', 'read-ack'):
     note = notes.add_parser(name)
     note.add_argument('handle', nargs='?')
+    if name == 'read-ack':
+      note.add_argument('--revision', type=int, help='org revision shown in the snapshot you read')
     if name in ('show', 'add'):
       note.add_argument('--scope', choices=('org', 'project'), default='org', required=name == 'add')
       note.add_argument('--project', type=int)
@@ -180,15 +204,23 @@ def main(argv=None):
   s.add_argument('handle', nargs='?')
   s.add_argument('--to', required=True)
   s.add_argument('--stdin', action='store_true')
-  s.add_argument('--image', action='append', default=[], metavar='PATH')
+  s.add_argument('--image', '--file', dest='attachments', action=AttachmentArgument, metavar='PATH')
   s.add_argument('--mode', choices=('queue', 'jump'), default='queue')
 
   r = sub.add_parser('reply', help='reply to a message')
   r.add_argument('handle', nargs='?')
   r.add_argument('--to', required=True, type=int)
   r.add_argument('--stdin', action='store_true')
-  r.add_argument('--image', action='append', default=[], metavar='PATH')
+  r.add_argument('--image', '--file', dest='attachments', action=AttachmentArgument, metavar='PATH')
   r.add_argument('--mode', choices=('queue', 'jump'))
+
+  ao = sub.add_parser('ask-owner', help='send evidence and an owner-only question card as one message')
+  ao.add_argument('handle', nargs='?')
+  target = ao.add_mutually_exclusive_group(required=True)
+  target.add_argument('--to', type=int, help='reply to this message ID')
+  target.add_argument('--conversation', type=int, help='post into this conversation ID')
+  ao.add_argument('--stdin', action='store_true', required=True,
+                  help='read {title, evidence, questions:[{id,label,type,options,allow_other}]} JSON')
 
   pr = sub.add_parser('progress', help='report progress on a received message')
   pr.add_argument('handle', nargs='?')
@@ -231,6 +263,20 @@ def main(argv=None):
   ck.add_argument('handle')
   ck.add_argument('action', choices=('pause', 'resume'))
 
+  acct = sub.add_parser('account', help='configure account pool reporting for a joined handle')
+  acct.add_argument('handle', nargs='?')
+  toggle = acct.add_mutually_exclusive_group()
+  toggle.add_argument('--off', dest='enabled', action='store_false', default=None,
+                      help='disable account reporting')
+  toggle.add_argument('--on', dest='enabled', action='store_true', default=None,
+                      help='enable account reporting')
+  acct.add_argument('--account-label', help='override the detected account pool label (1-64 safe UTF-8 chars)')
+  acct_id = acct.add_mutually_exclusive_group()
+  acct_id.add_argument('--account-id', help='set an explicit account id (hashed in memory; requires account_secret)')
+  acct_id.add_argument('--clear-account-id', action='store_true',
+                       help='clear an explicit account key override and revert to local detection')
+  acct.add_argument('--runtime', help='set the configured runtime string (e.g. claude-code, codex-cli, gemini-cli)')
+
   sub.add_parser('hook', help='Claude Code hook entry (reads hook JSON on stdin)')
 
   e = sub.add_parser('echo-agent', help='scripted queue-only agent for tests')
@@ -257,9 +303,20 @@ def main(argv=None):
     if a.cmd == 'join':
       out(link.join(a.handle, a.server, _invite(a.invite), SCRIPT, display_name=a.display_name,
                     status_file=a.status_file, ca_bundle=a.ca_bundle, modes=a.modes,
-                    supports_images=not a.no_images))
+                    provider=a.provider, runtime=a.runtime,
+                    account_label=a.account_label, account_id=a.account_id,
+                    no_account=a.no_account,
+                    supports_images=not a.no_images, supports_files=not (a.no_images or a.no_files)))
+    elif a.cmd == 'account':
+      out(link.configure_account(_resolve(a.handle), enabled=a.enabled,
+                                 account_label=a.account_label, account_id=a.account_id,
+                                 clear_account_id=a.clear_account_id, runtime=a.runtime))
     elif a.cmd == 'link':
       out(link.link(a.handle, SCRIPT))
+    elif a.cmd == 'withdraw-card':
+      if a.message <= 0 or a.card < 0:
+        raise ValueError('--message must be positive and --card must be non-negative')
+      out(_client(_resolve(a.handle)).withdraw_card(a.message, a.card))
     elif a.cmd == 'memory':
       memory_command(a)
     elif a.cmd == 'unlink':
@@ -304,6 +361,20 @@ def main(argv=None):
         out(client.reply(a.to, body, mode=a.mode, client_msg_id=key, attachment_ids=ids))
       else:
         out(client.send(a.to, body, mode=a.mode, client_msg_id=str(uuid.uuid4()), attachment_ids=ids))
+    elif a.cmd == 'ask-owner':
+      h = _resolve(a.handle)
+      client = _client(h)
+      try:
+        spec = json.loads(sys.stdin.read())
+      except ValueError as exc:
+        raise ValueError(f'ask-owner needs valid JSON on stdin: {exc}') from exc
+      evidence, card = questions.build_ask_owner(spec)
+      body = questions.render_message(evidence, card)
+      if a.to is not None:
+        key = hashlib.sha256(f'{h}:{a.to}:{body}'.encode()).hexdigest()[:40]
+        out(client.reply(a.to, body, client_msg_id=key))
+      else:
+        out(client.conversation_send(a.conversation, body, client_msg_id=str(uuid.uuid4())))
     elif a.cmd == 'progress':
       bullets = []
       for item in a.bullet:

@@ -151,7 +151,7 @@ class AcpSession:
   def _finish(self, reason):
     if reason == 'refusal':
       reply = 'The agent declined this request.'
-    elif reason == 'cancelled':
+    elif reason == 'cancelled' and self._local_stop.is_set():
       reply = 'Stopped on request.'
     else:
       reply = ''.join(self._chunks)
@@ -220,8 +220,7 @@ class AcpSession:
       return
     conn = self.connection if self._active else None
     stop = self._local_stop
-    if conn is None:
-      stop.set()
+    stop.set()
 
     async def notify_and_wait():
       if conn is not None and self._turn_done is done:

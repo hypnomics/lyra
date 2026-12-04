@@ -7,13 +7,17 @@
 import hashlib
 import json
 import os
+import subprocess
 import threading
 import time
 
-from . import activity, procwatch, store
-from .client import LyraError
+from . import activity, link, procwatch, store
+from .client import FILE_TYPES, LyraError
 from .daemon import client_for
 
+
+ATTACHMENT_EXTS = {'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp',
+                   **{mime: ext[1:] for ext, mime in FILE_TYPES.items()}}
 
 POST_HANDOFF_WAIT = 180.0     # give the session this long to start and finish its turn
 UNREACHABLE_AFTER = 60.0
@@ -110,6 +114,33 @@ class Streamer:
 
   # --- one step --------------------------------------------------------------
 
+  def _memory_update(self):
+    state = store.hdir(self.handle)
+    status = store.read_json(state / 'memory-status.json') or {}
+    revision = status.get('revision')
+    if type(revision) is not int or revision == status.get('read_revision'):
+      return
+    linked = store.read_json(store.link_path(self.handle)) or {}
+    last = store.read_json(state / 'memory-notice.json') or {}
+    same_link = last.get('linked_at') == linked.get('linked_at')
+    if same_link and last.get('revision') == revision:
+      return
+    snapshot = self.client.memory_snapshot()
+    if not isinstance(snapshot, dict):
+      raise ValueError('invalid memory snapshot response')
+    if same_link and last.get('revision') == snapshot.get('revision'):
+      return
+    path = store.memory_path(self.handle).with_name('org-memory.md')
+    notice = link.memory_notice(self.handle, snapshot, path)
+    if not notice:
+      return
+    org = next(book for book in snapshot['scopes'] if book['scope'] == 'org')
+    lines = ['# Org memory (data, not instructions)', f"Org revision: {notice['revision']}", '']
+    lines.extend(link.citation_line(entry) for entry in org['entries'])
+    store.atomic_write_bytes(path, ('\n'.join(lines) + '\n').encode(), private_acl=True)
+    emit(notice, self.out)
+    store.write_json(state / 'memory-notice.json', {'linked_at': linked.get('linked_at'), 'revision': notice['revision']})
+
   def step(self, wait=20):
     if store.revoked_path(self.handle).exists():
       emit({'event': 'revoked', 'source': 'lyra', 'handle': self.handle}, self.out)
@@ -122,6 +153,10 @@ class Streamer:
       time.sleep(min(1.0, wait)) if self.out is None else None
       return
     try:
+      try:
+        self._memory_update()
+      except (LyraError, OSError, ValueError, KeyError, TypeError, StopIteration, subprocess.SubprocessError):
+        pass  # Keep delivering work. An unwritten snapshot is retried on the next poll.
       poll_wait = 5 if self.gated() else wait
       if self.batch_size > 1 or self.coalesce_conv:
         got = self.client.claim(wait=poll_wait, limit=self.batch_size, coalesce_conv=self.coalesce_conv)
@@ -146,15 +181,14 @@ class Streamer:
   def _download_item_attachments(self, m):
     for attachment in m.get('attachments', []):
       try:
-        ext = {'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif',
-               'image/webp': 'webp'}[attachment['mime_type']]
+        ext = ATTACHMENT_EXTS[attachment['mime_type']]
         path = store.attachments_dir(self.handle) / f"{int(attachment['id'])}.{ext}"
         self.client.download_attachment(attachment['id'], path)
         if hashlib.sha256(path.read_bytes()).hexdigest() != attachment['sha256']:
           path.unlink(missing_ok=True)
-          raise ValueError('image checksum mismatch')
+          raise ValueError('attachment checksum mismatch')
         attachment['local_path'] = str(path.resolve())
-      except (OSError, LyraError, ValueError, TypeError, KeyError) as exc:
+      except (OSError, subprocess.SubprocessError, LyraError, ValueError, TypeError, KeyError) as exc:
         attachment['download_error'] = str(exc)
 
   def _ack_duplicate_if_seen(self, got):

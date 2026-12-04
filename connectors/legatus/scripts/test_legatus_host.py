@@ -1,5 +1,6 @@
 import asyncio
-from http.client import HTTPResponse
+from http.client import HTTPResponse, IncompleteRead
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -21,7 +22,8 @@ from legatuslib.acp import AcpSession
 from legatuslib.connector import LyraError, model_adapter, store
 from legatuslib.events import ThoughtHeadline, normalize
 from legatuslib.models import ModelChoices
-from legatuslib.session import INTRODUCTION_VERSION, NO_TEXT, REPLY_ATTEMPTS, Session, TRUNCATED
+from legatuslib.jsonrpc import TransportError
+from legatuslib.session import INTRODUCTION_VERSION, NO_TEXT, REPLY_ATTEMPTS, RESTARTED, Session, TRUNCATED
 
 
 class Isolated:
@@ -41,11 +43,16 @@ class Isolated:
                                "locations": [{"path": "sample.txt"}]}},
                    {"update": {"sessionUpdate": "agent_message_chunk",
                                "content": {"type": "text", "text": "hello world"}}}])
+        git_config = self.root / "empty.gitconfig"
+        git_config.touch()
         env = patch.dict(os.environ, {"HOME": str(self.root), "USERPROFILE": str(self.root),
-            "LYRA_LEGATUS_STATE_DIR": str(self.state), "LYRA_LINK_STATE_DIR": str(self.state),
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": str(git_config), "GIT_CONFIG_COUNT": "0",
+            "LYRA_LEGATUS_STATE_DIR": str(self.state), "LYRA_LINK_STATE_DIR": str(self.state / "sessions"),
             "LYRA_LEGATUS_CONFIG": str(self.cfg)})
         env.start()
         self.addCleanup(env.stop)
+        os.environ.pop("GIT_CONFIG_PARAMETERS", None)
+        os.environ.pop("GIT_CONFIG", None)
         self.definition = {"server": getattr(self, "base", "http://127.0.0.1"), "providers": {"agy": {
             "command": [sys.executable, "-B", str(SCRIPTS / "fake_acp_agent.py"), "--script", str(self.script), "--trace", str(self.trace)],
             "profile_dir": str(self.root / "unused-profile")}}, "workspaces": [str(self.workspace)],
@@ -239,7 +246,7 @@ class Loopback(Isolated, fixture.ServerCase):
         store.ledger_set(self.h, msg["id"], state="handing", lease_id=got["lease_id"])
         self.cli("run", "--once")
         self.cli("run", "--once")
-        self.assertEqual(self.answers(msg), ["The host restarted before the turn could finish."])
+        self.assertEqual(self.answers(msg), [RESTARTED])
         self.assertEqual(store.ledger_get(self.h, msg["id"])["state"], "acked")
 
     def test_deny_all_blocks_unattested_provider_before_prompt(self):
@@ -327,7 +334,7 @@ class Loopback(Isolated, fixture.ServerCase):
 
         for _ in range(2):
             self.cli("run", "--once")
-            self.assertEqual(self.answers(msg), ["The host restarted before the turn could finish."])
+            self.assertEqual(self.answers(msg), [RESTARTED])
             self.assertEqual(store.ledger_get(self.h, mid)["state"], "acked")
         self.assertEqual(self.prompt_count(), 0)
 
@@ -386,7 +393,7 @@ class Loopback(Isolated, fixture.ServerCase):
             self.assertNotEqual(self.cli("run", "--once", check=False).returncode, 0)
             self.cli("run", "--once")
         reply.assert_called_once()
-        self.assertEqual(reply.call_args.args[2], "The host restarted before the turn could finish.")
+        self.assertEqual(reply.call_args.args[2], RESTARTED)
         record = store.ledger_get(self.h, mid)
         self.assertEqual((record["state"], record["reply_error"]), ("reply_failed", "no_message"))
         self.assertEqual(self.prompt_count(), 0)
@@ -406,6 +413,8 @@ class Loopback(Isolated, fixture.ServerCase):
                 raise fixture.web.ApiError(503, "unavailable", "post-claim check-in unavailable")
             return checkin(*args, **kwargs)
 
+        self.definition["drain_seconds"] = 1
+        self.save_config()
         with patch.object(self.app, "checkin", side_effect=fail_after_last_claim):
             proc = self.start_host()
             self.assertTrue(checkin_failed.wait(timeout=15), "post-claim check-in did not run")
@@ -415,7 +424,7 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual(record["state"], "acked")
         self.assertTrue(record["lease_id"])
         self.assertEqual(self.app.message_view(mid)["state"], "delivered")
-        self.assertEqual(self.answers(msg), ["Stopped on request."])
+        self.assertEqual(self.answers(msg), [RESTARTED])
         self.assertEqual(self.prompt_count(), 0)
 
         # Exercise server-side expiry before recovery. No spare attempt remains.
@@ -423,7 +432,7 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertIsNone(self.claim(self.agent_client)["message"])
         self.cli("run", "--once")
         self.cli("run", "--once")
-        self.assertEqual(self.answers(msg), ["Stopped on request."])
+        self.assertEqual(self.answers(msg), [RESTARTED])
         self.assertEqual(self.app.message_view(mid)["state"], "delivered")
         self.assertEqual(store.ledger_get(self.h, mid)["state"], "acked")
         self.assertEqual(self.prompt_count(), 0)
@@ -488,7 +497,7 @@ class Loopback(Isolated, fixture.ServerCase):
         store.ledger_set(self.h, msg["id"], state="reply_pending", reply="hello world")
         self.cli("run", "--once")
         self.assertEqual(self.answers(msg), ["hello world"])
-        self.assertEqual(store.read_json(self.state/self.h/"status.json")["stop_reason"], "end_turn")
+        self.assertEqual(store.read_json(self.state/"sessions"/self.h/"status.json")["stop_reason"], "end_turn")
         self.assertIn("stopped", self.cli("status").stdout)
 
     def test_jump_waits_for_active_turn_then_precedes_older_queue(self):
@@ -516,9 +525,10 @@ class Loopback(Isolated, fixture.ServerCase):
         self.wait_for(lambda: working(normal))
         self.assertEqual(self.answers(jump), ["Stopped on request."])
         self.cli("stop")
+        self.cli("stop")
         self.assertEqual(proc.wait(timeout=22), 0)
         self.assertEqual(self.app.recipient_modes(self.pid), ["queue"])
-        self.assertEqual(self.answers(normal), ["Stopped on request."])
+        self.assertEqual(self.answers(normal), [RESTARTED])
         self.assertEqual(self.prompt_count(), 3)
 
     def test_prompt_identity_once_per_session_and_guest_envelope(self):
@@ -577,7 +587,7 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertNotEqual(tags[3], tags[0])
         for body, tag, expected in zip(bodies, tags, ("first message", "second message", "third message", "fourth message")):
             self.assertEqual(body, expected + f"\n--- End message body {tag} ---")
-        path = self.state / self.h / "acp-session.json"
+        path = self.state / "sessions" / self.h / "acp-session.json"
         self.assertEqual(store.read_json(path)["header_tag"], tags[3])
         config.check_private(path)
 
@@ -596,7 +606,7 @@ class Loopback(Isolated, fixture.ServerCase):
                 ("mixed marker", [text("First<no-re"), text("ply> line.\n<no-reply>Second.")], "First line.\nSecond."),
                 ("marker in earlier step", [text("<no-reply>"), call, done, text("Result.")], "Result."),
                 ("two markers", [text("<no-reply><no-reply>")], NO_TEXT),
-                ("cancel overrides marker", [text("<no-reply>"), {"stop": "cancelled"}], "Stopped on request."),
+                ("provider cancel preserves final text", [text("Finished."), {"stop": "cancelled"}], "Finished."),
                 ("silent denial", [denied], reason),
                 ("narrated denial", [text("Checking."), call, denied, plan, text("  ")], "Checking.\n" + reason),
                 ("answered denial", [denied, text("I can explain.")], "I can explain."),
@@ -797,7 +807,8 @@ class Loopback(Isolated, fixture.ServerCase):
             for call in publish.call_args_list:
                 self.assertNotIn(tag[:4], str(call.args[2:]))
                 self.assertNotIn("PRIVATE_TITLE", str(call.args[2:]))
-            summary, bullets = publish.call_args.args[2:]
+            working = [call for call in publish.call_args_list if call.args[1] == "working"]
+            summary, bullets = working[-1].args[2:]
             if self.progress_bullet_tag:
                 self.assertEqual(summary, "Working")
                 self.assertEqual(bullets, [{"state": "active", "tag": "read", "text": "Read a file"}])
@@ -1046,7 +1057,7 @@ class Loopback(Isolated, fixture.ServerCase):
         first = self.send("crash")
         self.assertNotEqual(self.cli("run", "--once", check=False).returncode, 0)
         self.assertEqual(self.answers(first), ["The agent could not complete this turn."])
-        status = self.state / self.h / "status.json"
+        status = self.state / "sessions" / self.h / "status.json"
         self.assertEqual(store.read_json(status)["last_error"], "agent_exited")
         self.cli("run", "--once")
         self.assertIsNone(store.read_json(status)["last_error"])
@@ -1079,7 +1090,7 @@ class Loopback(Isolated, fixture.ServerCase):
         self.wait_for(lambda: (self.app.message_view(slow["id"]).get("progress") or {}).get("phase") == "working")
         st, result = self.owner_client.call("PUT", f"/api/v1/admin/principals/{self.pid}/model-config", {"model":"large"})
         self.assertEqual(st, 200, result)
-        status = self.state / self.h / "status.json"
+        status = self.state / "sessions" / self.h / "status.json"
         self.assertEqual(store.read_json(status)["model"], "small")
         self.cli("interrupt", self.h)
         self.wait_for(lambda: self.answers(slow))
@@ -1088,8 +1099,11 @@ class Loopback(Isolated, fixture.ServerCase):
         fresh = self.send("fresh")
         self.wait_for(lambda: (self.app.message_view(fresh["id"]).get("progress") or {}).get("phase") == "working")
         self.cli("stop")
+        self.assertIsNone(proc.poll())
+        self.assertEqual(self.cli("status").stdout.count("draining"), 1)
+        self.cli("stop")
         self.assertEqual(proc.wait(timeout=22), 0)
-        self.assertEqual(self.answers(fresh), ["Stopped on request."])
+        self.assertEqual(self.answers(fresh), [RESTARTED])
         trace = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines()]
         methods = [m.get("method") for m in trace]
         self.assertLess(methods.index("session/cancel"), methods.index("session/set_model"))
@@ -1142,6 +1156,603 @@ class Loopback(Isolated, fixture.ServerCase):
         self.cli("join", other, "--invite", "-", stdin=invite["code"] + "\n")
         return other
 
+    def test_shared_drain_completes_one_turn_and_recovers_the_other(self):
+        other = self.join_sibling()
+        slow_trace = self.root / "slow-trace.jsonl"
+        slow_script = self.root / "slow.json"
+        slow_script.write_text(json.dumps({"steps": [{"wait_cancel": True}]}), encoding="utf-8")
+        self.definition["providers"]["slow"] = {"command": [
+            sys.executable, "-B", str(SCRIPTS / "fake_acp_agent.py"),
+            "--script", str(slow_script), "--trace", str(slow_trace)]}
+        self.definition["sessions"][-1]["provider"] = "slow"
+        self.definition["drain_seconds"] = 4
+        self.save_config()
+        fast = self.send("finish during the drain")
+        status, response = self.owner_client.call("POST", "/api/v1/messages", {"to": other, "body": "wait"})
+        self.assertEqual(status, 200)
+        slow = response["message"]
+
+        async def exercise():
+            fast_acked, release = asyncio.Event(), asyncio.Event()
+            original = Session.turn
+
+            async def turn(worker, message):
+                if worker.handle == self.h:
+                    fast_acked.set()
+                    await release.wait()
+                return await original(worker, message)
+
+            with patch.object(Session, "turn", turn):
+                process = asyncio.create_task(host.run(*config.load()))
+                try:
+                    await asyncio.wait_for(fast_acked.wait(), 15)
+                    await asyncio.to_thread(self.wait_for, lambda: slow_trace.exists() and
+                                            '"session/prompt"' in slow_trace.read_text(encoding="utf-8"))
+                    self.assertTrue((await asyncio.to_thread(host.request, self.state, "stop"))["ok"])
+                    queued = self.send("must wait for the next host")
+                    for handle in (self.h, other):
+                        snapshot = await asyncio.to_thread(host.request, self.state, "inspect", handle)
+                        self.assertEqual(snapshot["phase"], "draining")
+                    release.set()
+                    def draining_presence():
+                        _, board = self.owner_client.call("GET", "/api/v1/board")
+                        return any(agent.get("handle") == other and
+                                   agent["presence"]["status"].get("gate") == "draining"
+                                   for agent in board["agents"])
+                    await asyncio.to_thread(self.wait_for, draining_presence, 3)
+                    self.assertTrue(await asyncio.wait_for(process, 20))
+                finally:
+                    release.set()
+                    if not process.done():
+                        await asyncio.to_thread(host.request, self.state, "stop")
+                        await asyncio.wait_for(process, 20)
+            self.assertEqual(self.answers(fast), ["hello world"])
+            self.assertEqual(self.answers(slow), [RESTARTED])
+            self.assertEqual(self.answers(queued), [])
+            self.assertTrue(await host.run(*config.load(), once=True))
+            self.assertEqual(self.answers(queued), ["hello world"])
+            self.assertEqual(self.answers(fast), ["hello world"])
+            self.assertEqual(self.answers(slow), [RESTARTED])
+            self.assertEqual(self.prompt_count(), 2)
+            rows = [json.loads(line) for line in slow_trace.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(sum(row.get("method") == "session/prompt" for row in rows), 1)
+        asyncio.run(exercise())
+
+    def test_provider_completion_uses_deadline_and_precedes_progress_io(self):
+        async def exercise():
+            for late in (False, True):
+                msg = self.send("deadline boundary")
+                worker = self.session()
+                due = False
+                worker.force_due = lambda at=None: due
+                completed = asyncio.Event()
+                release = threading.Event()
+                connected = worker.adapter.on_event
+                def event(data):
+                    nonlocal due
+                    if data["kind"] == "turn.finished":
+                        due = late
+                        connected(data)
+                        due = True
+                        completed.set()
+                    else:
+                        connected(data)
+                worker.adapter.on_event = event
+                progress = worker.client.progress
+                def delayed(*args):
+                    if args[1] == "working" and not release.wait(10):
+                        raise TimeoutError("working update was not released")
+                    return progress(*args)
+                expected = RESTARTED if late else "hello world"
+                with patch.object(worker.client, "progress", side_effect=delayed):
+                    task = asyncio.create_task(worker.run(once=True))
+                    try:
+                        await asyncio.wait_for(completed.wait(), 10)
+                        record = store.ledger_get(self.h, msg["id"])
+                        self.assertEqual((record["state"], record["reply"]), ("reply_pending", expected))
+                        self.assertEqual(record["cancel_reason"], "shutdown" if late else None)
+                        self.assertFalse(await worker.interrupt("shutdown"))
+                    finally:
+                        release.set()
+                    self.assertTrue(await task)
+                self.assertEqual(self.answers(msg), [expected])
+                self.assertEqual(store.ledger_get(self.h, msg["id"])["cancel_reason"],
+                                 "shutdown" if late else None)
+        asyncio.run(exercise())
+
+    def test_shutdown_during_post_ack_reconciliation_replies_before_exit(self):
+        msg = self.send("stop during reconciliation")
+        async def exercise():
+            worker = self.session()
+            ready = worker.ready_for_turn
+            async def reconcile(refresh=False):
+                if not refresh:
+                    return await ready()
+                worker.stop.set()
+                worker.force_due = lambda at=None: True
+                await worker.interrupt("shutdown")
+                raise TransportError("model_reconciliation_stopped")
+            with patch.object(worker, "ready_for_turn", side_effect=reconcile):
+                self.assertTrue(await worker.run(once=True))
+        asyncio.run(exercise())
+        self.assertEqual(self.answers(msg), [RESTARTED])
+        self.assertEqual(self.prompt_count(), 0)
+
+    def test_drain_presence_follows_inflight_heartbeat(self):
+        async def exercise():
+            worker = self.session()
+            await worker.connect()
+            entered, release = threading.Event(), threading.Event()
+            checkin = worker.client.checkin
+            sent = []
+            def send(payload):
+                sent.append(payload)
+                if len(sent) == 1:
+                    entered.set()
+                    if not release.wait(10):
+                        raise TimeoutError("heartbeat not released")
+                response = checkin(payload)
+                if len(sent) == 1:
+                    response["progress_bullet_tag"] = True
+                else:
+                    response.pop("progress_bullet_tag", None)
+                return response
+            try:
+                with patch.object(worker.client, "checkin", side_effect=send):
+                    heartbeat = asyncio.create_task(worker.beat(True))
+                    try:
+                        self.assertTrue(await asyncio.to_thread(entered.wait, 8))
+                        worker.stop.set()
+                        announce = asyncio.create_task(worker.announce_draining())
+                    finally:
+                        release.set()
+                    await asyncio.gather(heartbeat, announce)
+                self.assertEqual([v["status"].get("gate") for v in sent], [None, "draining"])
+                self.assertEqual(sent[-1]["modes"], ["queue"])
+                self.assertFalse(worker.progress_bullet_tag)
+                self.assertFalse(worker.summary.tagged)
+            finally:
+                release.set()
+                await worker.adapter.close()
+        asyncio.run(exercise())
+
+    def test_outstanding_claim_on_each_side_of_drain_deadline(self):
+        async def exercise():
+            for expired in (False, True):
+                msg = self.send("outstanding claim")
+                worker = self.session()
+                await worker.connect()
+                entered, release = threading.Event(), threading.Event()
+                claim = worker.client.claim
+                def paused(**kwargs):
+                    result = claim(**kwargs)
+                    entered.set()
+                    if not release.wait(10):
+                        raise TimeoutError("claim was not released")
+                    return result
+                try:
+                    with patch.object(worker.client, "claim", side_effect=paused) as poll:
+                        task = asyncio.create_task(worker.step(once=True))
+                        try:
+                            self.assertTrue(await asyncio.to_thread(entered.wait, 8))
+                            worker.stop.set()
+                            worker.force_due = lambda at=None: expired
+                        finally:
+                            release.set()
+                        self.assertEqual(await task, not expired)
+                        self.assertFalse(await worker.step(once=True))
+                        self.assertEqual(poll.call_count, 1)
+                    if expired:
+                        self.assertIsNone(store.ledger_get(self.h, msg["id"]))
+                        self.assertEqual(self.answers(msg), [])
+                        self.clock.advance(self.settings.lease_sec + 1)
+                        self.assertTrue(await self.session().run(once=True))
+                    self.assertEqual(self.answers(msg), ["hello world"])
+                finally:
+                    release.set()
+                    await worker.adapter.close()
+        asyncio.run(exercise())
+
+    def test_preprompt_disconnect_preserves_acked_turn_during_drain(self):
+        async def exercise(reconnect):
+            msg = self.send("provider disconnect after ack")
+            worker = self.session()
+            ready, reopen = worker.ready_for_turn, worker.open_adapter
+            interrupted = False
+            async def refresh(refresh=False):
+                nonlocal interrupted
+                if refresh and not interrupted:
+                    interrupted = True
+                    self.assertEqual(store.ledger_get(self.h, msg["id"])["state"], "handed")
+                    worker.stop.set()
+                    await worker.adapter.close()
+                return await ready(refresh)
+            async def open_provider():
+                if interrupted and not reconnect:
+                    await worker.interrupt("shutdown")
+                    raise TransportError("agent_exited")
+                await reopen()
+            with patch.object(worker, "ready_for_turn", side_effect=refresh), \
+                    patch.object(worker, "open_adapter", side_effect=open_provider):
+                self.assertTrue(await asyncio.wait_for(worker.run(), 12))
+            self.assertEqual(self.answers(msg), ["hello world" if reconnect else RESTARTED])
+            self.assertEqual(store.ledger_get(self.h, msg["id"])["state"], "acked")
+        for reconnect in (True, False):
+            with self.subTest(reconnect=reconnect):
+                asyncio.run(exercise(reconnect))
+        self.assertEqual(self.prompt_count(), 1)
+
+    def test_maintenance_after_reply_cannot_block_shutdown(self):
+        msg = self.send("finish before the model switch")
+        async def exercise():
+            worker = self.session()
+            beat, reopen = worker.beat, worker.open_adapter
+            reopening = asyncio.Event()
+            async def idle_switch(busy):
+                await beat(busy)
+                if not busy and self.answers(msg):
+                    await worker.apply_model("test-model", None)
+            async def open_provider():
+                if self.answers(msg):
+                    reopening.set()
+                    await asyncio.Event().wait()
+                else:
+                    await reopen()
+            with patch.object(worker, "beat", side_effect=idle_switch), \
+                    patch.object(worker.adapter, "set_model", side_effect=TimeoutError), \
+                    patch.object(ModelChoices, "resolve", return_value="test-model"), \
+                    patch.object(worker, "open_adapter", side_effect=open_provider):
+                task = asyncio.create_task(worker.run(once=True))
+                await asyncio.wait_for(reopening.wait(), 10)
+                worker.stop.set()
+                self.assertFalse(await worker.interrupt("shutdown"))
+                self.assertTrue(await asyncio.wait_for(task, 4))
+            self.assertEqual(self.answers(msg), ["hello world"])
+            self.assertIsNone(store.ledger_get(self.h, msg["id"]).get("cancel_reason"))
+        asyncio.run(exercise())
+
+    def test_ambiguous_ack_reuses_committed_lease_before_clean_exit(self):
+        msg = self.send("ack succeeded but the response was lost")
+        async def exercise():
+            worker = self.session()
+            open_http = worker.client.opener.open
+            leases = []
+            def lose_responses(req, *args, **kwargs):
+                response = open_http(req, *args, **kwargs)
+                if "/deliveries/" in req.full_url and req.full_url.endswith("/delivered"):
+                    self.assertEqual(response.status, 200)
+                    leases.append(req.full_url.split("/")[-2])
+                    if len(leases) <= 3:
+                        worker.loop.call_soon_threadsafe(worker.stop.set)
+                        response.close()
+                        if len(leases) == 3:
+                            raise IncompleteRead(b"{", 10)
+                        raise ConnectionResetError("lost response after commit")
+                return response
+            with patch.object(worker.client.opener, "open", side_effect=lose_responses):
+                self.assertTrue(await asyncio.wait_for(worker.run(), 18))
+            record = store.ledger_get(self.h, msg["id"])
+            self.assertEqual(leases, [record["lease_id"]] * 4)
+            self.assertEqual(record["state"], "acked")
+            self.assertEqual(self.answers(msg), ["hello world"])
+            self.assertEqual(self.app.message_view(msg["id"])["attempts"], 1)
+            self.assertTrue(await self.session().run(once=True))
+            self.assertEqual(self.answers(msg), ["hello world"])
+            self.assertEqual(self.prompt_count(), 1)
+        asyncio.run(exercise())
+
+    def test_truncated_ack_status_retries_same_lease_before_restart(self):
+        msg = self.send("ack status line cut off after commit")
+        async def exercise():
+            worker = self.session()
+            send_json = fixture.web.Handler._json
+            ack_paths = []
+            def forward(handler, status, obj, cookie=None):
+                if not handler.path.endswith("/delivered"):
+                    return send_json(handler, status, obj, cookie)
+                ack_paths.append(handler.path)
+                self.assertEqual(status, 200)
+                if len(ack_paths) == 1:
+                    # Forward only three bytes of the board's real HTTP response.
+                    with patch.object(handler, "wfile", BytesIO()) as buffer:
+                        send_json(handler, status, obj, cookie)
+                        prefix = buffer.getvalue()[:3]
+                    handler.wfile.write(prefix)
+                    handler.close_connection = True
+                    worker.loop.call_soon_threadsafe(worker.stop.set)
+                    return
+                return send_json(handler, status, obj, cookie)
+            with patch.object(fixture.web.Handler, "_json", forward):
+                self.assertTrue(await asyncio.wait_for(worker.run(), 15))
+            record = store.ledger_get(self.h, msg["id"])
+            self.assertEqual(record["state"], "acked")
+            self.assertEqual(ack_paths, [f"/api/v1/deliveries/{record['lease_id']}/delivered"] * 2)
+            self.assertEqual((self.prompt_count(), self.answers(msg)), (1, ["hello world"]))
+            self.assertTrue(await self.session().run(once=True))
+            self.assertEqual((self.prompt_count(), self.answers(msg)), (1, ["hello world"]))
+        asyncio.run(exercise())
+
+    def test_overdue_server_commit_cannot_reopen_answered_turn(self):
+        msg = self.send("answer before the old progress write reaches the database")
+        release, committed, timed_out = threading.Event(), threading.Event(), threading.Event()
+        write_progress = self.app.set_progress
+        def hold_write(agent, mid, data):
+            if data.get("phase") == "working":
+                if not release.wait(15):
+                    raise TimeoutError("test did not release the board write")
+                try:
+                    return write_progress(agent, mid, data)
+                finally:
+                    committed.set()
+            return write_progress(agent, mid, data)
+        async def exercise():
+            worker = self.session()
+            publish, prompt = worker.publish_progress, worker.adapter.prompt
+            open_http = worker.client.opener.open
+            def network_deadline(req, *, timeout):
+                # An external transport timeout can still precede a server commit.
+                if req.get_method() == "PUT" and req.full_url.endswith("/progress"):
+                    timeout = 2
+                return open_http(req, timeout=timeout)
+            def observe_timeout(*args):
+                try:
+                    return publish(*args)
+                except LyraError as exc:
+                    if exc.status == 0:
+                        timed_out.set()
+                    raise
+            async def finish_after_timeout(text):
+                self.assertTrue(await asyncio.to_thread(timed_out.wait, 8))
+                return await prompt(text)
+            with patch.object(self.app, "set_progress", side_effect=hold_write), \
+                    patch.object(worker.client.opener, "open", side_effect=network_deadline), \
+                    patch.object(worker, "publish_progress", side_effect=observe_timeout), \
+                    patch.object(worker.adapter, "prompt", side_effect=finish_after_timeout):
+                try:
+                    self.assertTrue(await asyncio.wait_for(worker.run(once=True), 12))
+                    self.assertEqual(self.answers(msg), ["hello world"])
+                finally:
+                    release.set()
+                self.assertTrue(await asyncio.to_thread(committed.wait, 5))
+            self.assertIsNone(self.app.message_view(msg["id"])["progress"])
+            self.session().recover()
+            self.assertIsNone(self.app.message_view(msg["id"])["progress"])
+            self.assertEqual(self.answers(msg), ["hello world"])
+        asyncio.run(exercise())
+
+    def test_overlapping_working_puts_keep_the_newest_summary_visible(self):
+        self.progress_bullet_tag = True
+        msg = self.send("keep newest progress visible during the turn")
+        first, release, latest = threading.Event(), threading.Event(), threading.Event()
+        write_progress = self.app.set_progress
+        committed = []
+        def hold_first(agent, mid, data):
+            note = data.get("summary")
+            if note == "Check figures":
+                first.set()
+                if not release.wait(15):
+                    raise TimeoutError("test did not release the first PUT")
+            result = write_progress(agent, mid, data)
+            if data["phase"] == "working":
+                committed.append(note)
+                if note == "Verify citations":
+                    latest.set()
+            return result
+        async def exercise():
+            worker = self.session()
+            prompt = worker.adapter.prompt
+            async def steps(text):
+                worker.on_event({"kind": "turn.started"})
+                def notice(note):
+                    worker.on_event({"kind": "activity.notice", "text": note})
+                notice("Check figures")
+                try:
+                    self.assertTrue(await asyncio.to_thread(first.wait, 5))
+                    notice("Check references")
+                    notice("Verify citations")
+                    # Cross both the two-second wait limit and the three-second reporting interval.
+                    self.assertFalse(await asyncio.to_thread(latest.wait, 3.6))
+                    self.assertTrue(worker.working_in_flight(msg["id"]))
+                finally:
+                    release.set()
+                self.assertTrue(await asyncio.to_thread(latest.wait, 6))
+                await asyncio.sleep(3.2)
+                self.assertEqual(committed, ["Check figures", "Verify citations"])
+                self.assertEqual(self.app.message_view(msg["id"])["progress"]["summary"], "Verify citations")
+                return await prompt(text)
+            with patch.object(self.app, "set_progress", side_effect=hold_first), \
+                    patch.object(worker.adapter, "prompt", side_effect=steps):
+                self.assertTrue(await asyncio.wait_for(worker.run(once=True), 22))
+            self.assertEqual(self.answers(msg), ["hello world"])
+        asyncio.run(exercise())
+
+    def test_halfopen_progress_expires_while_next_turn_publishes(self):
+        self.progress_bullet_tag = True
+        first = self.send("first turn")
+        second = self.send("second turn")
+        held, release = threading.Event(), threading.Event()
+        visible, first_closed = threading.Event(), threading.Event()
+        send_json = fixture.web.Handler._json
+
+        def hold_response(handler, status, obj, cookie=None):
+            phase = (obj.get("progress") or {}).get("phase")
+            if handler.path == f"/api/v1/messages/{first['id']}/progress":
+                if phase == "working":
+                    held.set()
+                    release.wait(20)
+                    handler.close_connection = True
+                    return  # The server holds the socket open without sending a response.
+                if phase == "done":
+                    first_closed.set()
+            if handler.path == f"/api/v1/messages/{second['id']}/progress" and phase == "working":
+                visible.set()
+            return send_json(handler, status, obj, cookie)
+
+        async def exercise():
+            worker = self.session()
+            prompt = worker.adapter.prompt
+            async def turns(text):
+                worker.on_event({"kind": "turn.started"})
+                if worker.active_mid == first["id"]:
+                    worker.on_event({"kind": "activity.notice", "text": "Check figures"})
+                    self.assertTrue(await asyncio.to_thread(held.wait, 5))
+                else:
+                    self.assertEqual(worker.active_mid, second["id"])
+                    worker.on_event({"kind": "activity.notice", "text": "Verify citations"})
+                    self.assertTrue(await asyncio.to_thread(visible.wait, 4))
+                    self.assertTrue(worker.working_in_flight(first["id"]))
+                    self.assertEqual(self.answers(first), ["hello world"])
+                    self.assertEqual(self.app.message_view(second["id"])["progress"]["summary"], "Verify citations")
+                    self.assertTrue(await asyncio.to_thread(first_closed.wait, 8))
+                    self.assertFalse(worker.working_in_flight(first["id"]))
+                    self.assertIsNone(self.app.message_view(first["id"])["progress"])
+                    worker.stop.set()
+                return await prompt(text)
+
+            with patch("legatuslib.session.WORKING_PUT_TIMEOUT", 6), \
+                    patch.object(fixture.web.Handler, "_json", hold_response), \
+                    patch.object(worker.adapter, "prompt", side_effect=turns), \
+                    self.assertLogs("legatuslib.session", level="WARNING") as log:
+                try:
+                    self.assertTrue(await asyncio.wait_for(worker.run(), 18))
+                finally:
+                    release.set()
+            self.assertTrue(any(f"Working progress failed for message {first['id']} (unreachable)" in line
+                                for line in log.output), log.output)
+            self.assertEqual(self.answers(second), ["hello world"])
+            self.assertEqual(self.prompt_count(), 2)
+        asyncio.run(exercise())
+
+    def test_coalesced_tagged_progress_reaches_board_without_another_event(self):
+        self.progress_bullet_tag = True
+        msg = self.send("show both steps")
+        entered, release, received = threading.Event(), threading.Event(), threading.Event()
+        async def exercise():
+            worker = self.session()
+            publish, prompt = worker.publish_progress, worker.adapter.prompt
+            def slow_first(mid, note, bullets):
+                if note == "Check figures":
+                    entered.set()
+                    if not release.wait(12):
+                        raise TimeoutError("test did not release progress")
+                result = publish(mid, note, bullets)
+                if note == "Verify citations":
+                    received.set()
+                return result
+            async def steps(text):
+                worker.on_event({"kind": "turn.started"})
+                worker.on_event({"kind": "activity.notice", "text": "Check figures"})
+                try:
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                    worker.on_event({"kind": "activity.notice", "text": "Verify citations"})
+                    await asyncio.sleep(3.5)  # A reporting interval elapses while the first write is in flight.
+                finally:
+                    release.set()
+                self.assertTrue(await asyncio.to_thread(received.wait, 5))
+                self.assertEqual(self.app.message_view(msg["id"])["progress"]["summary"], "Verify citations")
+                return await prompt(text)
+            with patch.object(worker, "publish_progress", side_effect=slow_first), \
+                    patch.object(worker.adapter, "prompt", side_effect=steps):
+                self.assertTrue(await worker.run(once=True))
+        asyncio.run(exercise())
+
+    def test_saved_reply_and_exit_do_not_wait_for_stalled_working_update(self):
+        msg = self.send("finish while progress is stalled")
+        async def exercise():
+            worker = self.session()
+            progress = worker.client.progress
+            entered, release = threading.Event(), threading.Event()
+            closed = threading.Event()
+            def stalled(mid, phase, *args):
+                if phase == "working":
+                    entered.set()
+                    if not release.wait(20):
+                        raise TimeoutError("test did not release progress")
+                result = progress(mid, phase, *args)
+                if phase == "done":
+                    closed.set()
+                return result
+            with patch.object(worker.client, "progress", side_effect=stalled):
+                try:
+                    task = asyncio.create_task(worker.run(once=True))
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 10))
+                    worker.stop.set()
+                    await worker.interrupt("shutdown")
+                    self.assertTrue(await asyncio.wait_for(task, 6))
+                    self.assertEqual(self.answers(msg), ["hello world"])
+                    self.assertEqual(store.ledger_get(self.h, msg["id"])["state"], "acked")
+                finally:
+                    release.set()
+                self.assertTrue(await asyncio.to_thread(closed.wait, 5))
+            self.assertIsNone(self.app.message_view(msg["id"])["progress"])
+        asyncio.run(exercise())
+
+    def test_claim_admission_uses_return_time_before_delayed_continuation(self):
+        async def exercise(late):
+            msg = self.send("claim crosses drain boundary")
+            worker = self.session()
+            await worker.connect()
+            original = asyncio.to_thread
+            cutoff = None
+            def due(at=None):
+                return cutoff is not None and (time.monotonic() if at is None else at) >= cutoff
+            async def delay_return(fn, *args, **kwargs):
+                nonlocal cutoff
+                if fn.__name__ != "poll":
+                    return await original(fn, *args, **kwargs)
+                if late:
+                    cutoff = time.monotonic() - 1
+                result = await original(fn, *args, **kwargs)
+                if not late:
+                    cutoff = time.monotonic() + 0.05
+                worker.stop.set()
+                await asyncio.sleep(0.1)
+                return result
+            try:
+                worker.force_due = due
+                with patch.object(asyncio, "to_thread", side_effect=delay_return):
+                    self.assertEqual(await worker.step(once=True), not late)
+                rec = store.ledger_get(self.h, msg["id"])
+                self.assertEqual(rec and rec["state"], None if late else "acked")
+                self.assertEqual(self.answers(msg), [] if late else [RESTARTED])
+            finally:
+                await worker.adapter.close()
+        for late in (False, True):
+            with self.subTest(late=late):
+                asyncio.run(exercise(late))
+        self.assertEqual(self.prompt_count(), 0)
+
+    def test_forced_stop_preserves_pending_reply_and_silent_outcomes(self):
+        async def exercise():
+            for silent in (False, True):
+                msg = self.send("cached outcome")
+                if silent:
+                    self.fake([{"update": {"sessionUpdate": "agent_message_chunk",
+                                           "content": {"type": "text", "text": "<no-reply>"}}}])
+                worker = self.session()
+                method = "finish_no_reply" if silent else "deliver"
+                entered, release = threading.Event(), threading.Event()
+                def offline(*args):
+                    entered.set()
+                    if not release.wait(10):
+                        raise TimeoutError("delivery was not released")
+                    raise LyraError(503, "unavailable")
+                with patch.object(worker, method, side_effect=offline):
+                    task = asyncio.create_task(worker.run(once=True))
+                    try:
+                        self.assertTrue(await asyncio.to_thread(entered.wait, 10))
+                        worker.stop.set()
+                        self.assertFalse(await worker.interrupt("shutdown"))
+                    finally:
+                        release.set()
+                    self.assertFalse(await task)
+                self.assertTrue(await self.session().run(once=True))
+                self.assertTrue(await self.session().run(once=True))
+                self.assertEqual(self.answers(msg), [] if silent else ["hello world"])
+                self.assertEqual(store.ledger_get(self.h, msg["id"])["state"], "acked")
+            self.assertEqual(self.prompt_count(), 2)
+        asyncio.run(exercise())
+
     def test_workspace_failure_leaves_only_that_handle_offline(self):
         other = self.join_sibling()
         (self.workspace / ".git").write_text("gitdir: missing-repository", encoding="utf-8")
@@ -1149,7 +1760,7 @@ class Loopback(Isolated, fixture.ServerCase):
         status, sent = self.owner_client.call("POST", "/api/v1/messages", {"to": other, "body": "sibling turn"})
         self.assertEqual(status, 200, sent)
         self.assertFalse(asyncio.run(host.run(*config.load(), once=True)))
-        failed = store.read_json(self.state / self.h / "status.json")
+        failed = store.read_json(self.state / "sessions" / self.h / "status.json")
         self.assertEqual(failed["phase"], "offline")
         self.assertIn("workspace preparation", failed["last_error"])
         self.assertEqual(self.app.message_view(pending["id"])["attempts"], 0)
@@ -1176,7 +1787,7 @@ class Loopback(Isolated, fixture.ServerCase):
             runner = asyncio.create_task(host.run(*config.load()))
             try:
                 await asyncio.to_thread(self.wait_for, lambda:
-                    (store.read_json(self.state / self.h / "status.json") or {}).get("phase") == "idle")
+                    (store.read_json(self.state / "sessions" / self.h / "status.json") or {}).get("phase") == "idle")
                 status, sent = self.owner_client.call("POST", "/api/v1/messages",
                     {"to": self.h, "body": "slow download", "attachment_ids": [aid]})
                 self.assertEqual(status, 200, sent)
@@ -1598,7 +2209,7 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual(self.answers(msg), [legacy])
         self.assertEqual(self.app.message_view(mid)["state"], "delivered")
         self.assertEqual(store.ledger_get(self.h, mid)["state"], "acked")
-        self.assertIsNone(store.read_json(self.state / self.h / "status.json")["last_error"])
+        self.assertIsNone(store.read_json(self.state / "sessions" / self.h / "status.json")["last_error"])
         self.assertEqual(self.prompt_count(), 0)
 
     def test_oneshot_reports_permanent_failure_and_persistent_worker_continues(self):
@@ -1606,7 +2217,7 @@ class Loopback(Isolated, fixture.ServerCase):
         with patch.object(self.app, "reply", side_effect=fixture.web.ApiError(404, "no_message", "gone")):
             self.assertNotEqual(self.cli("run", "--once", check=False).returncode, 0)
         self.assertEqual(store.ledger_get(self.h, first["id"])["state"], "reply_failed")
-        status = self.state / self.h / "status.json"
+        status = self.state / "sessions" / self.h / "status.json"
         self.assertIn("404 no_message", store.read_json(status)["last_error"])
         lost = self.send("persistent failure")
         original_reply = self.app.reply
@@ -1722,7 +2333,7 @@ class Loopback(Isolated, fixture.ServerCase):
             with patch.object(AcpSession, "_control", control):
                 self.assertFalse(await host.run(*config.load(), once=True))
             self.assertTrue(timed_out.is_set())
-            self.assertEqual(store.read_json(self.state / self.h / "status.json")["last_error"], "TimeoutError")
+            self.assertEqual(store.read_json(self.state / "sessions" / self.h / "status.json")["last_error"], "TimeoutError")
         asyncio.run(verify())
         self.assertEqual(self.answers(sent["message"]), ["hello world"])
 

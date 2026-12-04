@@ -798,12 +798,12 @@ sys.stdin.buffer.read()
                       if m.get('method') == 'session/prompt'], ['first', 'second'])
     self.assertIn('session/load', [m.get('method') for m in self.messages()])
 
-  async def test_cancelled_turn_never_publishes_partial_text(self):
+  async def test_provider_cancel_preserves_text_without_local_interrupt(self):
     client = await self.start({'steps': [
       {'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'unfinished'}}},
       {'stop': 'cancelled'}]})
     await client.prompt('first')
-    self.assertEqual(self.events[-2], {'kind': 'message.final', 'text': 'Stopped on request.'})
+    self.assertEqual(self.events[-2], {'kind': 'message.final', 'text': 'unfinished'})
 
   async def test_wrong_protocol(self):
     with self.assertRaisesRegex(TransportError, 'unsupported_protocol'):

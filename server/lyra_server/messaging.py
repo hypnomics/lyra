@@ -461,6 +461,20 @@ class MessagingMixin:
           raise ApiError(403, 'not_recipient', 'only the recipient can update progress')
         prev = c.execute('SELECT phase FROM delivery_progress WHERE message_id=? AND recipient_id=?',
                          (mid, actor['id'])).fetchone()
+      else:
+        if m['recipient_id'] != actor['id']:
+          raise ApiError(403, 'not_recipient', 'only the recipient can update progress')
+        prev = c.execute('SELECT phase FROM message_progress WHERE message_id=?', (mid,)).fetchone()
+      if phase != 'done' and data.get('unless_done') is True:
+        # A request may outlive its client. Check terminal state in the same
+        # transaction as the write, after checking the recipient's permission.
+        if prev is not None and prev['phase'] == 'done':
+          return {'ok': True, 'progress': None}
+        if prev is None and c.execute(
+            'SELECT 1 FROM messages WHERE conversation_id=? AND id>? AND reply_to_id=? AND sender_id=? LIMIT 1',
+            (m['conversation_id'], mid, mid, actor['id'])).fetchone():
+          return {'ok': True, 'progress': None}
+      if has_deliv_tbl:
         c.execute("""INSERT INTO delivery_progress VALUES (?,?,?,?,?,?) ON CONFLICT(message_id, recipient_id) DO UPDATE SET
             phase=excluded.phase, summary=excluded.summary, bullets=excluded.bullets, updated_at=excluded.updated_at""",
                   (mid, actor['id'], phase, summary, dumps(bullets) if bullets is not None else None, now))
@@ -472,9 +486,6 @@ class MessagingMixin:
           self._progress_emit_at[throttle_key] = now
           emit = True
       else:
-        if m['recipient_id'] != actor['id']:
-          raise ApiError(403, 'not_recipient', 'only the recipient can update progress')
-        prev = c.execute('SELECT phase FROM message_progress WHERE message_id=?', (mid,)).fetchone()
         c.execute("""INSERT INTO message_progress VALUES (?,?,?,?,?) ON CONFLICT(message_id) DO UPDATE SET
             phase=excluded.phase, summary=excluded.summary, bullets=excluded.bullets, updated_at=excluded.updated_at""",
                   (mid, phase, summary, dumps(bullets) if bullets is not None else None, now))

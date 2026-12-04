@@ -4,6 +4,8 @@
 
 import ipaddress
 import json
+import os
+import stat
 from pathlib import Path
 import ssl
 import time
@@ -12,6 +14,9 @@ import urllib.request
 from urllib.parse import quote, urlencode, urlsplit
 
 from . import store
+
+
+FILE_TYPES = {'.bundle': 'application/x-git-bundle', '.patch': 'text/x-patch', '.txt': 'text/plain'}
 
 
 class LyraError(Exception):
@@ -65,7 +70,7 @@ class Client:
     for attempt in range(retries + 1):
       req = urllib.request.Request(self.base + path, data=data, method=method)
       req.add_header('Content-Type', 'application/json')
-      req.add_header('Accept', 'image/*' if binary else 'application/json')
+      req.add_header('Accept', '*/*' if binary else 'application/json')
       for name, value in (headers or {}).items():
         req.add_header(name, value)
       if self.token:
@@ -173,6 +178,12 @@ class Client:
       raise ValueError('expected approve or reject')
     return self.request('POST', f'/api/v1/memory/{int(entry_id)}/{verdict}', retries=0)
 
+  def withdraw_card(self, message_id, card_index=0):
+    return self.request('POST', f'/api/v1/questions/{int(message_id)}/{int(card_index)}/withdraw', {})
+
+  def memory_read_ack(self, revision):
+    return self.request('POST', '/api/v1/memory/read', {'scope': 'org', 'revision': revision}, retries=0)
+
   def memory_snapshot(self):
     return self.request('GET', '/api/v1/memory/snapshot', timeout=3, retries=0)
 
@@ -184,23 +195,51 @@ class Client:
       path += '&coalesce_conv=1'
     return self.request('POST', path, timeout=wait + 15, retries=0)
 
-  def ack(self, lease_id, outcome, reason=None):
+  def ack(self, lease_id, outcome, reason=None, *, timeout=None):
     return self.request('POST', f'/api/v1/deliveries/{lease_id}/{outcome}',
-                        {'reason': reason} if reason else {})
+                        {'reason': reason} if reason else {}, timeout=timeout)
 
   def ack_batch(self, leases):
     return self.request('POST', '/api/v1/deliveries/ack-batch', {'leases': leases})
 
-  def upload_attachment(self, path):
+  def upload_attachment(self, path, *, file=False):
     path = Path(path)
-    result = self.request('POST', '/api/v1/attachments', raw_body=path.read_bytes(), retries=0,
-                          headers={'X-Filename': quote(path.name, safe=''),
-                                   'Content-Type': 'application/octet-stream'})
+    mime = 'application/octet-stream'
+    if file:
+      mime = FILE_TYPES.get(path.suffix.lower())
+      if not mime:
+        raise ValueError('Only .bundle, .patch and .txt files')
+    limit_key = 'max_file_attachment_bytes' if file else 'max_attachment_bytes'
+    try:
+      limit = self.request('GET', '/api/v1/attachments/limits')[limit_key]
+    except LyraError as e:
+      if e.status not in (404, 405):
+        raise
+      limit = None  # Older servers still enforce their own limit when receiving a stream.
+    with path.open('rb') as source:
+      info = os.fstat(source.fileno())
+      if not stat.S_ISREG(info.st_mode):
+        raise ValueError('choose a regular file to upload')
+      size = info.st_size
+      if limit is not None and size > limit:
+        raise ValueError(f'{path.name} exceeds the {limit}-byte attachment limit')
+      def chunks():
+        remaining = size
+        while remaining:
+          data = source.read(min(65536, remaining))
+          if not data:
+            raise ValueError('attachment changed while uploading')
+          remaining -= len(data)
+          yield data
+      result = self.request('POST', '/api/v1/attachments', raw_body=chunks(), retries=0,
+                            headers={'X-Filename': quote(path.name, safe=''), 'Content-Type': mime,
+                                     'Content-Length': str(size)})
     return result['attachment']
 
   def download_attachment(self, attachment_id, dest_path):
+    path = store.private_attachment_path(dest_path)
     data = self.request('GET', f'/api/v1/attachments/{int(attachment_id)}', binary=True)
-    store.atomic_write_bytes(dest_path, data)
+    store.atomic_write_bytes(path, data, private_acl=True)
 
   def send(self, to, body, mode=None, client_msg_id=None, attachment_ids=None):
     return self.request('POST', '/api/v1/messages',
@@ -212,9 +251,17 @@ class Client:
                         {'body': body, 'mode': mode, 'client_msg_id': client_msg_id,
                          'attachment_ids': attachment_ids or []})
 
-  def progress(self, message_id, phase, summary=None, bullets=None):
+  def conversation_send(self, conversation_id, body, mode=None, client_msg_id=None, attachment_ids=None):
+    return self.request('POST', f'/api/v1/conversations/{int(conversation_id)}/messages',
+                        {'body': body, 'mode': mode, 'client_msg_id': client_msg_id,
+                         'attachment_ids': attachment_ids or []})
+
+  def progress(self, message_id, phase, summary=None, bullets=None, *, timeout=None, unless_done=False):
+    payload = {'phase': phase, 'summary': summary, 'bullets': bullets}
+    if unless_done:
+      payload['unless_done'] = True
     return self.request('PUT', f'/api/v1/messages/{int(message_id)}/progress',
-                        {'phase': phase, 'summary': summary, 'bullets': bullets})
+                        payload, timeout=timeout, retries=2 if timeout is None else 0)
 
   def react(self, mid, emoji, remove=False):
     from urllib.parse import quote
