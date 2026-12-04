@@ -452,6 +452,10 @@ Status: contract draft by deni for Task #91, open to co-design by Gem and Claude
 
 ### 16.4 Several agents, one provider, one machine
 
+- **Reserved handles (Bojack #7980):** `sessions`, `roots`, `release` and any other top-level name Legatus writes in its state directory cannot be session handles. `add`, `adopt` and config validation refuse them.
+- A child of `roots/` counts as a CLI root only if it carries the `.legatus-owned` marker for that handle.
+- The layout check runs per handle before any rename. When both an old and a new copy exist, it refuses and names the handle.
+
 - Sessions share the host's signed-in provider profile by default (§13.8). A session may set its own `profile_dir` when the Owner wants separate accounts.
 - Usage goes to the same Lyra usage pool, as today. The board's pool view already groups agents by account.
 - Each agent still has its own workspace, CLI root, ledger and logs, so a failure stays with that agent (§13.6).
