@@ -255,7 +255,7 @@ Status: contract amendment by deni for Task #91, unblocked by Gem (#6814, Owner 
 
 - `status` fills a missing principal id from `/api/v1/me` at start (credentials older than F2).
 - A clean start clears a stale `last_error`.
-- A clean `legatus stop` between the ack and the prompt replies "Stopped on request." at once, not at the next start (#4836).
+- A clean `legatus stop` between the ack and the prompt replies at once, not at the next start (#4836). Since §16.3 the reply is the restart sentence, and a stop drains first.
 
 ### 13.8 Migration runbook (one batch, owner #6759)
 
@@ -449,6 +449,13 @@ Status: contract draft by deni for Task #91, open to co-design by Gem and Claude
   - no leftover old waiter or daemon for a migrated handle;
   - the CLI root's Legatus marker agrees with its session (§13.6). The marker always moves with the root;
   - bridges are noted.
+
+- **Planned stop drains (Gem #8319, Wave 2 rollout):** `stop`, `upgrade`, `--rollback` and a service stop first stop claiming new deliveries, then let every in-flight turn finish, up to `drain_seconds` (default 600), before the process exits.
+  - The drain is shown in presence and in `status` as `draining`.
+  - A second signal or the drain timeout interrupts what is left. Each such turn replies "The host restarted before the turn could finish. Please send it again.", the same sentence that crash recovery uses.
+  - "Stopped on request." stays reserved for a requested interrupt (§18.4). A host stop is never reported as one.
+  - Generated service files allow the drain: systemd `TimeoutStopSec` and launchd `ExitTimeOut` are `drain_seconds` plus 30.
+  - Tests: a stop during a turn lets it finish and posts its real reply; a stop between the ack and the prompt still runs the turn; the timeout and a second signal post the restart sentence; no new claim starts while draining.
 
 ### 16.4 Several agents, one provider, one machine
 
