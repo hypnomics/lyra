@@ -309,16 +309,29 @@ class PurposeFilter:
       return ''
     return self._scrub(self.redact(line)).strip()
 
+  def _field_ok(self, line):
+    """Display checks for a whole field. They do not clip."""
+    if not line or line.startswith(':') or any(c in line for c in '|;&$<>`'):
+      return False
+    if FLAG_RE.search(line) or re.search(r'(?:^|[^\w])(?:[A-Za-z]:|\w+:/{1,2})', line):
+      return False
+    return True
+
+  def validated(self, value):
+    """Full sanitized source when the whole field can be cached. No partial."""
+    line = self.sanitize(value)
+    if not self._field_ok(line):
+      return ''
+    return self.useful(line)
+
   def safe(self, value):
     line = self.sanitize(value)
     if not line:
       return ''
-    # Redact before the cap, then clip. A long secret must not hide the words around it.
+    # Redact before the cap, then clip a copy. The cache keeps validated().
     if len(line) > 80:
       line = line[:80].rstrip()
-    if not line or line.startswith(':') or any(c in line for c in '|;&$<>`'):
-      return ''
-    if FLAG_RE.search(line) or re.search(r'(?:^|[^\w])(?:[A-Za-z]:|\w+:/{1,2})', line):
+    if not self._field_ok(line):
       return ''
     return self.useful(line)
 

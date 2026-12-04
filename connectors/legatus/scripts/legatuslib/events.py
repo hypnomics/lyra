@@ -247,7 +247,8 @@ def relative_target(raw, workspace, *, hide_tag=None):
     return '<outside workspace>'
   if hide_tag is not None:
     target = hide_tag(target)
-  return target if len(target) <= 80 else target[:79] + '…'
+  # The cache keeps the validated path whole. Emission clips a separate copy.
+  return target
 
 
 DEFAULT_SHOW_PROGRAM_NAMES = True
@@ -428,14 +429,15 @@ def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SH
       if (thought is not None and kind == 'tool_call' and not command_checked
           and resolved_kind not in ('read', 'edit', 'delete', 'move', 'search', 'fetch', 'think', 'plan')):
         thought.discard_partial()
-      intent = purposes.safe(raw.get('toolSummary')) if isinstance(raw, dict) else ''
+      # Cache the full validated source. safe() clips a separate display copy.
+      intent = purposes.validated(raw.get('toolSummary')) if isinstance(raw, dict) else ''
       tool_kind = resolved_kind
       if kind == 'tool_call_update':
         previous = steps.find(ident)
         if previous is not None and previous.kind != 'other':
           tool_kind = previous.kind
       if not intent and isinstance(tool_kind, str) and tool_kind in TOOL_KINDS and tool_kind not in ('execute', 'other'):
-        intent = purposes.safe(update.get('title'))
+        intent = purposes.validated(update.get('title'))
     if kind == 'tool_call':
       tool = resolved_kind or 'other'
       locations = update.get('locations')

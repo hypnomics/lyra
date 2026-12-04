@@ -76,7 +76,7 @@ class FilterTests(IsolatedHome, unittest.TestCase):
     self.assertFalse(relative_target('user@host:private', self.workspace))
     with patch.dict(os.environ, {'USER': 'example-user'}):
       self.assertFalse(relative_target('dir/example-user/file', self.workspace))
-    self.assertEqual(relative_target('x' * 90, self.workspace), 'x' * 79 + '…')
+    self.assertEqual(relative_target('x' * 90, self.workspace), 'x' * 90)
 
   def test_symlink_escape(self):
     link = self.workspace / 'linked'

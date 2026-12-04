@@ -606,6 +606,11 @@ class WorkStepTests(unittest.TestCase):
     mailboxes = ('synthuser@synthhost.', 'synthuser@synthhost,',
                  'synthuser@synthhost)', 'synthuser@synthhost:')
     long_text = lead + pad + credential + ' ending words ' + ' '.join(mailboxes)
+    # Index 69 keeps MarkerCred inside both an 80-character clip and a 79-character one.
+    head = 'structdir/' + ('abcdefg/' * 7) + 'ab/'
+    self.assertEqual(len(head), 69)
+    rel = head + credential + '.txt'
+    self.assertEqual(rel[69:79], 'MarkerCred')
     commands = (
       f'curl -H "Authorization: Bearer {credential}"',
       f'curl Authorization:Bearer {credential}',
@@ -617,6 +622,9 @@ class WorkStepTests(unittest.TestCase):
           (self.workspace / f'{credential}.txt').write_text('x')
           self.update('plan', entries=[{'status': 'in_progress', 'content': long_text}])
           self.tool('r', 'read', locations=[{'path': f'{credential}.txt'}])
+          self.tool('s', 'execute', rawInput={'command': 'pytest -q', 'toolSummary': long_text})
+          self.tool('t', 'search', title=long_text)
+          self.tool('p', 'read', locations=[{'path': rel}])
           if flag is not True:
             self.s.consume({'kind': 'message.delta',
                             'text': f'Note {mailboxes[0]} then {credential} remains'})
@@ -628,6 +636,20 @@ class WorkStepTests(unittest.TestCase):
             self.assertNotIn('synthuser@synthhost', rendered)
             for box in mailboxes:
               self.assertNotIn(box, rendered)
+            self.assertIn('MarkerCred', rendered)
+            self.assertIn('structdir', rendered)
+            self.assertIn('pytest', rendered)
+          for ident in ('s', 't'):
+            intent = self.s.steps.find(ident).intent
+            self.assertIn(credential, intent)
+            self.assertGreater(len(intent), 80)
+          stored = self.s.steps.find('p').target
+          self.assertIn(credential, stored)
+          self.assertGreater(len(stored), 80)
+          self.assertFalse(stored.endswith('…'))
+          legacy = self.s.tools['p'][1]
+          self.assertIn(credential, legacy)
+          self.assertGreater(len(legacy), 80)
           self.tool('a', 'execute', rawInput={'command': command})
           mid = self.packet()
           # A second progress() call rebuilds the legacy card from the cache.
@@ -644,6 +666,7 @@ class WorkStepTests(unittest.TestCase):
             self.assertNotIn('MarkerCred', rendered)
             self.assertNotIn('synthuser@synthhost', rendered)
             self.assertIn('pytest', rendered)
+            self.assertIn('structdir', rendered)
           if flag is True:
             self.assertTrue(any('tag' in bullet for bullet in mid['bullets']))
           else:
