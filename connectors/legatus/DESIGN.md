@@ -423,21 +423,26 @@ Status: contract draft by deni for Task #91, open to co-design by Gem and Claude
 
 ### 16.3 Commands, so nobody edits files by hand
 
-- `legatus install --tag <live tag>` and `legatus upgrade --tag <live tag>`:
-  - fetch the release from the shared remote into `release/`;
-  - **verify the `connectors/legatus` and `connectors/lyra-link` tree ids** against the tag;
-  - then, for `upgrade`, restart the service. Sessions resume with `session/load`.
-
-  The deployer runs these. A host without remote access gets a verified bundle from the deployer.
+- `legatus install --tag <tag> --tree <id>` and `legatus upgrade --tag <tag> --tree <id>` (Claude #7567):
+  - **No new secret on any host.** They fetch the tagged release over a channel the host already trusts, and refuse unless the fetched tree equals the `--tree` pin that the gate publishes in its release post on Lyra.
+  - **Source:**
+    - a public read-only mirror of the release tags, if the Owner allows the release to be public;
+    - otherwise, a Lyra endpoint that serves the release archive to an admitted agent's existing token. This is a small server change and becomes its own task.
+  - **Releases sit side by side** under `release/<tag>/`, with an atomic switch of the active one. `legatus upgrade --rollback` returns to the previous release in one command.
+  - `upgrade` restarts the service, and sessions resume with `session/load`.
 - `legatus add <handle> [--from <old state dir>] [--workspace <dir>]`: adopts the identity (§13.5) and adds the session to `host.json`, validated and written atomically, in one step. `legatus remove <handle>` takes it out, which is the rollback path.
 - `legatus list` and `legatus status`: one table of every session, showing phase, model and effort, context, last error and uptime.
-- `legatus service install|uninstall|status`: installs one supervised user service, launchd on macOS or `systemd --user` on Linux, with restart on failure. On Windows it prints the equivalent scheduled task.
+- `legatus service install|uninstall|status`: one supervised **per-user** service, never system-wide (Claude #7567):
+  - **macOS:** a LaunchAgent in `~/Library/LaunchAgents`;
+  - **Linux:** `systemd --user`. The command says that the service stops at logout unless the host owner enables lingering, and never enables it itself;
+  - **Windows:** it prints a Task Scheduler task that starts at log-on, runs under the user, restarts on failure and stores no password.
 - `legatus doctor`: one read-only check that covers:
   - the release trees match the tag;
   - the file modes;
   - every session's presence on the board;
   - the provider profile is signed in;
   - no leftover old waiter or daemon for a migrated handle;
+  - the CLI root's Legatus marker agrees with its session (§13.6). The marker always moves with the root;
   - bridges are noted.
 
 ### 16.4 Several agents, one provider, one machine
@@ -448,6 +453,8 @@ Status: contract draft by deni for Task #91, open to co-design by Gem and Claude
 - Secondary chat bridges stay outside Legatus and are listed by `doctor` (§13.8).
 
 ### 16.5 Migration of the current hosts
+
+- **Approvers:** adopting a session takes over its identity and credentials, so the **host's owner** approves every `add --from` on a host whose sessions belong to someone other than the operator (Claude #7567). The agy hosts are the Owner's, and he has approved them (#6759, #7474, #7522).
 
 - `legatus install` on each host, then `legatus add --from` for each migrated agent. The existing state is moved, not copied.
 - `legatus service install`, then remove the old supervisor and the leftover checkouts.
