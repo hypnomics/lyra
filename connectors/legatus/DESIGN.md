@@ -957,7 +957,7 @@ iv. **If a first `account` report moves a handle:** Legatus stops its `account` 
 
 ## 23. Provider versions (Owner #9887)
 
-A provider release can rename a field, move a value or change a protocol (Grok 1.0.104 sends its search query only on the completed update, #9880). §21 (compaction, Task #126) and §22 (Claude Code, Task #144) are kept in their own tasks. Revision 2 answers John's contract review (#9924).
+A provider release can rename a field, move a value or change a protocol (Grok 1.0.104 sends its search query only on the completed update, #9880). §21 (compaction, Task #126) and §22 (Claude Code, Task #144) are kept in their own tasks. Revisions 2 and 3 answer John's contract reviews (#9924, #9932).
 
 ### 23.1 Record and show
 
@@ -977,7 +977,10 @@ A provider release can rename a field, move a value or change a protocol (Grok 1
 
 ### 23.2 Accepted version: no silent upgrades
 
-- The accepted state is `versions/<provider>.json` in the Legatus state directory: `{"accepted": <version>, "baseline": <path>, "accepted_at": <utc>, "note": <text>}`. Only `legatus probe --accept` (§23.3) writes it, atomically (write a temporary file, then rename).
+- **One pointer, immutable snapshots.** The accepted state is a single pointer file, `versions/<provider>.json`: `{"accepted": <version>, "snapshot": <sha256>, "run_id": <id>, "accepted_at": <utc>, "note": <text>}`.
+  - It points to `probes/<provider>/snapshots/<sha256>.json`, an immutable, content-addressed copy of the accepted run.
+  - Only `legatus probe --accept <run-id>` (§23.3) changes the state. It writes the snapshot first, then replaces the pointer with a single rename. A reader sees either the whole old pair or the whole new pair.
+  - Retention never deletes the snapshot the pointer names, or the one it named before.
 - **No accepted version** (a new host or provider): sessions run, `doctor` warns "no accepted version: run legatus probe <provider>", and the first probe bootstraps it (§23.3).
 - **Installed differs from accepted:** sessions still run unless §23.6 refuses. `doctor` warns, and the watch raises an `unaccepted_install` event (§23.5).
 - Hosts turn off provider auto-update where the CLI allows it. The runbook records the switch per provider. Where there is none, the watch catches the change.
@@ -1006,7 +1009,7 @@ A provider release can rename a field, move a value or change a protocol (Grok 1
   - `unsupported` comes only from the provider's declared capabilities (ACP `agentCapabilities`, the Codex method list, or a static per-provider table), never from a failure. For example, agy has no fetch tool (#9880).
   - A run is `complete` only when every required step is `ok` and every other step is `ok` or `unsupported`.
 - **What is stored: an allow-list shape, never data.** One builder turns packets into shapes, and it is the only path to disk. It runs before anything is written: the run file, the diff, the probe's own log lines, and partial results on failure or interrupt.
-  - **Names:** method names, update kinds and object keys are stored literally only when they are in the adapter's per-provider vocabulary (`PROBE_NAMES`, shipped in code: for example `session/update`, `tool_call_update`, `rawInput`, `query`, `x.ai/tool`). Any other name becomes `?`, and the run counts the unknown names per path. `legatus probe --show-unknown` prints those names on the local terminal only; it never writes them to a file or a log.
+  - **Names:** method names, update kinds and object keys are stored literally only when they are in the adapter's per-provider vocabulary (`PROBE_NAMES`, shipped in code: for example `session/update`, `tool_call_update`, `rawInput`, `query`, `x.ai/tool`). Any other name becomes `?`, and the run counts the unknown names per path. `legatus probe --show-unknown` prints those names only when both stdout and stderr are a terminal. With either one redirected it refuses with exit code 4 and prints nothing. It never writes the names to a file or a log.
   - **Data-keyed maps:** maps keyed by data (environment maps, header maps, per-file maps) are listed in `PROBE_NAMES` as wildcard maps, and their keys become `*`.
   - **Lists:** list positions become `[]`. All elements merge into one entry with the sorted set of their types, for example `list<int|str>`.
   - **Values:** never stored. Only the type is kept: `str`, `int`, `float` (any JSON number with a fraction or an exponent), `bool`, `null`, `list` or `dict`. A key present with `null` is `null`; an absent key is simply absent.
@@ -1015,9 +1018,9 @@ A provider release can rename a field, move a value or change a protocol (Grok 1
   - **Child output:** the child's stdout and stderr are never written to disk. The probe's log lines carry only step names and outcomes.
   - **Order:** paths are sorted, and type sets are sorted, so the same shapes always give byte-identical files.
 - **Runs and baseline.**
-  - Each run is saved as `probes/<provider>/runs/<version>-<utc>.json` with `complete` and its step outcomes; the last 10 runs are kept.
-  - The accepted baseline is a separate file, `probes/<provider>/accepted.json`.
-  - `--accept [<run>]` (default: the newest run) refuses a run that is not `complete` or whose version is not the installed one. A run interrupted by Ctrl+C or a crash is saved with `complete: false`, or not at all, so it can never replace the baseline or authorize a rollout.
+  - Each run is saved as `probes/<provider>/runs/<run-id>.json`, with its version, `complete`, step outcomes and SHA-256 digest. The `run-id` is the UTC time plus 8 random hex digits.
+  - Retention keeps the last 10 runs, plus any run named in an open canary record (§23.4).
+  - `--accept <run-id>` takes an explicit run; there is no default, so a later run of the same version can never displace the reviewed one. It refuses a run that is not `complete`, whose version is not the installed one, or whose digest no longer matches. When a canary record is open, it also refuses any run other than the canary's. A run interrupted by Ctrl+C or a crash is saved with `complete: false`, or not at all, so it can never become a snapshot or authorize a rollout.
 - **Diff and exit codes.** The probe compares a complete run with the baseline: added, removed and retyped paths, moved markers, changed unknown-name counts, and changed step outcomes. Each change is classed as:
   - `breaking`: it touches a path in the adapter's declared `READ_PATHS` for that provider, moves a marker, or turns an `ok` step into anything else;
   - `additive`: everything else, for example a new optional field the adapter does not read.
@@ -1027,10 +1030,10 @@ A provider release can rename a field, move a value or change a protocol (Grok 1
 
 - Each host names one `canary_session` per provider in `host.json`: a real, low-risk session on that host, chosen in the runbook.
   i. The watch (§23.5) or the operator sees a new version. Install it next to the current one; nothing is removed.
-  ii. Run the probe against the new binary. A `breaking` change stops here: hosts stay on the previous version until an adapter fix ships through the normal review tiers. An `additive` change may continue without a patch, with the gate reviewer's one-line note recorded in `--accept`. This matches §23.6: unknown fields are ignored.
+  ii. Run the probe against the new binary. A `breaking` change stops here: hosts stay on the previous version until an adapter fix ships through the normal review tiers. An `additive` change may continue without a patch, with the gate reviewer's one-line note recorded in `--accept`. This matches §23.6: unknown fields are ignored. The reviewed run's id and digest go into the canary record, `canary/<provider>.json`, together with the version and start time.
   iii. Point only the canary session at the new binary (a per-session `command` override), restarted with the §16.3 drain.
   iv. The canary passes after 3 real turns completed with no `failed` turn, no `incompatible` phase (§23.6) and no adapter exception in its log, within 24 hours. A failure, or no 3 turns within 24 hours, rolls the canary back. Rolling back means pointing its `command` at the previous binary and restarting with the drain. The operator then reports in the task chat.
-  v. On a pass, roll every session with the drain, then `legatus probe --accept`. The previous binary stays installed until the next successful roll.
+  v. On a pass, roll every session with the drain, then run `legatus probe --accept <canary run-id>`, which closes the canary record. A rollback also closes it, without accepting. The previous binary stays installed until the next successful roll.
 
 ### 23.5 Daily watch
 
@@ -1039,19 +1042,24 @@ A provider release can rename a field, move a value or change a protocol (Grok 1
 - **Two event kinds,** which can both be open:
   - `update_available`: latest differs from installed;
   - `unaccepted_install`: installed differs from accepted.
-- **Event key and lifetime.** There is at most one open event per (host, provider, kind). A DM is sent only when an event opens or its version changes, including a change back to an earlier version. For example, B then C then B sends three DMs, one per real change. The same state on later runs sends nothing. An event closes when its condition clears, and the closed record is pruned after 30 days.
+- **Occurrences, not one mutable record.**
+  - There is at most one open condition per (host, provider, kind). Each time a condition opens or changes version (B then C then B is three changes), the watch appends a new **occurrence** to `watch-state.json`.
+  - An occurrence records the sender (`watch_handle`), recipient (`watch_to`), body text and a `client_msg_id`, which is a random UUID4 generated once and persisted before any send. IDs are never derived from a counter, so a pruned history can never regenerate an old one.
+  - Occurrences are never overwritten. A pending B stays pending when C appears.
+  - Only `sent` occurrences of closed conditions are pruned, 30 days after closing. A pending occurrence is never pruned.
+  - The same state on later runs adds nothing.
 - **Exactly one visible DM.**
-  i. Before sending, persist the event in `watch-state.json` as `pending`. It records the body text and a `client_msg_id`: `uuid5(<fixed namespace>, host|provider|kind|version|recipient|occurrence)`, where `occurrence` increments each time the event opens or changes.
-  ii. Send the DM from the `watch_handle` session's client to `watch_to` with that `client_msg_id`, then mark the event `sent`.
-  iii. Every later run retries a `pending` event with the same id and the same body. The server returns the existing message for a repeated `client_msg_id` from the same sender (`duplicate: true`, `messaging.py`, checked for direct messages and group chats). So a crash after the board accepted the DM, but before the host recorded it, still gives one visible DM.
-  iv. A change of `watch_to` is a new recipient, so it gets a new id.
+  i. The occurrence is written with fsync, then the file is renamed into place, before the send.
+  ii. Pending occurrences are sent oldest first, each with its own stored sender, recipient, body and `client_msg_id`, and each is marked `sent` on success.
+  iii. Every later run retries each pending occurrence unchanged. The server returns the existing message for a repeated `client_msg_id` from the same sender (`duplicate: true`, `messaging.py`, checked for direct messages and group chats). So a crash after the board accepted a DM, but before the host recorded it, still gives one visible DM, and a backlog of B then C delivers both, once each.
 - **A failed `latest_cmd`** changes no event and sends nothing. Pending events stay eligible for the next run, and the failure is logged locally.
 
 ### 23.6 Refuse, don't guess
 
 - An incompatible provider puts the session in phase `incompatible` with a stable `last_error` and a `doctor` FAIL. It does **not** enter the retry loop.
-  - The session stays stopped until the provider's fingerprint changes: the resolved `command[0]` path, its size and modification time, and the installed version.
-  - Legatus rechecks the fingerprint every 10 minutes and on `legatus restart`.
+  - The session stays stopped until the provider's fingerprint changes, or until the operator runs `legatus restart <session>`, which authorizes exactly one fresh handshake.
+  - **Fingerprint:** the resolved `command[0]`, plus every later `command` argument that names an existing file (for example `cli.js` in `node cli.js`). For each one it uses the path, size, modification time and SHA-256, together with the `version_cmd` output. Replacing only the script changes it.
+  - Legatus rechecks the fingerprint every 10 minutes. An unchanged fingerprint makes no restart attempt.
   - Today an ACP protocol mismatch raises `TransportError("unsupported_protocol")`, which retries. This changes to `incompatible`.
 - **ACP:** an `initialize` reply with a `protocolVersion` other than 1 gives `unsupported_protocol:<N>`, with the `doctor` text "provider speaks ACP protocol N; Legatus supports 1".
 - **Codex:** the adapter requires these fields:
@@ -1069,18 +1077,23 @@ A provider release can rename a field, move a value or change a protocol (Grok 1
   - `version_cmd` with a banner, a prerelease, build metadata, empty output, a non-zero exit and a timeout;
   - `node cli.js` without `version_cmd` gives `unknown` and a `doctor` WARN.
 - **`status` and `doctor`:** the `VERSION` column, and a WARN on a mismatch, on no accepted version and on `unknown`.
-- **Probe redaction:** a distinctive sentinel placed in a key, a value, a method name and an error message, on a successful run and on an interrupted run, appears in no run file, diff, log line or leftover directory.
+- **Probe redaction:** a distinctive sentinel placed in a key, a value, a method name and an error message, on a successful run and on an interrupted run, appears in no probe-owned output: run files, snapshots, the pointer, diffs, log lines, the probe command's own stdout and stderr, and leftover directories. The provider's own thread history is outside this check (§23.3). `--show-unknown` with stdout or stderr redirected exits 4, and the sentinel appears in neither capture.
 - **Probe markers:** moving `M_QUERY` to another field gives a `breaking` diff.
 - **Probe shapes:** canonical shapes for an int versus a float, a mixed list, missing versus null, and key order. The same input twice gives byte-identical files.
 - **Probe completeness:**
   - an `unsupported` step from capabilities versus a `failed` or `timeout` required step;
   - an incomplete run exits 3;
   - `--accept` refuses an incomplete run or a version mismatch;
-  - an interrupted repeat run leaves `accepted.json` unchanged;
+  - an interrupted repeat run leaves the pointer and its snapshot unchanged;
+  - acceptance interrupted between the snapshot write and the pointer rename leaves readers on the whole old pair;
+  - a later complete run of the same version cannot be accepted while the canary record names another run;
   - a first run exits 2 and bootstraps with `--accept`.
 - **Watch:**
   - one DM per event opening or version change, B then C then B, and no DM on an unchanged state;
   - a crash between the send and the `sent` record, then a retry with the same `client_msg_id`, gives one message on a test server;
   - two overlapping runs give one DM;
-  - a failing `latest_cmd` sends nothing and keeps a pending event eligible.
-- **Refusal:** ACP protocol 2, each missing Codex field, and an SDK major mismatch each end in `incompatible` with the stable `last_error`. There are zero restart attempts over a simulated hour, and a changed fingerprint clears the refusal.
+  - a failing `latest_cmd` sends nothing and keeps a pending occurrence eligible;
+  - board offline with B, then C, then delivery restored: B and C each appear once, in order;
+  - B closes, is pruned after 30 days and reopens: one new DM with a new id.
+- **Canary,** with a simulated clock: a pass after 3 clean turns; a failed turn rolls back; no 3 turns within 24 hours rolls back. Both rollbacks close the record without accepting.
+- **Refusal:** ACP protocol 2, each missing Codex field, and an SDK major mismatch each end in `incompatible` with the stable `last_error`. There are zero restart attempts over a simulated hour, and a changed fingerprint clears the refusal. Replacing only the script of `node cli.js` clears it, and so does one `legatus restart`. An unchanged incompatible provider makes no automatic restart attempts.
