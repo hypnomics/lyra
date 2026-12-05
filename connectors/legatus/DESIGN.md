@@ -957,61 +957,130 @@ iv. **If a first `account` report moves a handle:** Legatus stops its `account` 
 
 ## 23. Provider versions (Owner #9887)
 
-A provider release can rename a field, move a value or change a protocol (Grok 1.0.104 sends its search query only on the completed update, #9880). §21 (compaction, Task #126) and §22 (Claude Code, Task #144) are kept in their own tasks.
+A provider release can rename a field, move a value or change a protocol (Grok 1.0.104 sends its search query only on the completed update, #9880). §21 (compaction, Task #126) and §22 (Claude Code, Task #144) are kept in their own tasks. Revision 2 answers John's contract review (#9924).
 
 ### 23.1 Record and show
 
-- At every child start, Legatus records `provider_version` and `protocol` in `status.json`:
-  - ACP: `agentInfo.version` from the `initialize` reply when present, otherwise the first version-like token of `<command[0]> --version`; `protocol` is the negotiated `protocolVersion`;
-  - Codex: `codex --version`, as §12 already does, with `protocol` set to `app-server`;
-  - SDK providers (§22): the installed package version.
-  A version is `[0-9A-Za-z.+-]{1,40}`; anything else is recorded as `unknown`.
-- `legatus status` gains a `VERSION` column. `doctor` prints each provider's installed version and its accepted version (§23.3), with a WARN when they differ.
-- Showing the version on the board is a later server task. This section is connector only.
+- **Source per provider.** At every child start, Legatus records the installed version from the first source that applies:
+  - ACP (agy, Grok): `agentInfo.version` in the `initialize` reply, when present;
+  - Codex: the version in `initialize.userAgent` (already parsed by §12, `/x.y.z...`);
+  - SDK providers (§22): the installed package's metadata version;
+  - otherwise the provider entry's `version_cmd`, an argv run without a shell, with a 10 s timeout, the session's environment and the workspace as cwd. Only the matched token is kept; the rest of the output is discarded.
+- **Default `version_cmd`** is `[command[0], "--version"]`. When `command[0]` is an interpreter or launcher (`node`, `bun`, `deno`, `npx`, `python`, `python3`, `py`, `uv`, `uvx`), there is no default: without an explicit `version_cmd` the version is `unknown` and `doctor` warns, so `node cli.js` never reports Node's version.
+- **Parsing.** The first match of `\d+\.\d+(\.\d+)?([-+][0-9A-Za-z.+-]*)?` in the first 4 KB of standard output. For example:
+  - `agy 1.5.25` gives `1.5.25`;
+  - `codex-cli 0.171.0-alpha.13.2` gives `0.171.0-alpha.13.2`;
+  - `grok 1.0.104 (build 3f2a)` gives `1.0.104`;
+  - `Welcome back!`, empty output, a timeout or a non-zero exit gives `unknown`.
+- **`status.json`** gains `provider_version`, `version_source` (`agentInfo`, `userAgent`, `package`, `version_cmd` or `unknown`) and `protocol`. `protocol` is the negotiated ACP `protocolVersion`, `app-server` for Codex, or the SDK's protocol value (§22).
+- **Showing it.** `legatus status` gains a `VERSION` column. `doctor` prints each provider's installed and accepted versions (§23.2), with a WARN when they differ, when none is accepted, or when the installed version is `unknown`. Showing the version on the board is a later server task.
 
-### 23.2 No silent upgrades
+### 23.2 Accepted version: no silent upgrades
 
-- Each provider entry may set `"version"`, the accepted version. A different installed version still runs, but `doctor` warns and the watch (§23.5) reports it.
-- Hosts turn off provider auto-update where the CLI allows it. The runbook records the switch per provider; where there is none, the watch catches the change.
+- The accepted state is `versions/<provider>.json` in the Legatus state directory: `{"accepted": <version>, "baseline": <path>, "accepted_at": <utc>, "note": <text>}`. Only `legatus probe --accept` (§23.3) writes it, atomically (write a temporary file, then rename).
+- **No accepted version** (a new host or provider): sessions run, `doctor` warns "no accepted version: run legatus probe <provider>", and the first probe bootstraps it (§23.3).
+- **Installed differs from accepted:** sessions still run unless §23.6 refuses. `doctor` warns, and the watch raises an `unaccepted_install` event (§23.5).
+- Hosts turn off provider auto-update where the CLI allows it. The runbook records the switch per provider. Where there is none, the watch catches the change.
 
 ### 23.3 `legatus probe <provider>`
 
-- It starts an isolated child: its own state directory and a scratch workspace, the provider's existing sign-in, never a live session. It runs a fixed script with synthetic text only:
-  - handshake;
-  - one short prompt and reply;
-  - an interrupt and a follow-up;
-  - the model and effort list and one switch;
-  - compaction, where the provider supports it;
-  - a web search for "lyra probe weather paris";
-  - a fetch of `https://example.com/probe`;
+- **Isolation.** The probe starts its own child with a new Legatus state directory and a scratch workspace under `probes/tmp/<run-id>/` (mode 0700). It never loads or resumes a live session id.
+  - **Shared sign-in:** it uses the provider's existing sign-in in place (`profile_dir` or `CODEX_HOME`) and never copies credential files. A copy could rotate a refresh token and log out the live sessions. The only state it may leave in the provider's own history is its own new session or thread.
+  - **Cleanup:** `probes/tmp/<run-id>/` is deleted in `finally:`, and leftovers from a crash are deleted when the next probe starts.
+- **Script.** The probe runs fixed steps with synthetic inputs only. Steps marked required must succeed; the rest run when the provider supports them:
+  - handshake (required);
+  - one short prompt and its reply (required);
+  - interrupt, then a follow-up (required);
+  - the model and effort list (required);
+  - one model or effort switch;
+  - compaction;
+  - a web search;
+  - a fetch;
   - one permission request per sender tier.
-- It saves the packet shapes only: for each method or update kind, the JSON paths with their types (`str`, `int`, `bool`, `list`, `dict` or `null`), plus the path where each synthetic marker appeared. Values are never saved.
-- The result goes to `probes/<provider>/<version>.json` under the Legatus state directory, and the command prints a diff against the accepted shapes: added and removed paths, type changes, and moved markers. `--accept` makes the run the new baseline.
+- **Markers.** Each synthetic input carries a fixed label:
+  - `M_PROMPT`: `lyra-probe-prompt-7f3a`;
+  - `M_QUERY`: `lyra probe weather paris`;
+  - `M_URL`: `https://example.com/probe`.
+- **Step outcomes.**
+  - Each step ends `ok`, `unsupported`, `failed`, `timeout` or `skipped`. `skipped` means an earlier step it depends on did not succeed.
+  - `unsupported` comes only from the provider's declared capabilities (ACP `agentCapabilities`, the Codex method list, or a static per-provider table), never from a failure. For example, agy has no fetch tool (#9880).
+  - A run is `complete` only when every required step is `ok` and every other step is `ok` or `unsupported`.
+- **What is stored: an allow-list shape, never data.** One builder turns packets into shapes, and it is the only path to disk. It runs before anything is written: the run file, the diff, the probe's own log lines, and partial results on failure or interrupt.
+  - **Names:** method names, update kinds and object keys are stored literally only when they are in the adapter's per-provider vocabulary (`PROBE_NAMES`, shipped in code: for example `session/update`, `tool_call_update`, `rawInput`, `query`, `x.ai/tool`). Any other name becomes `?`, and the run counts the unknown names per path. `legatus probe --show-unknown` prints those names on the local terminal only; it never writes them to a file or a log.
+  - **Data-keyed maps:** maps keyed by data (environment maps, header maps, per-file maps) are listed in `PROBE_NAMES` as wildcard maps, and their keys become `*`.
+  - **Lists:** list positions become `[]`. All elements merge into one entry with the sorted set of their types, for example `list<int|str>`.
+  - **Values:** never stored. Only the type is kept: `str`, `int`, `float` (any JSON number with a fraction or an exponent), `bool`, `null`, `list` or `dict`. A key present with `null` is `null`; an absent key is simply absent.
+  - **Markers:** a string that equals or contains a marker records only `marker: <label>` at that path.
+  - **Errors:** stored as the JSON-RPC numeric code and a fixed class (`timeout`, `rpc_error`, `transport` or `refused`), never message text.
+  - **Child output:** the child's stdout and stderr are never written to disk. The probe's log lines carry only step names and outcomes.
+  - **Order:** paths are sorted, and type sets are sorted, so the same shapes always give byte-identical files.
+- **Runs and baseline.**
+  - Each run is saved as `probes/<provider>/runs/<version>-<utc>.json` with `complete` and its step outcomes; the last 10 runs are kept.
+  - The accepted baseline is a separate file, `probes/<provider>/accepted.json`.
+  - `--accept [<run>]` (default: the newest run) refuses a run that is not `complete` or whose version is not the installed one. A run interrupted by Ctrl+C or a crash is saved with `complete: false`, or not at all, so it can never replace the baseline or authorize a rollout.
+- **Diff and exit codes.** The probe compares a complete run with the baseline: added, removed and retyped paths, moved markers, changed unknown-name counts, and changed step outcomes. Each change is classed as:
+  - `breaking`: it touches a path in the adapter's declared `READ_PATHS` for that provider, moves a marker, or turns an `ok` step into anything else;
+  - `additive`: everything else, for example a new optional field the adapter does not read.
+  The exit code is `0` for complete with no change, `1` for changes (with the class), `2` for no baseline (first run: every path is listed as added, and `--accept` bootstraps it), and `3` for an incomplete run.
 
 ### 23.4 Upgrading: canary, then roll
 
-i. The watch or the operator sees a new version.
-ii. Install it next to the current one and point the probe at it.
-iii. An empty diff means: roll to every session with the §16.3 stop drain, then accept the baseline. A non-empty diff means: an adapter fix through the normal review tiers first, with hosts staying on the previous version meanwhile.
-iv. Rollback means pointing the provider command back at the previous binary and restarting with the drain.
+- Each host names one `canary_session` per provider in `host.json`: a real, low-risk session on that host, chosen in the runbook.
+  i. The watch (§23.5) or the operator sees a new version. Install it next to the current one; nothing is removed.
+  ii. Run the probe against the new binary. A `breaking` change stops here: hosts stay on the previous version until an adapter fix ships through the normal review tiers. An `additive` change may continue without a patch, with the gate reviewer's one-line note recorded in `--accept`. This matches §23.6: unknown fields are ignored.
+  iii. Point only the canary session at the new binary (a per-session `command` override), restarted with the §16.3 drain.
+  iv. The canary passes after 3 real turns completed with no `failed` turn, no `incompatible` phase (§23.6) and no adapter exception in its log, within 24 hours. A failure, or no 3 turns within 24 hours, rolls the canary back. Rolling back means pointing its `command` at the previous binary and restarting with the drain. The operator then reports in the task chat.
+  v. On a pass, roll every session with the drain, then `legatus probe --accept`. The previous binary stays installed until the next successful roll.
 
 ### 23.5 Daily watch
 
-- `legatus watch` runs once a day from the host scheduler: launchd, a systemd timer or Task Scheduler.
-- Per provider, `latest_cmd`, an argv run without a shell, prints the latest available version.
-- When latest differs from installed, it sends one direct message from the host's `watch_handle` session to `watch_to` (for example the host operator), once per new version. Equal versions or a failed `latest_cmd` send nothing; a failure is logged locally.
+- **Scheduling.** `legatus watch` runs once a day from the host scheduler: launchd, a systemd timer or Task Scheduler. It takes an exclusive lock on `watch.lock`. A second overlapping run exits 0 with a local log line.
+- **Latest version.** Per provider, `latest_cmd`, an argv run without a shell and parsed like §23.1, prints the latest available version.
+- **Two event kinds,** which can both be open:
+  - `update_available`: latest differs from installed;
+  - `unaccepted_install`: installed differs from accepted.
+- **Event key and lifetime.** There is at most one open event per (host, provider, kind). A DM is sent only when an event opens or its version changes, including a change back to an earlier version. For example, B then C then B sends three DMs, one per real change. The same state on later runs sends nothing. An event closes when its condition clears, and the closed record is pruned after 30 days.
+- **Exactly one visible DM.**
+  i. Before sending, persist the event in `watch-state.json` as `pending`. It records the body text and a `client_msg_id`: `uuid5(<fixed namespace>, host|provider|kind|version|recipient|occurrence)`, where `occurrence` increments each time the event opens or changes.
+  ii. Send the DM from the `watch_handle` session's client to `watch_to` with that `client_msg_id`, then mark the event `sent`.
+  iii. Every later run retries a `pending` event with the same id and the same body. The server returns the existing message for a repeated `client_msg_id` from the same sender (`duplicate: true`, `messaging.py`, checked for direct messages and group chats). So a crash after the board accepted the DM, but before the host recorded it, still gives one visible DM.
+  iv. A change of `watch_to` is a new recipient, so it gets a new id.
+- **A failed `latest_cmd`** changes no event and sends nothing. Pending events stay eligible for the next run, and the failure is logged locally.
 
 ### 23.6 Refuse, don't guess
 
-- ACP: an `initialize` reply with a `protocolVersion` other than 1 stops the session. `doctor` fails with "provider speaks ACP protocol N; Legatus supports 1".
-- Codex: if `initialize` or `model/list` lacks a field the adapter requires, the session stops with a `doctor` FAIL naming the field.
-- SDK: a package major version other than the accepted one stops the session.
-- Elsewhere, unknown fields are ignored, and missing optional fields fall back to generic labels (§17.9). Nothing is ever leaked.
+- An incompatible provider puts the session in phase `incompatible` with a stable `last_error` and a `doctor` FAIL. It does **not** enter the retry loop.
+  - The session stays stopped until the provider's fingerprint changes: the resolved `command[0]` path, its size and modification time, and the installed version.
+  - Legatus rechecks the fingerprint every 10 minutes and on `legatus restart`.
+  - Today an ACP protocol mismatch raises `TransportError("unsupported_protocol")`, which retries. This changes to `incompatible`.
+- **ACP:** an `initialize` reply with a `protocolVersion` other than 1 gives `unsupported_protocol:<N>`, with the `doctor` text "provider speaks ACP protocol N; Legatus supports 1".
+- **Codex:** the adapter requires these fields:
+  - `thread.id` (str) in the `thread/start` and `thread/resume` replies;
+  - `turn.id` (str) in the `turn/start` reply;
+  - `data` (list) in the `model/list` reply.
+  A missing or mistyped field gives `codex_field:<path>`. A missing `userAgent` only makes the version `unknown`.
+- **SDK (§22):** the adapter declares `SDK_SUPPORTED_MAJOR` in code. A different installed major version gives `sdk_major:<N>` whether or not a version is accepted.
+- **Everything else:** unknown fields are ignored, and missing optional fields fall back to generic labels (§17.9). Nothing is ever leaked.
 
 ### 23.7 Tests
 
-- Version parsing: `agentInfo`, `--version` output variants, and garbage giving `unknown`.
-- The `status` column, and the `doctor` WARN on a mismatch.
-- Probe: a synthetic secret marker never appears in the saved file; marker paths are found; the diff output is right on added, removed and retyped paths.
-- Watch: one message per new version, nothing on equal versions, and nothing (only a local log line) on a failing `latest_cmd`.
-- Refusal: ACP protocol 2 stops the session with the `doctor` message.
+- **Version source and parsing:**
+  - the `agentInfo`, `userAgent` and package sources;
+  - `version_cmd` with a banner, a prerelease, build metadata, empty output, a non-zero exit and a timeout;
+  - `node cli.js` without `version_cmd` gives `unknown` and a `doctor` WARN.
+- **`status` and `doctor`:** the `VERSION` column, and a WARN on a mismatch, on no accepted version and on `unknown`.
+- **Probe redaction:** a distinctive sentinel placed in a key, a value, a method name and an error message, on a successful run and on an interrupted run, appears in no run file, diff, log line or leftover directory.
+- **Probe markers:** moving `M_QUERY` to another field gives a `breaking` diff.
+- **Probe shapes:** canonical shapes for an int versus a float, a mixed list, missing versus null, and key order. The same input twice gives byte-identical files.
+- **Probe completeness:**
+  - an `unsupported` step from capabilities versus a `failed` or `timeout` required step;
+  - an incomplete run exits 3;
+  - `--accept` refuses an incomplete run or a version mismatch;
+  - an interrupted repeat run leaves `accepted.json` unchanged;
+  - a first run exits 2 and bootstraps with `--accept`.
+- **Watch:**
+  - one DM per event opening or version change, B then C then B, and no DM on an unchanged state;
+  - a crash between the send and the `sent` record, then a retry with the same `client_msg_id`, gives one message on a test server;
+  - two overlapping runs give one DM;
+  - a failing `latest_cmd` sends nothing and keeps a pending event eligible.
+- **Refusal:** ACP protocol 2, each missing Codex field, and an SDK major mismatch each end in `incompatible` with the stable `last_error`. There are zero restart attempts over a simulated hour, and a changed fingerprint clears the refusal.
