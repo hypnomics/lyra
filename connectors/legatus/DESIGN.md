@@ -831,11 +831,16 @@ The Owner chose to show what a web search looked for and which site a fetch read
 #### 17.9.2 Where the values come from
 
 - **Query.** The first of these that is a non-empty string, taken from the step's start or a later update of the same call:
-  - Codex: `webSearch.query` (`codex.py` maps `webSearch` to kind `search`, no longer `fetch`);
+  - Codex (probe Freud #9969, `codex.exe` 0.171.0-alpha.13.2): one `webSearch` item covers both a search and an opened page, so the kind is settled only by `item/completed`:
+    - on `item/started`, `action` is null and `item.query` does not reliably hold the query, so the step shows the generic "Searched the web", and `item.query` from `item/started` is never used;
+    - on `item/completed` with `action.type == "search"`, the kind is `search` and the query is `action.query`, falling back to `item.query` only for this action type;
+    - on `item/completed` with `action.type == "openPage"`, the kind becomes `fetch` and the domain comes from `action.url` (§17.9.2 Domain). `item.query`, which then holds the URL, is never used as search text;
+    - any other `action.type`, or a missing `action`, keeps the generic label;
+    - `results`, `action.queries` and timing fields are never read;
   - agy (`search_web`, probe Serg #9880): `rawInput.query` on the `tool_call` and the completed update. The title (`"<query>" on Web`) is not used;
   - Grok (backend `WebSearch`, #9880): `rawOutput.action.query` on the completed `tool_call_update`, read only when all three hold: the update's `toolCallId` matches a call that this turn opened with `kind: "search"` and `rawInput.variant == "WebSearch"`; the update is that call's completion; and `rawOutput.action.type == "search"`. Output of any other call, including a sibling call in the same turn, is never read. It is absent from `rawInput` and the title ("Web search:"), so the bullet reads "Searched the web" while active and gains the query on completion. No other `rawOutput` field is read: `action.sources`, fetched content and status stay on the host;
   - any other ACP provider: `rawInput.query`, then `rawInput.q`, then `rawInput.search_query`.
-- **Domain.** From `rawInput.url`: Grok `web_fetch` carries it on the opening `tool_call` and on the pre-permission update (#9880); agy exposes no fetch tool. For Codex, a fetch URL in the item. The step is a `fetch` when the ACP `kind` is `fetch` or `_meta["x.ai/tool"].kind` is `web_fetch`. A fetch title (Grok's "Fetch: <url>", or `web_fetch`) is never used as text, and `rawOutput` of a fetch is never read. The host is shown only when every check below passes. Any failure, or any doubt, gives the generic label "Fetched a page":
+- **Domain.** From `rawInput.url`: Grok `web_fetch` carries it on the opening `tool_call` and on the pre-permission update (#9880); agy exposes no fetch tool. For Codex, `action.url` of a completed `openPage` action. The step is a `fetch` when the ACP `kind` is `fetch` or `_meta["x.ai/tool"].kind` is `web_fetch`. A fetch title (Grok's "Fetch: <url>", or `web_fetch`) is never used as text, and `rawOutput` of a fetch is never read. The host is shown only when every check below passes. Any failure, or any doubt, gives the generic label "Fetched a page":
   - **Scheme:** `http` or `https` only.
   - **Strict authority:** the raw authority, before any parsing, has no user info (no `@`), no `%`, no `\`, and no whitespace or control characters. The host is either LDH labels (each 1 to 63 characters, 253 in total) or Unicode labels that `idna` encodes. An optional port is 1 to 5 digits and is dropped.
   - **Normalisation:** lowercase, IDNA to ASCII, and drop one trailing dot. The display stays in ASCII (`xn--` form), so look-alike characters never show.
@@ -864,7 +869,8 @@ Coding starts from the §17.9.2 field list. An unknown field shape fails safe to
 
 #### 17.9.5 Tests
 
-- Codex `webSearch`, agy `rawInput.query`, and Grok `rawOutput.action.query` arriving only on the completed update: the query is shown to an owner and a teammate, both tagged and untagged. Grok's `action.sources` and any fetch `rawOutput` never appear in any field.
+- Codex: `item/started` shows "Searched the web" whatever `item.query` holds. `item/completed` with a `search` action shows `action.query`. An `openPage` action becomes a `fetch` showing the domain from `action.url`, and its `item.query` (the URL) never appears as search text. `results` never appears in any field.
+- Codex `webSearch` with a search action, agy `rawInput.query`, and Grok `rawOutput.action.query` arriving only on the completed update: the query is shown to an owner and a teammate, both tagged and untagged. Grok's `action.sources` and any fetch `rawOutput` never appear in any field.
 - Grok `web_fetch` with no ACP `kind` on the opening call is still a `fetch`, and its "Fetch: <url>" title never appears.
 - Grok's "Web search:" title with no query gives "Searched the web", never a dangling colon.
 - A query carrying a synthetic token, `user@host`, an IPv6 address, or a URL is redacted, and a query with no words left falls back.
