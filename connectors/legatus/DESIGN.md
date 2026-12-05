@@ -826,24 +826,37 @@ The Owner chose to show what a web search looked for and which site a fetch read
 - The text is capped at 80 characters. The cap applies to the display copy only; the cache keeps the full validated value (§17.8 late-value rule).
 - A provider title that ends with a colon once trimmed (Grok's "Web search:"), or that is only the tool's name, is never used as the text.
 - §17.5 collapsing still applies: two searches merge only when their tag, text and state are equal.
+- **Bullets only, never the header (Rick #9963).** The query and the domain appear only in the message's progress bullets. When the active step is a `search` or a `fetch`, the §17.8.3 header (`progress.summary`) is "Searching the web" or "Fetching a page" for every turn, owner, teammate and guest alike. The Board and Projects views reuse `progress.summary` from member turns on tasks shared with guests (`projects.py`, current work).
 
 #### 17.9.2 Where the values come from
 
 - **Query.** The first of these that is a non-empty string, taken from the step's start or a later update of the same call:
   - Codex: `webSearch.query` (`codex.py` maps `webSearch` to kind `search`, no longer `fetch`);
   - agy (`search_web`, probe Serg #9880): `rawInput.query` on the `tool_call` and the completed update. The title (`"<query>" on Web`) is not used;
-  - Grok (backend `WebSearch`, #9880): `rawOutput.action.query` on the completed `tool_call_update`, read only when `rawOutput.action.type == "search"`. It is absent from `rawInput` and the title ("Web search:"), so the bullet reads "Searched the web" while active and gains the query on completion. No other `rawOutput` field is read: `action.sources`, fetched content and status stay on the host;
+  - Grok (backend `WebSearch`, #9880): `rawOutput.action.query` on the completed `tool_call_update`, read only when all three hold: the update's `toolCallId` matches a call that this turn opened with `kind: "search"` and `rawInput.variant == "WebSearch"`; the update is that call's completion; and `rawOutput.action.type == "search"`. Output of any other call, including a sibling call in the same turn, is never read. It is absent from `rawInput` and the title ("Web search:"), so the bullet reads "Searched the web" while active and gains the query on completion. No other `rawOutput` field is read: `action.sources`, fetched content and status stay on the host;
   - any other ACP provider: `rawInput.query`, then `rawInput.q`, then `rawInput.search_query`.
-- **Domain.** From `rawInput.url`: Grok `web_fetch` carries it on the opening `tool_call` and on the pre-permission update (#9880); agy exposes no fetch tool. For Codex, a fetch URL in the item. The step is a `fetch` when the ACP `kind` is `fetch` or `_meta["x.ai/tool"].kind` is `web_fetch`. A fetch title (Grok's "Fetch: <url>", or `web_fetch`) is never used as text, and `rawOutput` of a fetch is never read. Parse the URL with `urllib.parse.urlsplit`, then:
-  - keep only the host: drop the scheme, user info, port, path, query and fragment;
-  - lowercase it, convert it to ASCII with `idna`, and drop a trailing dot;
-  - show nothing (the generic label) for an IP literal, `localhost`, a single-label name, `.local`, `.internal`, `.lan` or `.home.arpa` names, or this machine's own host names.
+- **Domain.** From `rawInput.url`: Grok `web_fetch` carries it on the opening `tool_call` and on the pre-permission update (#9880); agy exposes no fetch tool. For Codex, a fetch URL in the item. The step is a `fetch` when the ACP `kind` is `fetch` or `_meta["x.ai/tool"].kind` is `web_fetch`. A fetch title (Grok's "Fetch: <url>", or `web_fetch`) is never used as text, and `rawOutput` of a fetch is never read. The host is shown only when every check below passes. Any failure, or any doubt, gives the generic label "Fetched a page":
+  - **Scheme:** `http` or `https` only.
+  - **Strict authority:** the raw authority, before any parsing, has no user info (no `@`), no `%`, no `\\`, and no whitespace or control characters. The host is either LDH labels (each 1 to 63 characters, 253 in total) or Unicode labels that `idna` encodes. An optional port is 1 to 5 digits and is dropped.
+  - **Normalisation:** lowercase, IDNA to ASCII, and drop one trailing dot. The display stays in ASCII (`xn--` form), so look-alike characters never show.
+  - **No address forms:** an IPv6 literal, or any label that is all digits or starts with `0x` (for example `127.1`, `2130706433`, `0x7f000001`), fails.
+  - **Registrable under a public suffix:** the name must have a registrable domain under the vendored Public Suffix List, both the ICANN and PRIVATE sections. The list is pinned in `legatuslib/data/public_suffix_list.dat` with a `SOURCE.txt` giving the URL, date and SHA-256, and updating it is a normal Tier 1 change. A name under no listed suffix fails, so `localhost`, single-label names, and `.local`, `.internal`, `.lan`, `.home.arpa` or `.corp` names never show.
+  - **What is shown:** only the registrable domain (eTLD+1). For example, `docs.python.org` shows `python.org`, and `user.github.io` stays `user.github.io` (a PRIVATE suffix). Subdomains can name internal systems, so they are never shown.
+  - **Local identities and turn secrets:** the domain fails if any of its labels equals, or contains, one of this machine's host names, the account user name, or a value that the turn's §17.8.1 sanitizer has identified as a secret.
 
 #### 17.9.3 Redaction
 
-- **Query:** the turn's §17.8.1 sanitizer, with no clip, before the value reaches any cache, then the §17.3 purpose-filter checks except the "token starting with `-`" rule. A query that loses all its words falls back to the generic label. A value identified later in the turn is removed at emission.
-- **Domain:** shown only after §17.9.2 parsing. The §17.8.1 rule that redacts URLs and host names still applies to every other field, including the query.
+- **Query, step 1: credential scan (Rick #9963).** Every query, from every source, is scanned before its first emission and before any cache. On any hit, the whole query is withheld and the step shows "Searched the web". Only a `withheld` flag is cached, never the text. The installed §17.8.1 sanitizer missed these cases, so the scan matches, case-insensitively:
+  - assignments: `password`, `passwd`, `pwd`, `secret`, `token`, `api key`, `access key`, `client secret`, `auth`, `authorization`, `cookie` or `session`, followed by `:` or `=` and a value;
+  - `Bearer` or `Basic` followed by a credential-like value of 8 or more characters;
+  - flags: `-`/`--` `token`, `password`, `passwd`, `pass`, `secret`, `api-key`, `apikey`, `access-key` or `auth`, followed by a value;
+  - known credential shapes: `sk-`, `sk_live_`, `ghp_`, `gho_`, `github_pat_`, `xox?-`, `AKIA` plus 16 characters, `AIza` plus 35 characters, a three-part JWT (`eyJ...`), and `-----BEGIN`;
+  - any run of 24 or more characters from `[A-Za-z0-9_+/=-]` that mixes letters and digits, with Shannon entropy of at least 3.5 bits per character;
+  - any value that the turn's sanitizer already knows as a secret.
+- **Query, step 2: the existing rules.** A query that passes the scan then goes through the turn's §17.8.1 sanitizer, with no clip, before the value reaches any cache. Then come the §17.3 purpose-filter checks, except the "token starting with `-`" rule, which the step-1 flag rule replaces for credentials. A query that loses all its words falls back to the generic label. A value identified later in the turn is removed at emission.
+- **Domain:** shown only after the §17.9.2 checks pass. The §17.8.1 rule that redacts URLs and host names still applies to every other field, including the query.
 - **Guests:** no query and no domain anywhere, on packets or on replay.
+- **Headers:** never carry a query or a domain, for any turn (§17.9.1).
 
 #### 17.9.4 Probe
 
@@ -855,8 +868,12 @@ Coding starts from the §17.9.2 field list. An unknown field shape fails safe to
 - Grok `web_fetch` with no ACP `kind` on the opening call is still a `fetch`, and its "Fetch: <url>" title never appears.
 - Grok's "Web search:" title with no query gives "Searched the web", never a dangling colon.
 - A query carrying a synthetic token, `user@host`, an IPv6 address, or a URL is redacted, and a query with no words left falls back.
+- **Credential scan:** a query containing `password=hunter2x`, `Bearer abcdefgh12345678`, `--token abc123`, `ghp_` plus 36 characters, a JWT, or a 32-character random string is withheld whole. "Searched the web" is shown, and the sentinel appears in no packet, cache, replay or log line.
+- **Grok matching:** a completed update whose `toolCallId` matches no opened `WebSearch` call, or matches a non-search call, shows no query. A sibling call's `rawOutput` (including `action.sources`) appears in no field.
+- **Header:** with a `search` or `fetch` step active, `progress.summary` is "Searching the web" or "Fetching a page". In an Owner-started turn on a guest-shared task, running alongside guest-started turns, no query or domain reaches `progress.summary` on any packet, untagged retry or replay. The Board and Projects current-work views of that task show none either.
 - A query of more than 80 characters is cached whole and displayed clipped; a value identified later is absent at emission.
-- A fetch of `https://user:pw@sub.example.com:8443/a?b#c` shows `sub.example.com`. An IP literal, `localhost`, a single-label host or `printer.local` shows "Fetched a page".
+- **Domains shown:** `https://docs.python.org:8443/3/?q#f` shows `python.org`; `https://user.github.io/x` shows `user.github.io`; `https://www.bbc.co.uk/` shows `bbc.co.uk`; and an IDN host shows its `xn--` form.
+- **"Fetched a page" instead:** `https://user:pw@example.com/`, `http://127.1/`, `http://2130706433/`, `http://0x7f000001/`, `http://[::1]/`, `http://example.com\\@evil.com/`, `http://ex%61mple.com/`, `ftp://example.com/`, `localhost`, a single-label host, `printer.local`, `jira.corp`, `nas.home.arpa`, and a domain containing this machine's host name or a known turn secret.
 - Guests get only "Searched the web" and "Fetched a page", on every intermediate packet and on replay, with tag support on, off and absent.
 - Two searches with different queries stay separate bullets; identical ones collapse with a count.
 
