@@ -954,3 +954,64 @@ iv. **If a first `account` report moves a handle:** Legatus stops its `account` 
   - **One visible reply, not one HTTP attempt (Rick #8659):** a transient outage never uses up the delivery retry budget and never ends in `reply_unconfirmed`. Every retry reuses the reply's original message id and idempotency key, so a reply the board committed whose response was lost is not posted twice.
   - **Credential versus reply errors:** a session-wide credential rejection (`401`, or a `403` for a revoked token) stops the session. A reply-specific `403 not_member` fails that one reply: it is recorded and reported, never retried forever, and the child is not restarted.
 - **Tests:** a board outage of 60 s keeps the same child PID and session id before and after, and check-ins resume; a turn finishing during the outage is delivered exactly once afterwards; an outage longer than the old retry budget still gives one visible reply; a board that commits the reply but loses the response gives one visible reply and one provider prompt; a `401` still stops the session; a reply-specific `403 not_member` neither restarts the child nor retries forever; an ACP crash still reopens the child.
+
+## 23. Provider versions (Owner #9887)
+
+A provider release can rename a field, move a value or change a protocol (Grok 1.0.104 sends its search query only on the completed update, #9880). §21 (compaction, Task #126) and §22 (Claude Code, Task #144) are kept in their own tasks.
+
+### 23.1 Record and show
+
+- At every child start, Legatus records `provider_version` and `protocol` in `status.json`:
+  - ACP: `agentInfo.version` from the `initialize` reply when present, otherwise the first version-like token of `<command[0]> --version`; `protocol` is the negotiated `protocolVersion`;
+  - Codex: `codex --version`, as §12 already does, with `protocol` set to `app-server`;
+  - SDK providers (§22): the installed package version.
+  A version is `[0-9A-Za-z.+-]{1,40}`; anything else is recorded as `unknown`.
+- `legatus status` gains a `VERSION` column. `doctor` prints each provider's installed version and its accepted version (§23.3), with a WARN when they differ.
+- Showing the version on the board is a later server task. This section is connector only.
+
+### 23.2 No silent upgrades
+
+- Each provider entry may set `"version"`, the accepted version. A different installed version still runs, but `doctor` warns and the watch (§23.5) reports it.
+- Hosts turn off provider auto-update where the CLI allows it. The runbook records the switch per provider; where there is none, the watch catches the change.
+
+### 23.3 `legatus probe <provider>`
+
+- It starts an isolated child: its own state directory and a scratch workspace, the provider's existing sign-in, never a live session. It runs a fixed script with synthetic text only:
+  - handshake;
+  - one short prompt and reply;
+  - an interrupt and a follow-up;
+  - the model and effort list and one switch;
+  - compaction, where the provider supports it;
+  - a web search for "lyra probe weather paris";
+  - a fetch of `https://example.com/probe`;
+  - one permission request per sender tier.
+- It saves the packet shapes only: for each method or update kind, the JSON paths with their types (`str`, `int`, `bool`, `list`, `dict` or `null`), plus the path where each synthetic marker appeared. Values are never saved.
+- The result goes to `probes/<provider>/<version>.json` under the Legatus state directory, and the command prints a diff against the accepted shapes: added and removed paths, type changes, and moved markers. `--accept` makes the run the new baseline.
+
+### 23.4 Upgrading: canary, then roll
+
+i. The watch or the operator sees a new version.
+ii. Install it next to the current one and point the probe at it.
+iii. An empty diff means: roll to every session with the §16.3 stop drain, then accept the baseline. A non-empty diff means: an adapter fix through the normal review tiers first, with hosts staying on the previous version meanwhile.
+iv. Rollback means pointing the provider command back at the previous binary and restarting with the drain.
+
+### 23.5 Daily watch
+
+- `legatus watch` runs once a day from the host scheduler: launchd, a systemd timer or Task Scheduler.
+- Per provider, `latest_cmd`, an argv run without a shell, prints the latest available version.
+- When latest differs from installed, it sends one direct message from the host's `watch_handle` session to `watch_to` (for example the host operator), once per new version. Equal versions or a failed `latest_cmd` send nothing; a failure is logged locally.
+
+### 23.6 Refuse, don't guess
+
+- ACP: an `initialize` reply with a `protocolVersion` other than 1 stops the session. `doctor` fails with "provider speaks ACP protocol N; Legatus supports 1".
+- Codex: if `initialize` or `model/list` lacks a field the adapter requires, the session stops with a `doctor` FAIL naming the field.
+- SDK: a package major version other than the accepted one stops the session.
+- Elsewhere, unknown fields are ignored, and missing optional fields fall back to generic labels (§17.9). Nothing is ever leaked.
+
+### 23.7 Tests
+
+- Version parsing: `agentInfo`, `--version` output variants, and garbage giving `unknown`.
+- The `status` column, and the `doctor` WARN on a mismatch.
+- Probe: a synthetic secret marker never appears in the saved file; marker paths are found; the diff output is right on added, removed and retyped paths.
+- Watch: one message per new version, nothing on equal versions, and nothing (only a local log line) on a failing `latest_cmd`.
+- Refusal: ACP protocol 2 stops the session with the `doctor` message.
