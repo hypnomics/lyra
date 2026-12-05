@@ -831,9 +831,10 @@ The Owner chose to show what a web search looked for and which site a fetch read
 
 - **Query.** The first of these that is a non-empty string, taken from the step's start or a later update of the same call:
   - Codex: `webSearch.query` (`codex.py` maps `webSearch` to kind `search`, no longer `fetch`);
-  - ACP (Grok, agy): `rawInput.query`, then `rawInput.q`, then `rawInput.search_query`, then the title with a known prefix removed ("Web search: ", "Searching the web for ");
-  - the probe in §17.9.4 confirms or corrects the field per provider before coding.
-- **Domain.** From `rawInput.url` (ACP), or a fetch URL in a Codex item. Parse with `urllib.parse.urlsplit`, then:
+  - agy (`search_web`, probe Serg #9880): `rawInput.query` on the `tool_call` and the completed update. The title (`"<query>" on Web`) is not used;
+  - Grok (backend `WebSearch`, #9880): `rawOutput.action.query` on the completed `tool_call_update`, read only when `rawOutput.action.type == "search"`. It is absent from `rawInput` and the title ("Web search:"), so the bullet reads "Searched the web" while active and gains the query on completion. No other `rawOutput` field is read: `action.sources`, fetched content and status stay on the host;
+  - any other ACP provider: `rawInput.query`, then `rawInput.q`, then `rawInput.search_query`.
+- **Domain.** From `rawInput.url`: Grok `web_fetch` carries it on the opening `tool_call` and on the pre-permission update (#9880); agy exposes no fetch tool. For Codex, a fetch URL in the item. The step is a `fetch` when the ACP `kind` is `fetch` or `_meta["x.ai/tool"].kind` is `web_fetch`. A fetch title (Grok's "Fetch: <url>", or `web_fetch`) is never used as text, and `rawOutput` of a fetch is never read. Parse the URL with `urllib.parse.urlsplit`, then:
   - keep only the host: drop the scheme, user info, port, path, query and fragment;
   - lowercase it, convert it to ASCII with `idna`, and drop a trailing dot;
   - show nothing (the generic label) for an IP literal, `localhost`, a single-label name, `.local`, `.internal`, `.lan` or `.home.arpa` names, or this machine's own host names.
@@ -850,7 +851,8 @@ Coding starts from the §17.9.2 field list. An unknown field shape fails safe to
 
 #### 17.9.5 Tests
 
-- Codex `webSearch` and an ACP `rawInput.query`: the query is shown to an owner and a teammate, both tagged and untagged.
+- Codex `webSearch`, agy `rawInput.query`, and Grok `rawOutput.action.query` arriving only on the completed update: the query is shown to an owner and a teammate, both tagged and untagged. Grok's `action.sources` and any fetch `rawOutput` never appear in any field.
+- Grok `web_fetch` with no ACP `kind` on the opening call is still a `fetch`, and its "Fetch: <url>" title never appears.
 - Grok's "Web search:" title with no query gives "Searched the web", never a dangling colon.
 - A query carrying a synthetic token, `user@host`, an IPv6 address, or a URL is redacted, and a query with no words left falls back.
 - A query of more than 80 characters is cached whole and displayed clipped; a value identified later is absent at emission.
