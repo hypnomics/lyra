@@ -844,9 +844,9 @@ The Owner chose to show what a web search looked for and which site a fetch read
 - **Domain:** shown only after §17.9.2 parsing. The §17.8.1 rule that redacts URLs and host names still applies to every other field, including the query.
 - **Guests:** no query and no domain anywhere, on packets or on replay.
 
-#### 17.9.4 Probe before coding
+#### 17.9.4 Probe
 
-Before the first commit, run one real search and one real fetch with synthetic text (for example "lyra probe weather paris" and `https://example.com/probe`) on each provider: Grok and agy on their Legatus hosts, Codex on Windows. Post only the field names and value types of the `tool_call` and `tool_call_update` packets (or the Codex item), plus which field held the synthetic query and URL. No real queries, no tokens, no host names.
+Coding starts from the §17.9.2 field list. An unknown field shape fails safe to the generic label. In parallel, and before the train is gated, run one real search and one real fetch with synthetic text (for example "lyra probe weather paris" and `https://example.com/probe`) on each provider: Grok and agy on their Legatus hosts, Codex on Windows. Post only the field names and value types of the `tool_call` and `tool_call_update` packets (or the Codex item), plus which field held the synthetic query and URL. No real queries, no tokens, no host names. If a provider uses a field missing from §17.9.2, add it to the list and to the tests in the same series. The host rollout check repeats one real search and one fetch per provider and confirms that the card shows the synthetic query and `example.com`.
 
 #### 17.9.5 Tests
 
