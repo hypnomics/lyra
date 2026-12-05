@@ -149,7 +149,7 @@ On the host William picks, with its owner's opt-in: `agy` installed and signed i
   - If a deny finds no `reject_once` option, the answer is `{outcome: {outcome: "cancelled"}}`. It never falls back to an allow option.
 - **Paths:**
   - Workspace roots and tool paths are compared after `os.path.realpath`, using `Path.relative_to` and never string prefixes, so sibling folders and symlinks can't escape.
-  - Non-path targets (shell commands, search queries, URLs) are never echoed. The bullet carries only the tool kind.
+  - Non-path targets (shell commands, search queries, URLs) are never echoed. The bullet carries only the tool kind. §17.9 makes an exception for `search` queries and `fetch` domains.
 - **Turn state:**
   - `agent_message_chunk` text accumulates per turn into `message.final` on `end_turn`. The buffer resets on `cancelled` and on `agent_exited`, so partial text never leaks into the next turn.
   - On interrupt, `session/cancel` gets a 10 s grace period. After that the child is terminated (SIGTERM, then SIGKILL after 5 s) and restarted with backoff.
@@ -251,7 +251,7 @@ Verified notification shapes (#9391): `turn/started` and `turn/completed` carry 
 - **Tool items** (`item.type`):
   - `commandExecution` → kind `execute`: pass raw command **locally only** into `worksteps.py` so owner/teammate turns get §17.8.1 sensitive-value extraction and §17.8.2 safe command labels + program tag pill, while guest turns stay coarse ("Ran a command", no tag). Never upload `command`, `cwd`, `aggregatedOutput` or `exitCode`.
   - `fileChange` → kind `edit`: workspace-relative target from the first `changes[].path` through `relative_target` (or `<outside workspace>` / coarse label). Diffs are never uploaded.
-  - `webSearch` → kind `fetch`: no query echoed.
+  - `webSearch` → kind `search`: the query is shown per §17.9; guests get "Searched the web".
   - `mcpToolCall`, `dynamicToolCall`, `collabAgentToolCall`, `imageGeneration` → kind `other`: no raw arguments or outputs echoed.
   - `reasoning`: if a summary/headline string is present, pass it through `ThoughtHeadline` (filtered, 80-char cap, omitted on guest turns); never upload raw reasoning text.
   - `plan`, `userMessage`, `contextCompaction` and other types: no bullet.
@@ -809,6 +809,54 @@ A finished step never becomes the header. Guests keep "Working".
   - the same recognised command gives "Ran git status" to the owner or a teammate, but "Ran a command" with no tag to a guest;
   - an unlisted program, or a look-alike subcommand word, gives "Ran a command";
   - each case is checked on every intermediate packet and on replay, not only the final snapshot.
+
+### 17.9 Search and fetch details (Task #145, Owner #9845)
+
+The Owner chose to show what a web search looked for and which site a fetch read. For `search` and `fetch` steps this replaces the §11 rule "non-path targets are never echoed" and the §12 rule "`webSearch`: no query echoed". Shell commands, MCP and other tool arguments, tool output and full URLs still never leave the host.
+
+#### 17.9.1 What is shown
+
+| Step | Owner and teammate turns | Guest turns |
+|---|---|---|
+| `search` with a usable query | tag `search`, text = the query; untagged: "Searched the web for <query>" | "Searched the web" |
+| `search` without one | tag `search`, text "Searched the web"; untagged: "Searched the web" | "Searched the web" |
+| `fetch` with a usable domain | tag `fetch`, text = the domain; untagged: "Fetched a page from <domain>" | "Fetched a page" |
+| `fetch` without one | tag `fetch`, text "Fetched a page"; untagged: "Fetched a page" | "Fetched a page" |
+
+- The text is capped at 80 characters. The cap applies to the display copy only; the cache keeps the full validated value (§17.8 late-value rule).
+- A provider title that ends with a colon once trimmed (Grok's "Web search:"), or that is only the tool's name, is never used as the text.
+- §17.5 collapsing still applies: two searches merge only when their tag, text and state are equal.
+
+#### 17.9.2 Where the values come from
+
+- **Query.** The first of these that is a non-empty string, taken from the step's start or a later update of the same call:
+  - Codex: `webSearch.query` (`codex.py` maps `webSearch` to kind `search`, no longer `fetch`);
+  - ACP (Grok, agy): `rawInput.query`, then `rawInput.q`, then `rawInput.search_query`, then the title with a known prefix removed ("Web search: ", "Searching the web for ");
+  - the probe in §17.9.4 confirms or corrects the field per provider before coding.
+- **Domain.** From `rawInput.url` (ACP), or a fetch URL in a Codex item. Parse with `urllib.parse.urlsplit`, then:
+  - keep only the host: drop the scheme, user info, port, path, query and fragment;
+  - lowercase it, convert it to ASCII with `idna`, and drop a trailing dot;
+  - show nothing (the generic label) for an IP literal, `localhost`, a single-label name, `.local`, `.internal`, `.lan` or `.home.arpa` names, or this machine's own host names.
+
+#### 17.9.3 Redaction
+
+- **Query:** the turn's §17.8.1 sanitizer, with no clip, before the value reaches any cache, then the §17.3 purpose-filter checks except the "token starting with `-`" rule. A query that loses all its words falls back to the generic label. A value identified later in the turn is removed at emission.
+- **Domain:** shown only after §17.9.2 parsing. The §17.8.1 rule that redacts URLs and host names still applies to every other field, including the query.
+- **Guests:** no query and no domain anywhere, on packets or on replay.
+
+#### 17.9.4 Probe before coding
+
+Before the first commit, run one real search and one real fetch with synthetic text (for example "lyra probe weather paris" and `https://example.com/probe`) on each provider: Grok and agy on their Legatus hosts, Codex on Windows. Post only the field names and value types of the `tool_call` and `tool_call_update` packets (or the Codex item), plus which field held the synthetic query and URL. No real queries, no tokens, no host names.
+
+#### 17.9.5 Tests
+
+- Codex `webSearch` and an ACP `rawInput.query`: the query is shown to an owner and a teammate, both tagged and untagged.
+- Grok's "Web search:" title with no query gives "Searched the web", never a dangling colon.
+- A query carrying a synthetic token, `user@host`, an IPv6 address, or a URL is redacted, and a query with no words left falls back.
+- A query of more than 80 characters is cached whole and displayed clipped; a value identified later is absent at emission.
+- A fetch of `https://user:pw@sub.example.com:8443/a?b#c` shows `sub.example.com`. An IP literal, `localhost`, a single-label host or `printer.local` shows "Fetched a page".
+- Guests get only "Searched the web" and "Fetched a page", on every intermediate packet and on replay, with tag support on, off and absent.
+- Two searches with different queries stay separate bullets; identical ones collapse with a count.
 
 ## 18. Grok provider (Task #125, Demis #7870, #7906, #7944)
 
