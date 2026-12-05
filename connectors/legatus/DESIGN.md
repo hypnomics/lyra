@@ -862,6 +862,11 @@ The Owner chose to show what a web search looked for and which site a fetch read
 - **Domain:** shown only after the §17.9.2 checks pass. The §17.8.1 rule that redacts URLs and host names still applies to every other field, including the query.
 - **Guests:** no query and no domain anywhere, on packets or on replay.
 - **Headers:** never carry a query or a domain, for any turn (§17.9.1).
+- **No second path (Rick #10055).**
+  - **One per-turn set:** every query and domain value seen in the turn, whether shown, withheld or replaced by a later update, is kept in a per-turn set. Each value is stored in its raw, ASCII (IDNA) and Unicode (IDNA-decoded) forms, case-folded. Only the latest value is not enough.
+  - **Other fields:** the header, plan entries, notices and thought headlines redact every value in that set, on live packets, retries and replay.
+  - **Withheld queries:** a withheld query, and each credential match inside it, also joins the turn's §17.8.1 known secrets, so it is redacted from every field, bullets included.
+- **Retries rebuild (Rick #10055).** A resend after an error (for example the untagged retry after a `422`) rebuilds its text from the current step state with the current secret set. It never resends stored text, so a secret identified while the first request was in flight is withheld from the retry.
 
 #### 17.9.4 Probe
 
@@ -882,6 +887,11 @@ Coding starts from the §17.9.2 field list. An unknown field shape fails safe to
 - **"Fetched a page" instead:** `https://user:pw@example.com/`, `http://127.1/`, `http://2130706433/`, `http://0x7f000001/`, `http://[::1]/`, `http://example.com\@evil.com/`, `http://ex%61mple.com/`, `ftp://example.com/`, `localhost`, a single-label host, `printer.local`, `jira.corp`, `nas.home.arpa`, and a domain containing this machine's host name or a known turn secret.
 - Guests get only "Searched the web" and "Fetched a page", on every intermediate packet and on replay, with tag support on, off and absent.
 - Two searches with different queries stay separate bullets; identical ones collapse with a count.
+- **Rick's repros (#10055):**
+  - after an Owner-started fetch of an IDN host, a notice repeating the Unicode form of the domain leaves no domain in the header, or in the guest Board and Projects views;
+  - a notice repeating a query that a completion update replaced leaves no query in the header;
+  - a plan entry containing a withheld query's credential is redacted in tagged and untagged packets and on replay;
+  - a secret identified while an untagged request is in flight is absent from the `422` retry.
 
 ## 18. Grok provider (Task #125, Demis #7870, #7906, #7944)
 
